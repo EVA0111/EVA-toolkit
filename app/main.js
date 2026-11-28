@@ -168,7 +168,7 @@ ipcMain.handle("open-my-filter", async () => {
 ipcMain.handle("open-model", async () => {
   const r = await dialog.showOpenDialog(win, {
     title: "Add AI models", properties: ["openFile", "multiSelections"],
-    filters: [{ name: "AI model", extensions: ["onnx", "pth", "safetensors"] }, { name: "All files", extensions: ["*"] }],
+    filters: [{ name: "ONNX model", extensions: ["onnx"] }, { name: "All files", extensions: ["*"] }],
   });
   return r.canceled ? [] : r.filePaths;
 });
@@ -225,13 +225,17 @@ function createWindow() {
   win = new BrowserWindow({
     width: Math.min(1600, wa.width), height: Math.min(960, wa.height),
     minWidth: Math.min(1100, wa.width), minHeight: Math.min(680, wa.height),
-    backgroundColor: "#15171c", icon: ICON, title: "EVA toolkit v0.3 alpha", autoHideMenuBar: true,
+    backgroundColor: "#15171c", icon: ICON, title: "EVA toolkit v0.4 alpha", autoHideMenuBar: true,
     // no Windows title bar: the app's own top bar is the title bar (drag it to move the window), Windows draws its
     // minimise / maximise / close buttons on it in the app's colours
     titleBarStyle: "hidden", titleBarOverlay: { color: "#12151b", symbolColor: "#c9ced8", height: 42 },
     webPreferences: { preload: path.join(__dirname, "preload.js"), contextIsolation: true, nodeIntegration: false },
   });
   win.loadFile(path.join(__dirname, "renderer", "index.html"));
+  // the model / filter library can pop out into a window of its own (renderer: libPopOut); nothing else may open windows
+  win.webContents.setWindowOpenHandler(({ frameName }) => frameName === "evaLibrary"
+    ? { action: "allow", overrideBrowserWindowOptions: { width: 1240, height: 800, minWidth: 820, minHeight: 480, autoHideMenuBar: true, backgroundColor: "#15171c", icon: ICON, title: "EVA toolkit - library" } }
+    : { action: "deny" });
   win.on("closed", () => { win = null; });
   // window-side problems: script errors, freezes, a crashed renderer
   win.webContents.on("console-message", (e) => {
@@ -243,36 +247,35 @@ function createWindow() {
   win.webContents.on("render-process-gone", (_e, d) => logf(`WINDOW renderer gone: ${d.reason} (exit ${d.exitCode})`));
 }
 
-// ---------------------------------------------------------------- updates (update.js)
-let updInfo = null, updPrepared = null, updJob = null;
-const sendUpd = (msg) => { if (win) win.webContents.send("update-event", msg); };
+// ---------------------------------------------------------------- updates (update.js, tools\updater.cs)
+// "Check now" / the start-up check only ask GitHub. When the user says yes, "update-run" starts EVA updater.exe (its own small window
+// with a progress bar: it waits for this app to close, downloads, unpacks, copies the files over the folder and starts the app again)
+// and this app closes. Nothing is replaced while the app runs.
+let updInfo = null;
 ipcMain.handle("update-check", async () => {
-  try { updInfo = await update.check(app.getVersion()); return { ...updInfo, portable: PORTABLE }; }
-  catch (e) { return { error: String(e.message || e), portable: PORTABLE }; }
-});
-ipcMain.handle("update-download", async () => {
-  if (!updInfo || !updInfo.newer) return { error: "no newer version to download" };
-  if (updJob) return { error: "already downloading" };
-  updJob = { cancelled: false };
   try {
-    updPrepared = await update.prepare(APP_DIR, updInfo, deps.download,
-      (stage, got, total) => sendUpd({ stage, got, total }), updJob);
-    logf(`update ${updPrepared.version} ready in ${updPrepared.root}`);
-    return { ok: true, version: updPrepared.version };
-  } catch (e) {
-    return { error: updJob.cancelled ? "cancelled" : String(e.message || e) };
-  } finally { updJob = null; }
+    let base = ""; try { base = JSON.parse(fs.readFileSync(path.join(APP_DIR, "portable.json"), "utf-8")).base || ""; } catch { /* a copy from before the code updates */ }
+    updInfo = await update.check(app.getVersion(), base); return { ...updInfo, portable: PORTABLE };
+  } catch (e) { return { error: String(e.message || e), portable: PORTABLE }; }
 });
-ipcMain.handle("update-cancel", () => { if (updJob) { updJob.cancelled = true; updJob.onCancel && updJob.onCancel(); } return true; });
-ipcMain.handle("update-install", () => {
-  if (!updPrepared) return { error: "nothing downloaded" };
+ipcMain.handle("update-run", () => {
+  if (!updInfo || !updInfo.newer || !updInfo.asset) return { error: "no newer version to install" };
   if (!PORTABLE) return { error: "this copy runs from the source folder - updates install only into the portable app" };
-  logf(`installing update ${updPrepared.version}`);
-  update.install(APP_DIR, updPrepared, process.pid);
-  setTimeout(() => app.quit(), 300);                          // the script waits for this process, copies, restarts
+  const exe = path.join(APP_DIR, "EVA updater.exe");
+  if (!fs.existsSync(exe)) return { error: "EVA updater.exe is missing in this folder: download the new zip from the release page and unpack it over this folder" };
+  const a = updInfo.asset;
+  logf(`update ${updInfo.latest}: starting the updater (${updInfo.kind}, ${a.name}, ${a.size} bytes)`);
+  spawn(exe, ["--pid", String(process.pid), "--dir", APP_DIR, "--url", a.url, "--size", String(a.size), "--zip", a.name,
+              "--version", updInfo.latest, "--exe", "EVA toolkit.exe"], { detached: true, stdio: "ignore" }).unref();
+  setTimeout(() => app.quit(), 250);                          // the updater waits for this process to end
   return { ok: true };
 });
 ipcMain.handle("open-release", () => { if (updInfo && /^https:\/\/github\.com\//.test(updInfo.page)) shell.openExternal(updInfo.page); });
+// a newer updater copied by the last update (it cannot replace itself while it runs) is swapped in here
+try {
+  const nu = path.join(APP_DIR, "EVA updater.new.exe");
+  if (fs.existsSync(nu)) fs.renameSync(nu, path.join(APP_DIR, "EVA updater.exe"));
+} catch { /* in use: the next start */ }
 
 // ---------------------------------------------------------------- dependencies window
 let depsWin = null;
@@ -283,7 +286,7 @@ function openDeps(firstRun) {
   if (depsWin) { depsWin.focus(); return; }
   depsWin = new BrowserWindow({
     width: 760, height: 640, minWidth: 620, minHeight: 520, parent: firstRun ? undefined : (win || undefined),
-    backgroundColor: "#15171c", icon: ICON, title: "EVA toolkit v0.3 alpha - Dependencies", autoHideMenuBar: true,
+    backgroundColor: "#15171c", icon: ICON, title: "EVA toolkit v0.4 alpha - Dependencies", autoHideMenuBar: true,
     webPreferences: { preload: path.join(__dirname, "preload.js"), contextIsolation: true, nodeIntegration: false },
   });
   depsWin.loadFile(path.join(__dirname, "renderer", "deps.html"), { query: { first: firstRun ? "1" : "0" } });

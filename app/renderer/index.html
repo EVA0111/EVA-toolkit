@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'">
-<title>EVA toolkit v0.3 alpha</title>
+<title>EVA toolkit v0.4 alpha</title>
 <link rel="stylesheet" href="styles.css">
 <link rel="stylesheet" href="workspace.css">
 </head>
@@ -11,7 +11,7 @@
 <!-- Workspace: top bar | Media + Presets | viewer | Inspector (Filtering / Colour / Deliver) | dock (Timeline, Queue, Script, Log) -->
 <div class="app ws" id="app">
   <header class="topbar">
-    <div class="brand"><span class="logo"></span><b>EVA toolkit</b><i class="ver">v0.3 alpha</i></div>
+    <div class="brand"><span class="logo"></span><b>EVA toolkit</b><i class="ver">v0.4 alpha</i></div>
     <nav class="menus" id="menus">
       <div class="menu"><button class="mbtn">File</button><div class="mlist">
         <button data-click="btnOpenFile">Open file…<kbd>Ctrl+O</kbd></button>
@@ -122,12 +122,6 @@
         <div class="note">A preset is every Filtering and Colour setting of the episode shown (your filter groups too), saved by name. Apply it to
           any episode or source of the same show. Kept in <code>presets\</code> in the app folder.</div>
       </div>
-      <div id="updBanner" class="upd-banner hidden">
-      <div class="upd-title" id="updTitle">Update available</div>
-      <div class="upd-text" id="updText"></div>
-      <div class="upd-bar hidden" id="updBar"><span id="updFill"></span></div>
-      <div class="upd-btns"><button id="btnUpdGo" class="primary">Update</button><button id="btnUpdNotes" class="link">What's new</button><button id="btnUpdLater" class="link">Later</button></div>
-    </div>
     </aside>
     <div class="splitv" data-split="left" title="Drag to resize"></div>
 
@@ -179,7 +173,7 @@
         <section class="panel" data-panel="adjust">
       <div class="repair-top">
         <button id="btnAnalyzeAll" class="primary" title="Checks the episode and sets every step: telecine, dots & rainbows, MPEG blocks, halos, colour, crop, stabilizer. Each step then says what was found.">Analyze everything</button>
-        <button id="btnAddModelTop" class="ghost" title="Your AI models (.onnx / .pth / .safetensors): upscalers and restorers, run on the GPU">+ Add a model</button>
+        <button id="btnAddModelTop" class="ghost" title="Your AI models (.onnx): upscalers and restorers, run on the GPU">+ Add a model</button>
         <button id="btnAddFilterTop" class="ghost" title="Add a filter: any plugin, vs-jetpack function, AI model, your own filter or code (then drag its group by ⠿ to where it should run)">+ Add a filter</button>
         <button id="btnScriptSide" class="ghost" title="Open the script of these steps: read it, edit it, or load your own .vpy">&lt;/&gt; Script</button>
         <button id="btnBackList" class="ghost" title="Back to the Filtering panels">← Back to the panels</button>
@@ -610,12 +604,25 @@
 </div>
 
 <!-- ============ settings dialog ============ -->
+<div id="updDlg" class="modal hidden">
+  <div class="dialog upd-dlg">
+    <header><h2 id="updDlgTitle">Update available</h2></header>
+    <div class="upd-body">
+      <p id="updDlgText"></p>
+      <pre id="updDlgNotes" class="upd-notes"></pre>
+      <p id="updDlgNote" class="muted small"></p>
+    </div>
+    <div class="upd-btns2"><button id="btnUpdNotes" class="link">What's new</button><span class="push"></span>
+      <button id="btnUpdLater" class="ghost">Later</button><button id="btnUpdYes" class="primary">Update now</button></div>
+  </div>
+</div>
+
 <div id="vsfDlg" class="modal hidden">
   <div class="dialog pick-dlg">
     <header class="pick-top-bar">
       <svg viewBox="0 0 16 16" class="pick-ico"><path d="M2 3h12l-4.5 5.5V13l-3 1.5V8.5z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/></svg>
       <h2 id="pickTitle">Add a filter</h2><span id="vsfDlgFor" class="pick-for"></span>
-      <button id="vsfDlgClose" class="link close" title="Close (Esc)">✕</button></header>
+      <button id="vsfDlgPop" class="link pop" title="Pop out into a window of its own (drag it anywhere, also outside the app)">⧉</button><button id="vsfDlgClose" class="link close" title="Close">✕</button></header>
     <div class="pick-search"><svg viewBox="0 0 16 16"><circle cx="7" cy="7" r="4.5" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M10.5 10.5L14 14" stroke="currentColor" stroke-width="1.5"/></svg>
       <input type="text" id="vsfDlgSearch" spellcheck="false" placeholder="Search by name, category or what it does: denoise, dehalo, deband, IVTC, sharpen, mask…"></div>
     <div class="pick-body">
@@ -628,7 +635,7 @@
       </div>
       <aside id="pickSide" class="pick-side"></aside>
     </div>
-    <footer class="pick-foot"><span id="pickCount"></span><span class="push"></span><span class="dim">arrows choose · Enter or double-click adds · move the mouse over the picture to compare</span><kbd>Esc</kbd><span class="dim">to close</span></footer>
+    <footer class="pick-foot"><span id="pickCount"></span><span class="push"></span><span class="dim">arrows choose · Enter or double-click adds · the ✕ closes it</span></footer>
   </div>
 </div>
 
@@ -713,9 +720,7 @@
       <div class="group-head"><h3>Updates</h3></div>
       <label class="check-row"><input type="checkbox" data-bind="auto_update"> Check for updates when EVA toolkit starts</label>
       <div class="auto-row"><span id="updStatus" class="muted"></span><span class="push"></span><button id="btnUpdCheck">Check now</button></div>
-      <div class="note">One request to GitHub (github.com/EVA0111/EVA-toolkit releases); nothing about you or your files is sent. Installing
-        downloads the release zip and copies it over this folder after the app closes - your settings, installed engine
-        (runtime\python), engines\, temp\ and your own filters stay. Then the new version starts.</div>
+      <div class="note">One request to GitHub (github.com/EVA0111/EVA-toolkit releases); nothing about you or your files is sent. When there is a newer version you are asked: <b>Update now</b> closes EVA toolkit and a small window with a progress bar downloads it (a few MB when only the program changed, the full zip otherwise), installs it and starts EVA toolkit again. Your settings, installed engine (runtime\python), engines\, temp\ and your own filters stay.</div>
     </div>
     <div class="group">
       <div class="group-head"><h3>About the two</h3></div>
@@ -729,6 +734,7 @@
 
 <script src="timeline.js"></script>
 <script src="picker.js"></script>
+<script src="modellib.js"></script>
 <script src="meters.js"></script>
 <script src="chainmode.js"></script>
 <script src="scriptmode.js"></script>

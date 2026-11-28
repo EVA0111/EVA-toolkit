@@ -545,7 +545,8 @@ _def("output", "Output", "Output", run_output, [],
 _def("vs", "VapourSynth filter", "VapourSynth", run_vs, [], desc="A plugin function.")
 
 
-AI_EXT = (".onnx", ".pth", ".safetensors")
+AI_EXT = (".onnx",)                                   # what the model library lists
+AI_EXT_ALL = (".onnx", ".pth", ".safetensors")           # what a saved workflow may still run
 
 
 def _ai_preset(path, preset):
@@ -568,10 +569,29 @@ def build_ai_engine(path, engine, w, h, backend="tensorrt"):
     import nnbackend
     nnbackend.set_backend(backend or "tensorrt")
     eng = aiupscale.engine_settings({"engine": engine or {}})
+    import time
+    t0 = time.time() - 2
     rgb = core.std.BlankClip(format=vs.RGBS, width=int(w), height=int(h), length=8, color=[0.5, 0.5, 0.5])
     out = aiupscale.run_model(rgb, path, 1.0, eng)
     out.get_frame(3)
-    return {"w": out.width, "h": out.height}
+    res = {"w": out.width, "h": out.height, "precision": eng.get("precision")}
+    r = aiupscale._runner(path, eng)                      # a precision TensorRT could not build is replaced by the next one (bf16 -> fp16 -> fp32)
+    while getattr(r, "fallback", None) is not None and hasattr(r.fallback, "eng"):
+        r = r.fallback
+    used = getattr(r, "eng", {}).get("precision") or res["precision"]
+    res["used_precision"] = used
+    if used != res["precision"]:
+        res["note"] = (f"{str(res['precision']).upper()} could not be built for {os.path.basename(path)}: an {used.upper()} engine is used instead"
+                       + (" (an FP32 engine was built next to it to check the FP16 one)." if used == "fp16" else "."))
+    if (backend or "tensorrt") == "tensorrt":            # did TensorRT really make an engine? (a failed build falls back to PyTorch without a word)
+        import engines
+        stem = "user_" + os.path.splitext(os.path.basename(path))[0][:40]
+        try:
+            res["built"] = any(n.startswith(stem) and n.endswith(".engine") and os.path.getmtime(os.path.join(engines.ENGINE_DIR, n)) >= t0
+                               for n in os.listdir(engines.ENGINE_DIR))
+        except OSError:
+            res["built"] = False
+    return res
 
 
 def run_ai(clip, job, p, ctx):
@@ -587,7 +607,7 @@ def run_ai(clip, job, p, ctx):
     path = str(a.get("model") or "").strip().strip('"')
     if not path or not os.path.isfile(path):
         raise FileNotFoundError(f"AI model not found: {path or '(no model chosen)'}")
-    if os.path.splitext(path)[1].lower() not in AI_EXT:
+    if os.path.splitext(path)[1].lower() not in AI_EXT_ALL:
         raise ValueError("AI model: .onnx, .pth or .safetensors")
     nnbackend.set_backend(_v().opt(job, "backend"))
     if isinstance(p.get("engine"), dict):              # the engine dialog (VapourKit-style): switches + trtexec command
@@ -611,7 +631,7 @@ def ai_models(dirs=(), files=()):
     seen, out = set(), []
     def add(path, src):
         k = os.path.normcase(os.path.abspath(path))
-        if k in seen or not os.path.isfile(path):
+        if k in seen or not os.path.isfile(path) or not path.lower().endswith(AI_EXT):
             return
         seen.add(k)
         name = os.path.basename(path)

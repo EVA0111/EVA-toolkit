@@ -46,13 +46,14 @@ def _info(path):
     return _INFO[path]
 
 
-def padded_shape(path, w, h):
+def padded_shape(path, w, h, eng=None):
     """what the model is given for a w x h picture (run_model: 16 px padding each side, multiples of 8; a fixed-size model its size)"""
     inf = _info(path)
     if inf.get("error") or inf.get("vsr"):
         return None
-    if inf.get("fixed"):
-        fw, fh = inf["fixed"]
+    fx = inf.get("fixed") or (eng or {}).get("fixed_input")          # the model's own size, else the size typed in the command
+    if fx:
+        fw, fh = fx
         return (1, int(inf.get("channels") or 3), int(fh), int(fw))
     pw, ph = (int(w) + 32 + 7) // 8 * 8, (int(h) + 32 + 7) // 8 * 8
     return (1, int(inf.get("channels") or 3), ph, pw)
@@ -170,7 +171,7 @@ def listing(model, engine, w, h, preset_default):
     inf = _info(path)
     eng = aiupscale.engine_settings({"engine": engine}) if engine else preset_default(path)
     trt, gpu = _env()
-    key = padded_shape(path, w, h)
+    key = padded_shape(path, w, h, eng)
     exp = expected(path, eng, key)
     stem = os.path.splitext(os.path.basename(path))[0][:40]
     sha = aiupscale._sha(path)
@@ -204,7 +205,7 @@ def listing(model, engine, w, h, preset_default):
                      "dynamic": {k: list(v) for k, v in parts["dynamic"].items()} if parts["dynamic"] else None,
                      "trt": parts["trt"], "gpu": parts["gpu"].replace("_", " "), "usable": not why, "why": why, "fits": fits and not why,
                      "current": n == exp, "meta": _meta(n)})
-    rows.sort(key=lambda r: (not r["usable"], not r["current"], not r["fits"], r["built"]))
+    rows.sort(key=lambda r: (not r["usable"], r["built"], r["file"]))      # a stable order: choosing an engine must not move its row
     return {"model": {"name": os.path.basename(path), "mb": round(os.path.getsize(path) / 1e6, 1), "info": inf}, "trt": trt, "gpu": gpu.replace("_", " "),
             "settings": {k: eng[k] for k in ("precision", "opt_level", "workspace", "shape", "tf32", "type", "frames", "args")},
             "profile": [list(s) for s in eng["profile"]] if eng.get("profile") else None,
@@ -219,6 +220,22 @@ def pick(model, file):
     if not parts or parts["family"] != ("onnx" if _is_onnx(path) else "torch"):
         return {"error": "this engine cannot be reused by this model"}
     return {"engine": settings_of(parts, path)}
+
+
+def status(paths, w, h, preset_default):
+    """one line per model for the library table: {path: {"n": usable engines, "fits": one matches a w x h picture, "precision", "shape"}}"""
+    out = {}
+    for p in paths or []:
+        try:
+            r = listing(p, None, w, h, preset_default)
+            ok = [e for e in r.get("engines") or [] if e.get("usable")]
+            fit = [e for e in ok if e.get("fits")]
+            best = (fit or ok or [None])[0]
+            out[p] = {"n": len(ok), "fits": bool(fit), "precision": best and best.get("precision"),
+                      "shape": best and (best.get("shape") if not best.get("dynamic") else None), "dynamic": bool(best and best.get("dynamic"))}
+        except Exception as e:                            # noqa: BLE001 - one unreadable model must not hide the others
+            out[p] = {"n": 0, "fits": False, "error": str(e)[:80]}
+    return out
 
 
 def delete(files):

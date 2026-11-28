@@ -38,6 +38,8 @@ ENGINE = {
     "type": "image",          # image (one frame in) / vsr (video model: several frames in, the middle one out)
     "shape": "dynamic",       # dynamic (one engine for a range of sizes) / static (one engine per picture size)
     "frames": 0,              # vsr: frames the model takes (0 = from the model / the command)
+    "fixed_input": None,      # (W, H) typed in the command as --shapes=input:1x3xHxW with numbers: the engine's exact input size,
+                              # the picture is resized to it first (like a fixed-size ONNX model); None = follows the picture
     "args": "",               # TensorRT build parameters in trtexec syntax (the dialog writes them; they win)
 }
 PRESETS = {
@@ -61,6 +63,9 @@ def parse_args(args):
         k, _, v = tok.partition("=")
         if k in ("--minShapes", "--optShapes", "--maxShapes", "--shapes"):
             out[k[2:5].lower() if k != "--shapes" else "shapes"] = dims(v)
+            d = dims(v)
+            if k == "--shapes" and len(d) == 4 and d[2] and d[3]:          # numbers, not the letters H and W: an exact size (multiples of 8)
+                out["fixed_input"] = ((d[3] + 7) // 8 * 8, (d[2] + 7) // 8 * 8)
         elif k == "--builderOptimizationLevel":
             out["opt_level"] = int(v)
         elif k == "--fp16":
@@ -96,6 +101,7 @@ def engine_settings(m):
         for k in ("precision", "opt_level", "workspace", "tf32", "shape"):
             if k in p:
                 e[k] = p[k]
+        e["fixed_input"] = p.get("fixed_input")
         if p.get("shape") == "dynamic":
             e["profile"] = (p["min"], p["opt"], p["max"])
             if len(p["opt"]) == 5:
@@ -593,13 +599,14 @@ def run_model(rgb, path, strength=1.0, eng=None):
     """rgb: RGBS clip. Returns RGBS at the model's output size."""
     import torch
     inf = info(path)
-    if inf["fixed"]:
-        fw, fh = inf["fixed"]
+    fixed = inf["fixed"] or ((eng or {}).get("fixed_input") if not inf.get("vsr") else None)   # the model's own size, else one typed in the command
+    if fixed:
+        fw, fh = fixed
         if (rgb.width, rgb.height) != (fw, fh):
             rgb = core.resize.Spline36(rgb, fw, fh)
     w, h = rgb.width, rgb.height
     h_ = h
-    pad = 0 if inf["fixed"] else 16
+    pad = 0 if fixed else 16
     pw, ph = (w + pad * 2 + 7) // 8 * 8 if pad else w, (h + pad * 2 + 7) // 8 * 8 if pad else h
     es = eng or {}
     vsr = None

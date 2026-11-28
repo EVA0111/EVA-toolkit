@@ -6,7 +6,7 @@
 "use strict";
 
 const PICK = { items: [], cats: [], cat: "all", chip: "all", sel: null, showUntested: false, prev: {}, prevSeq: 0, prevTimer: 0, split: 50,
-               eng: {}, engOpen: {}, building: null };     // eng: model path -> the engine settings chosen in the library (used when the model is added)
+               eng: {}, engOpen: {}, building: null, src: {} };     // eng: model path -> the engine settings chosen in the library (used when the model is added)
 // app stages that make sense as an extra step anywhere (the ones every chain has - source, IVTC, output, the grade,
 // crop / size - stay in their Guided panels)
 const PICK_EVA_OK = new Set(["deblend_ai", "aa", "cleanup", "xtalk", "deblock", "halos", "chroma", "neutral", "stab", "still_lock",
@@ -28,8 +28,15 @@ function pickStore(k, d) { try { return JSON.parse(localStorage.getItem(k) || "n
 function pickSave(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch { /* no storage */ } }
 function pickId(f) { return f.pickId || `${f.kind}:${f.call || ""}:${f.path || f.id || ""}`; }
 function pickSrc(f) {
-  return { eva: "EVA stage", tpl: "Code template", ai: "AI model", my: "Your filter", node: "Your custom filter", code: "Python", jet: "vs-jetpack" }[f.kind]
+  return { eva: "EVA stage", tpl: "Code template", ai: f.fmts || (f.path ? (f.path.split(".").pop() || "").toUpperCase() : "AI model"), my: "Your filter", node: "Your custom filter", code: "Python", jet: "vs-jetpack" }[f.kind]
     || "Plugin · " + (f.call || "").split(".")[0];
+}
+// the file of a model entry that is used: the one picked in its Source section, else what Automatic chooses for this video
+function aiResolve(f) {
+  if (f.kind !== "ai" || !f.variants) return f;
+  const w = S.info ? S.info.width : 0, h = S.info ? S.info.height : 0;
+  const v = (PICK.src[f.pickId] && f.variants.find((x) => x.path === PICK.src[f.pickId])) || aiAuto(f, w, h);
+  return { ...f, path: v.path, file: v.file, mb: v.mb, defaults: { ...(f.defaults || {}), model: v.path } };
 }
 function pickDesc(f) { return (f.doc || f.note || "").trim() || (["eva", "tpl"].includes(f.kind) ? "" : vsfCatInfo(f.group)[1]); }
 function pickText(f) { return `${f.name} ${f.call || ""} ${pickDesc(f)} ${(f.args || []).map((a) => a.name).join(" ")}`; }
@@ -76,11 +83,15 @@ function pickChipOk(f, fav, recent) {
     || (PICK.chip === "setup" && tr.setup) || (PICK.chip === "fav" && fav.includes(f.pickId)) || (PICK.chip === "recent" && recent.includes(f.pickId));
 }
 function pickRender() {
+  if (PICK.only === "ai") return mlRender();          // + Add a model: the model library (modellib.js)
   const words = pickWords(), fav = pickStore("pickFav", []), recent = pickStore("pickRecent", []);
   const pool = PICK.items.filter((f) => pickMatch(f, words) && pickChipOk(f, fav, recent));
   const usable = pool.filter(pickUsable), hiddenN = pool.length - usable.length;
   // categories
-  const nav = $("vsfDlgCats"); nav.textContent = "";
+  const nav = $("vsfDlgCats"), ai = PICK.only === "ai";
+  PICK.nodes = PICK.nodes || {};                        // chips and the model-folder bar move into the left column for models: keep them while it is rebuilt
+  for (const id of ["pickChips", "vsfAiBar"]) { const n = $(id); if (n) PICK.nodes[id] = n; }
+  nav.textContent = "";
   const counts = {}; for (const f of usable) counts[f.group] = (counts[f.group] || 0) + 1;
   const catBtn = (key, name, n, tip, icon) => {
     const b = el("button", "pick-cat" + (PICK.cat === key ? " on" : "") + (n ? "" : " empty"));
@@ -95,9 +106,13 @@ function pickRender() {
     if (c.sec !== sec) { sec = c.sec; nav.appendChild(el("div", "pick-sec", sec)); }
     catBtn(c.key, c.name, counts[c.key] || 0, c.desc, PICK_ICON[c.key] || ["•", "#555e74"]);
   }
-  // chips
-  const chips = $("pickChips"); chips.textContent = "";
-  for (const [k, t] of PICK_CHIPS) {
+  if (ai) aiGroupNav(nav);
+  // chips (for models they sit in the left column, with the model folders under them)
+  const chips = PICK.nodes.pickChips, main = $("vsfDlg").querySelector(".pick-main"), aiBar = PICK.nodes.vsfAiBar;
+  chips.textContent = ""; chips.classList.remove("hidden");
+  if (ai) { nav.append(el("div", "pick-sec", "Show"), chips, el("div", "pick-sec", "Model folders"), aiBar); }
+  else { main.insertBefore(chips, main.firstChild); main.insertBefore(aiBar, $("vsfMyBar")); }
+  for (const [k, t] of PICK_CHIPS.filter(([k]) => !ai || !["gpu", "fast", "setup"].includes(k))) {
     const b = el("button", PICK.chip === k ? "on" : "", t);
     b.onclick = () => { PICK.chip = PICK.chip === k && k !== "all" ? "all" : k; pickRender(); };
     chips.appendChild(b);
@@ -105,7 +120,7 @@ function pickRender() {
   // cards
   const list = $("vsfDlgRows"); list.textContent = "";
   if (!VSF_LIB) { list.appendChild(el("div", "pick-empty", "Loading the filter list… (the first time after plugins changed, every filter is tested once: up to a minute)")); pickFoot(0); pickSide(); return; }
-  const shown = usable.filter((f) => PICK.cat === "all" || f.group === PICK.cat);
+  const shown = usable.filter((f) => (PICK.cat === "all" || f.group === PICK.cat) && (!ai || !PICK.grp || aiInGroup(PICK.grp, f)));
   const order = PICK.cats.map((c) => c.key);
   shown.sort((a, b) => (order.indexOf(a.group) - order.indexOf(b.group)) || a.name.localeCompare(b.name));
   if (PICK.cat === "all" && !words.length && PICK.chip === "all") {
@@ -123,7 +138,7 @@ function pickRender() {
     grid.appendChild(pickCard(f, fav));
   }
   if (!shown.length && PICK.only === "ai" && !words.length && PICK.chip === "all")
-    list.appendChild(el("div", "pick-empty", "No models yet. Use + Add model folder (the folder that holds your .onnx / .pth / .safetensors files) or + Add model file above."));
+    list.appendChild(el("div", "pick-empty", "No models yet. Use + Add model folder (the folder that holds your .onnx files) or + Add model file on the left."));
   else if (!shown.length) list.appendChild(el("div", "pick-empty", PICK.chip === "fav" ? "No favorites yet: ☆ on a filter stars it." : "Nothing found - try other words, another chip or All."));
   if (hiddenN) {
     const t = el("button", "link pick-more", PICK.showUntested ? "Hide the untested filters" : `Show ${hiddenN} untested filter${hiddenN > 1 ? "s" : ""} (not checked on this computer: may need settings or not work)`);
@@ -147,8 +162,14 @@ function pickCard(f, fav) {
   const star = el("button", "pick-star" + (fav.includes(f.pickId) ? " on" : ""), fav.includes(f.pickId) ? "★" : "☆");
   star.title = "Favorite"; star.onclick = (e) => { e.stopPropagation(); const v = pickStore("pickFav", []); pickSave("pickFav", v.includes(f.pickId) ? v.filter((x) => x !== f.pickId) : [...v, f.pickId]); pickRender(); };
   const top = el("div", "pick-ctop"); top.append(name, star);
+  if (f.kind === "ai") {                           // ✕: take the model out of the library (the file stays)
+    const x = el("button", "pick-star pick-x", "✕"); x.title = "Remove from the library (the file stays on the disk)";
+    x.onclick = (e) => { e.stopPropagation(); aiHide(f); };
+    top.append(x);
+  }
   const tr = pickTraits(f), badges = el("div", "pick-badges");
   badges.appendChild(el("span", "bd src", pickSrc(f)));
+  if (f.kind === "ai") for (const g of aiGroupsOf(f).slice(0, 2)) badges.appendChild(el("span", "bd grp", g.name));
   if (tr.gpu) badges.appendChild(el("span", "bd gpu", "GPU"));
   if (tr.temporal) badges.appendChild(el("span", "bd tmp", "Temporal"));
   if (tr.slow) badges.appendChild(el("span", "bd slow", "Slow"));
@@ -168,7 +189,8 @@ function pickPreviewSpec(f) {
   return { type: f.kind, p };
 }
 function pickSide() {
-  const side = $("pickSide"); side.textContent = "";
+  if (PICK.only === "ai") return mlSide();
+  const side = $("pickSide"); side.textContent = ""; side.className = "pick-side";
   const f = PICK.sel;
   if (!f) {
     side.appendChild(el("div", "pick-side-empty", "Pick a filter to see what it does to the frame shown, its settings, and add it. Double-click a card adds it straight away."));
@@ -193,7 +215,11 @@ function pickSide() {
   h.append(ic, t); side.appendChild(h);
   const d = f.kind === "ai" ? "" : pickDesc(f); if (d) side.appendChild(el("div", "pick-ddesc", d));    // a model: its facts are in the engine section
   if (f.note && f.note !== d) side.appendChild(el("div", "pick-ddesc dim", f.note));
-  if (f.kind === "ai") { const host = el("div", "pick-eng"); side.appendChild(host); pickEngines(f, host); }
+  if (f.kind === "ai") {
+    if ((f.variants || []).length > 1) side.appendChild(aiSourceSection(f));
+    side.appendChild(aiGroupSection(f));
+    const host = el("div", "pick-eng"); side.appendChild(host); pickEngines(aiResolve(f), host);
+  }
   if (f.kind === "tpl" || f.kind === "node") { const pre = el("pre", "flt-code full tpl"); pre.innerHTML = pyHighlight(f.code); side.appendChild(pre); }
   else if (f.kind === "eva") {
     const ps = (f.block.params || []).filter((q) => !q.show);
@@ -220,7 +246,7 @@ function pickSide() {
   }
   if (f.formats && f.formats.length) side.appendChild(el("div", "dim small", "Works on " + f.formats.slice(0, 6).join(", ") + (f.formats.length > 6 ? " …" : "") + " (other formats are converted for it)."));
   const acts = el("div", "pick-dacts");
-  const add = el("button", "primary", VSFB.onAdd ? "Add to the chain" : "Add"); add.onclick = () => pickAdd(f);
+  const add = el("button", "primary", VSFB.replace ? "Use this instead" : VSFB.onAdd ? "Add to the chain" : "Add"); add.onclick = () => pickAdd(f);
   acts.append(add);
   if (f.kind === "node") {                             // your custom filter: delete it from the library
     const del = el("button", "ghost", "Delete"); del.title = "Delete this custom filter from the library (filters already added stay)";
@@ -236,18 +262,27 @@ function engSettingsText(r) {
   const shape = r.profile ? `dynamic ${r.profile[0][2]}×${r.profile[0][3]} – ${r.profile[2][2]}×${r.profile[2][3]}` : "static: one engine per picture size";
   return `${s.precision} · ${shape} · level ${s.opt_level} · ${(s.workspace / 1024).toFixed(s.workspace % 1024 ? 1 : 0)} GB workspace`;
 }
-async function pickEngines(f, host) {
-  host.textContent = "Looking for built engines…";
+async function pickEngines(f, host) {              // redraws the engine section without making the pane jump (height and scroll kept meanwhile)
+  let sc = host.parentElement;
+  while (sc && !/(auto|scroll)/.test(getComputedStyle(sc).overflowY)) sc = sc.parentElement;
+  const top = sc ? sc.scrollTop : 0, hold = host.offsetHeight;
+  if (hold) host.style.minHeight = hold + "px";
+  try { await pickEnginesDraw(f, host); }
+  finally { host.style.minHeight = ""; if (sc) sc.scrollTop = top; }
+}
+async function pickEnginesDraw(f, host) {
+  if (!host.childNodes.length) host.textContent = "Looking for built engines…";
   const w = S.info ? S.info.width : 720, h = S.info ? S.info.height : 480;
   let r;
   try { r = await rpc("ai_engines", { model: f.path, engine: PICK.eng[f.path] || null, w, h }); } catch { host.textContent = "The engines could not be listed (see the log)."; return; }
   if (!PICK.sel || PICK.sel.pickId !== f.pickId) return;                      // another model was picked meanwhile
   host.textContent = "";
   if (r.error) { host.appendChild(el("div", "dim small", r.error)); return; }
+  if (typeof ML !== "undefined") { ML.status[f.path] = mlSummary(r.engines); mlBadges(); }      // the library table shows what this pane found
   const head = el("div", "pe-sec"); head.append(el("span", null, "ENGINE"), el("i"), el("span", "dim", `TensorRT · ${r.gpu} · ${r.trt}`)); host.appendChild(head);
   const mi = r.model.info || {}, chips0 = el("div", "pe-chips");
   for (const t of [mi.kind === "onnx" ? "ONNX" : `PyTorch${mi.arch ? " · " + mi.arch : ""}`, mi.scale ? `${mi.scale}x` : null, mi.fixed ? `fixed input ${mi.fixed[0]}×${mi.fixed[1]}` : "any input size",
-                   mi.vsr ? `video model: ${mi.frames || "?"} frames in` : null, `stored as ${mi.precision || "?"}`, `${r.model.mb} MB`]) if (t) chips0.appendChild(el("span", "bd", t));
+                   mi.vsr ? `video model: ${mi.frames || "?"} frames in` : null, `model file: ${mi.precision || "?"}`, `${r.model.mb} MB`]) if (t) chips0.appendChild(el("span", "bd", t));
   if (r.input) chips0.appendChild(el("span", "bd ok", `for this video: input ${r.input.join("×")}`));
   host.appendChild(chips0);
   if (S.backend && S.backend !== "tensorrt") host.appendChild(el("div", "dim small", "Engines are used with the TensorRT backend (Settings)."));
@@ -283,7 +318,7 @@ async function pickEngines(f, host) {
     const row = el("div", "pe-opt" + (e.current ? " sel" : "") + (e.usable ? "" : " dim"));
     row.append(el("span", "pe-r"));
     const m = el("div");
-    m.append(el("b", null, `Built engine · ${e.dynamic ? `${e.dynamic.min[2]}–${e.dynamic.max[2]} (dynamic)` : `${(e.shape ? e.shape[3] - 32 : "?")} × ${(e.shape ? e.shape[2] - 32 : "?")} picture`}`));
+    m.append(el("b", null, `Built engine · ${e.dynamic ? `${e.dynamic.min[2]}–${e.dynamic.max[2]} (dynamic)` : mi.fixed ? `${e.shape ? e.shape[3] : "?"} × ${e.shape ? e.shape[2] : "?"} (the model's own size)` : `${(e.shape ? e.shape[3] - 32 : "?")} × ${(e.shape ? e.shape[2] - 32 : "?")} picture`}`));
     const chips = el("div", "pe-chips");
     const chip = (t, c) => chips.appendChild(el("span", "bd" + (c ? " " + c : ""), t));
     if (e.current) chip("in use", "ac"); else if (e.fits) chip("matches this video", "ok"); else if (e.usable && !e.dynamic) chip("for another picture size");
@@ -306,7 +341,7 @@ It is built again the next time it is needed.`)) return;
     if (e.usable) row.onclick = async () => {
       const p = await rpc("ai_engine_pick", { model: f.path, file: e.file });
       if (p.engine) { PICK.eng[f.path] = p.engine; refresh(); }
-      if (!e.dynamic && !e.fits) status(`That engine is for ${e.shape[3] - 32} × ${e.shape[2] - 32} pictures: its settings are used, and each picture size gets the engine that matches it.`);
+      if (!e.dynamic && !e.fits) status(`That engine is for ${mi.fixed ? e.shape[3] : e.shape[3] - 32} × ${mi.fixed ? e.shape[2] : e.shape[2] - 32} pictures: its settings are used, and each picture size gets the engine that matches it.`);
     };
     host.appendChild(row);
     if (PICK.engOpen[e.file]) {
@@ -325,6 +360,9 @@ It is built again the next time it is needed.`)) return;
   build.disabled = !!(B && B.path === f.path);
   build.onclick = () => vsfEnginePending(f.path, f.name, { ...r.settings, profile: undefined }, (e2, doBuild) => pickEngineChosen(f, e2, doBuild, refresh, true));
   acts.appendChild(build);
+  const openDir = el("button", null, "Open engine folder"); openDir.title = "Show the folder the TensorRT engines are kept in";
+  openDir.onclick = async () => { const d = await rpc("engines_dir", {}); if (d && d.path) window.api.showPath(d.path); };
+  acts.appendChild(openDir);
   const bad = eng.filter((e) => !e.usable);
   if (bad.length) {
     const b2 = el("button", null, `Delete the ${bad.length} that cannot be used`);
@@ -336,6 +374,72 @@ It is built again the next time it is needed.`)) return;
   disk.append(bar, el("span", "dim", `${eng.length} engine${eng.length === 1 ? "" : "s"} for this model · ${r.total_mb} MB of ${(r.folder_mb / 1000).toFixed(1)} GB in engines\\`));
   host.appendChild(disk);
 }
+// ---- model groups: your own collections of models, to keep a long library in order (S.ai_groups = [{id, name, models: [model names]}])
+const aiGroups = () => (S.ai_groups = S.ai_groups || []);
+const aiInGroup = (gid, f) => { const g = aiGroups().find((x) => x.id === gid); return !!g && g.models.includes(f.name); };
+const aiGroupsOf = (f) => aiGroups().filter((g) => g.models.includes(f.name));
+function aiGroupAdd(name, model) {
+  name = String(name || "").trim(); if (!name) return null;
+  let g = aiGroups().find((x) => x.name.toLowerCase() === name.toLowerCase());
+  if (!g) { g = { id: "g" + Date.now().toString(36), name, models: [] }; aiGroups().push(g); }
+  if (model && !g.models.includes(model)) g.models.push(model);
+  saveSettings(); return g;
+}
+function aiGroupToggle(g, model) {
+  g.models = g.models.includes(model) ? g.models.filter((m) => m !== model) : [...g.models, model];
+  saveSettings(); pickRender(); pickSide();
+}
+function aiNameInput(placeholder, onDone) {          // a small name field (prompt() does not exist in the app window)
+  const inp = el("input", "pick-gin"); inp.type = "text"; inp.placeholder = placeholder; inp.spellcheck = false;
+  inp.onkeydown = (e) => { e.stopPropagation(); if (e.key === "Enter") onDone(inp.value); else if (e.key === "Escape") onDone(""); };
+  inp.onblur = () => { if (!inp.value.trim()) onDone(""); };
+  setTimeout(() => inp.focus(), 0);
+  return inp;
+}
+function aiGroupNav(nav) {                           // left column: Model groups (click one to show only its models)
+  nav.appendChild(el("div", "pick-sec", "Model groups"));
+  for (const g of aiGroups()) {
+    const b = el("button", "pick-cat" + (PICK.grp === g.id ? " on" : ""));
+    const x = el("span", "pick-gx", "✕"); x.title = "Delete this group (the models stay in the library)";
+    x.onclick = (e) => { e.stopPropagation(); if (!confirm(`Delete the group "${g.name}"? The models stay in the library.`)) return; S.ai_groups = aiGroups().filter((q) => q !== g); if (PICK.grp === g.id) PICK.grp = null; saveSettings(); pickRender(); };
+    b.append(el("i", null, "▤"), el("span", null, g.name), el("small", null, String(g.models.length)), x);
+    b.title = "Show only the models of this group"; b.onclick = () => { PICK.grp = PICK.grp === g.id ? null : g.id; pickRender(); };
+    nav.appendChild(b);
+  }
+  if (PICK.newGroup) { nav.appendChild(aiNameInput("Group name, Enter", (v) => { PICK.newGroup = false; const g = aiGroupAdd(v); if (g) PICK.grp = g.id; pickRender(); })); return; }
+  const add = el("button", "pick-gadd", "+ Create a model group"); add.onclick = () => { PICK.newGroup = true; pickRender(); };
+  nav.appendChild(add);
+}
+function aiGroupSection(f) {                         // the side pane: which groups this model is in
+  const box = el("div", "pe-src"); box.appendChild(el("div", "pe-sec", "GROUPS"));
+  const row = el("div", "pe-chips");
+  for (const g of aiGroups()) {
+    const on = g.models.includes(f.name), b = el("button", "pick-gchip" + (on ? " on" : ""), (on ? "✓ " : "") + g.name);
+    b.onclick = () => aiGroupToggle(g, f.name); row.appendChild(b);
+  }
+  if (PICK.newGroupFor === f.name) row.appendChild(aiNameInput("New group, Enter", (v) => { PICK.newGroupFor = null; const g = aiGroupAdd(v, f.name); pickRender(); pickSide(); }));
+  else { const n = el("button", "pick-gchip add", "+ New group"); n.onclick = () => { PICK.newGroupFor = f.name; pickSide(); }; row.appendChild(n); }
+  box.appendChild(row); return box;
+}
+function aiSourceSection(f) {                      // which file of this model is used: one row per file, you choose (the best fit is only the one shown chosen first)
+  const box = el("div", "pe-src"), w = S.info ? S.info.width : 0, h = S.info ? S.info.height : 0;
+  const cur = PICK.src[f.pickId] && f.variants.some((v) => v.path === PICK.src[f.pickId]) ? PICK.src[f.pickId] : aiAuto(f, w, h).path;
+  box.appendChild(el("div", "pe-sec", "SOURCE"));
+  const row = (sel, title, sub, click) => {
+    const r = el("div", "pe-opt" + (sel ? " sel" : "")); r.append(el("span", "pe-r"));
+    const m = el("div"); m.append(el("b", null, title), el("div", "pe-s", sub)); r.append(m); r.onclick = click; box.appendChild(r);
+  };
+  const pick = (path) => { PICK.src[f.pickId] = path; if (typeof ML !== "undefined") ML.statusKey = ""; pickRender(); };
+  for (const v of f.variants) row(cur === v.path, aiVariantLabel(v), `${v.file} · ${v.mb} MB`, () => pick(v.path));
+  return box;
+}
+function aiHide(f) {
+  const paths = (f.variants || [f]).map((v) => v.path);
+  S.ai_files = (S.ai_files || []).filter((q) => !paths.includes(q));
+  S.ai_hidden = [...new Set([...(S.ai_hidden || []), ...paths])];
+  if (PICK.sel && PICK.sel.pickId === f.pickId) PICK.sel = null;
+  vsfAiReload(); status(`${f.name} removed from the library (the files are still on disk). "Show hidden" in the bar brings it back.`, "ok");
+}
 async function pickEngineChosen(f, e2, doBuild, refresh, force) {     // the engine window was saved (and maybe "Save & build now")
   PICK.eng[f.path] = e2;
   if (!doBuild) { refresh(); return; }
@@ -346,7 +450,8 @@ async function pickEngineChosen(f, e2, doBuild, refresh, force) {     // the eng
   status(`Building the engine of ${f.name} (${w}x${h}) - see the bar in the library`);
   try {
     const r = await rpc("build_ai_engine", { model: f.path, engine: e2, w, h, backend: S.backend });
-    if (r && r.error) { status(r.error, "err"); log(r.error, "err"); } else status(`Engine ready: ${f.name}`, "ok");
+    if (r && r.error) { status(r.error, "err"); log(r.error, "err"); }
+    else { status(r && r.note ? `${f.name}: ${r.note}` : `Engine ready: ${f.name}`, "ok"); if (r && r.note) log(r.note); }
   } catch { /* logged */ }
   clearInterval(PICK.building.timer); PICK.building = null;
   refresh();
@@ -358,7 +463,7 @@ function pickEngineProgress(m) {
   pickEngineProgressUi();
 }
 function pickEngineProgressUi() {
-  const B = PICK.building, fill = document.getElementById("peBuildFill"), txt = document.getElementById("peBuildText");
+  const B = PICK.building, fill = $("peBuildFill"), txt = $("peBuildText");
   if (!B || !fill || !txt) return;
   const sec = Math.round((Date.now() - B.t0) / 1000);
   fill.style.width = Math.round(100 * (B.frac || 0)) + "%";
@@ -389,13 +494,18 @@ function pickPreview(f, force) {
   }, force ? 0 : 350);
 }
 function pickAdd(f) {
+  if (f.kind === "ai" && typeof mlTouch === "function") mlTouch(f.name);
   pickSave("pickRecent", [f.pickId, ...pickStore("pickRecent", []).filter((x) => x !== f.pickId)].slice(0, 12));
-  const fn = VSFB.onAdd, g = VSFB.g;
-  VSFB.fresh = null;                                    // something is added: the new group stays
-  vsfBrowserClose();
+  const fn = VSFB.onAdd;
+  VSFB.fresh = null;                                    // something is added: the new group stays (the library stays open too: it closes with its X)
+  f = aiResolve(f);
   if (fn) { fn(f); return; }
-  if (f.kind === "eva" || f.kind === "tpl" || f.kind === "node") { vsfAddBlock(g, f); return; }
-  vsfAddTo(g, f);
+  if (VSFB.replace) { vsfReplaceDo(VSFB.replace, f); return; }
+  let g = VSFB.g && S.vs_groups.find((x) => x.id === VSFB.g.id);           // the live group (adding replaces S.vs_groups with copies)
+  if (!g) { g = vsfNewGroup("colour"); S.vs_groups.push(g); VSFB.g = g; const dl = $("vsfDlgFor"); if (dl) dl.textContent = "→ " + vsfWhere(g); }
+  VSFB.g = g;
+  if (f.kind === "eva" || f.kind === "tpl" || f.kind === "node") vsfAddBlock(g, f); else vsfAddTo(g, f);
+  status(`${f.name} added.`, "ok");
 }
 // ---- a filter's script text: the VapourSynth line(s) it adds (shown in the library and in each group)
 function pyVal(v, raw) {                              // a setting as Python: plugin values are typed as text in the form
@@ -557,7 +667,8 @@ function blockForm(type, p, onChange) {           // the settings of an app stag
   return box;
 }
 function vsfBrowserClose() {
-  $("vsfDlg").classList.add("hidden"); VSFB.onAdd = null; PICK.only = null;
+  if (POP.w && !POP.w.closed) { const w = POP.w; POP.w = null; const dl = w.document.getElementById("vsfDlg"); if (dl) { document.body.appendChild(dl); dl.classList.remove("popped"); } try { w.close(); } catch { /* gone */ } const pb = $("vsfDlgPop"); if (pb) { pb.textContent = "⧉"; } }
+  $("vsfDlg").classList.add("hidden"); VSFB.onAdd = null; PICK.only = null; VSFB.replace = null;
   const fresh = VSFB.fresh; VSFB.fresh = null;             // a group made just for this and nothing added: gone again
   if (fresh) {
     const g = S.vs_groups.find((x) => x.id === fresh);
@@ -565,21 +676,33 @@ function vsfBrowserClose() {
   }
 }
 async function vsfBrowser(g, onAdd, opts = {}) {
-  VSFB.g = g; VSFB.sel = null; VSFB.onAdd = onAdd || null; VSFB.fresh = opts.fresh && g ? g.id : null;
+  const pf = VSFB.fresh && S.vs_groups.find((x) => x.id === VSFB.fresh);           // a fresh group of an earlier opening that got nothing: gone
+  if (pf && !pf.filters.length && !(g && g.id === pf.id)) { S.vs_groups = S.vs_groups.filter((x) => x !== pf); vsgChanged(); }
+  VSFB.g = g; VSFB.sel = null; VSFB.onAdd = onAdd || null; VSFB.fresh = opts.fresh && g ? g.id : null; VSFB.replace = opts.replace || null;
   PICK.only = opts.only || null;
-  PICK.sel = null; PICK.cat = PICK.only || opts.cat || "all"; PICK.chip = "all"; VSFB.cat = PICK.cat;
+  if (typeof ML !== "undefined") { ML.view = "all"; ML.checked.clear(); ML.tab = "overview"; ML.newGroup = false; ML.statusKey = ""; }
+  PICK.sel = null; PICK.grp = null; PICK.newGroup = false; PICK.newGroupFor = null; PICK.cat = PICK.only || opts.cat || "all"; PICK.chip = "all"; VSFB.cat = PICK.cat;
   $("pickTitle").textContent = PICK.only === "ai" ? "Add a model" : "Add a filter";
   $("vsfDlgSearch").placeholder = PICK.only === "ai" ? "Search your models by name…" : "Search by name, category or what it does: denoise, dehalo, deband, IVTC, sharpen, mask…";
   $("vsfDlgFor").textContent = opts.where || (g ? "→ " + vsfWhere(g) : "");
   $("vsfDlg").classList.remove("hidden");
+  if (!$("vsfDlg").classList.contains("popped")) libApplyGeom();
   $("vsfDlgSearch").value = ""; $("vsfDlgSearch").focus();
   pickBuild(); pickRender();
-  try { await Promise.all([vsfLibrary(), chainLibrary()]); pickBuild(); pickRender(); }
+  try {
+    await Promise.all([vsfLibrary(), chainLibrary()]); pickBuild();
+    if (VSFB.replace) {                                                            // open on the item being replaced
+      const gg = S.vs_groups.find((x) => x.id === VSFB.replace.gid), cur = gg && gg.filters[VSFB.replace.i], m = cur && vsfReplaceMatch(cur);
+      if (m) { PICK.sel = m; VSFB.sel = m; PICK.cat = PICK.only || m.group || "all"; VSFB.cat = PICK.cat; }
+    }
+    pickRender();
+    const sc = $("vsfDlgRows").querySelector(".sel"); if (sc) sc.scrollIntoView({ block: "center" });
+  }
   catch { $("vsfDlgRows").textContent = "The filter list could not be loaded (see the log)."; }
 }
 function vsfBrowserRender() { pickBuild(); pickRender(); }        // the AI / your-filters bars call this after changes
 function pickMove(d) {
-  const cards = [...$$("#vsfDlgRows .pick-card")];
+  const cards = [...$$(PICK.only === "ai" ? "#vsfDlgRows .ml-row:not(.ml-head)" : "#vsfDlgRows .pick-card")];
   if (!cards.length) return;
   let i = cards.findIndex((c) => c.classList.contains("sel"));
   i = Math.max(0, Math.min(cards.length - 1, i < 0 ? 0 : i + d));
@@ -587,13 +710,72 @@ function pickMove(d) {
 }
 document.addEventListener("DOMContentLoaded", () => {
   $("vsfDlgClose").onclick = vsfBrowserClose;
-  $("vsfDlg").onclick = (e) => { if (e.target === $("vsfDlg")) vsfBrowserClose(); };
+  libInit();
   $("vsfDlgSearch").oninput = () => { pickRender(); };
   $("vsfDlgSearch").onkeydown = (e) => {
-    if (e.key === "Escape") { e.preventDefault(); vsfBrowserClose(); }
-    else if (e.key === "ArrowDown" || e.key === "ArrowRight") { e.preventDefault(); pickMove(1); }
+    if (e.key === "ArrowDown" || e.key === "ArrowRight") { e.preventDefault(); pickMove(1); }
     else if (e.key === "ArrowUp" || e.key === "ArrowLeft") { e.preventDefault(); pickMove(-1); }
     else if (e.key === "Enter" && PICK.sel) { e.preventDefault(); pickAdd(PICK.sel); }
   };
-  document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !$("vsfDlg").classList.contains("hidden")) vsfBrowserClose(); });
+  window.addEventListener("beforeunload", () => { if (POP.w && !POP.w.closed) POP.w.close(); });
+  window.addEventListener("resize", () => { if (!$("vsfDlg").classList.contains("hidden") && !$("vsfDlg").classList.contains("popped")) libApplyGeom(true); });
 });
+// ---- the library as a window of its own: a floating panel (drag the title bar, resize from any edge or corner; place and size are
+// remembered) that can be popped out into a real window and moved anywhere, also outside the app. It closes only with its X.
+function libGeom() { return pickStore("libGeom", null); }
+function libApplyGeom(keep) {
+  const d = $("vsfDlg").querySelector(".pick-dlg"), W = window.innerWidth, H = window.innerHeight;
+  let g = (keep && d._g) || libGeom() || { w: Math.min(1360, W * 0.96), h: H * 0.86, x: 0, y: 0, auto: true };
+  g = { ...g, w: Math.max(760, Math.min(g.w, W)), h: Math.max(420, Math.min(g.h, H)) };
+  if (g.auto) { g.x = (W - g.w) / 2; g.y = Math.max(8, (H - g.h) / 2); }
+  g.x = Math.max(-g.w + 120, Math.min(g.x, W - 120)); g.y = Math.max(0, Math.min(g.y, H - 40));
+  d._g = g; d.style.left = g.x + "px"; d.style.top = g.y + "px"; d.style.width = g.w + "px"; d.style.height = g.h + "px"; d.style.maxHeight = "none";
+}
+function libSaveGeom() { const d = $("vsfDlg").querySelector(".pick-dlg"); if (d._g) pickSave("libGeom", { ...d._g, auto: false }); }
+function libInit() {
+  const dlg = $("vsfDlg"), d = dlg.querySelector(".pick-dlg"), bar = dlg.querySelector(".pick-top-bar");
+  bar.addEventListener("pointerdown", (e) => {                   // drag the panel by its title bar
+    if (e.target.closest("button, input") || dlg.classList.contains("popped")) return;
+    const g0 = { ...d._g }, sx = e.clientX, sy = e.clientY; bar.setPointerCapture(e.pointerId);
+    const mv = (ev) => { d._g = { ...g0, x: g0.x + ev.clientX - sx, y: g0.y + ev.clientY - sy, auto: false }; libApplyGeom(true); };
+    const up = () => { bar.removeEventListener("pointermove", mv); bar.removeEventListener("pointerup", up); libSaveGeom(); };
+    bar.addEventListener("pointermove", mv); bar.addEventListener("pointerup", up);
+  });
+  for (const side of ["n", "s", "e", "w", "ne", "nw", "se", "sw"]) {             // resize from any edge or corner
+    const h = el("div", "lib-handle " + side); d.appendChild(h);
+    h.addEventListener("pointerdown", (e) => {
+      e.preventDefault(); const g0 = { ...d._g }, sx = e.clientX, sy = e.clientY; h.setPointerCapture(e.pointerId);
+      const mv = (ev) => {
+        const dx = ev.clientX - sx, dy = ev.clientY - sy; let { x, y, w, h: hh } = g0;
+        if (side.includes("e")) w = g0.w + dx;
+        if (side.includes("s")) hh = g0.h + dy;
+        if (side.includes("w")) { w = Math.max(760, g0.w - dx); x = g0.x + g0.w - w; }
+        if (side.includes("n")) { hh = Math.max(420, g0.h - dy); y = g0.y + g0.h - hh; }
+        d._g = { x, y, w, h: hh, auto: false }; libApplyGeom(true);
+      };
+      const up = () => { h.removeEventListener("pointermove", mv); h.removeEventListener("pointerup", up); libSaveGeom(); };
+      h.addEventListener("pointermove", mv); h.addEventListener("pointerup", up);
+    });
+  }
+  $("vsfDlgPop").onclick = () => (dlg.classList.contains("popped") ? libDock(true) : libPopOut());
+}
+function libPopOut() {                                            // move the library into a real window of its own
+  const dlg = $("vsfDlg");
+  const w = window.open("about:blank", "evaLibrary", "popup=yes,width=1240,height=800");
+  if (!w) { status("The library window could not be opened.", "err"); return; }
+  const doc = w.document; doc.title = $("pickTitle").textContent + " - EVA toolkit";
+  for (const l of document.querySelectorAll('link[rel="stylesheet"]')) { const c = doc.createElement("link"); c.rel = "stylesheet"; c.href = new URL(l.getAttribute("href"), document.baseURI).href; doc.head.appendChild(c); }
+  doc.body.className = document.body.className; doc.body.style.margin = "0"; doc.body.style.background = "#15171c";
+  doc.body.appendChild(dlg); dlg.classList.add("popped"); POP.w = w;
+  $("vsfDlgPop").textContent = "⇲"; $("vsfDlgPop").title = "Bring it back into the app window";
+  w.addEventListener("pagehide", () => { if (POP.w === w) libDock(false); });                 // closed from its own title bar: the library goes with it
+  w.focus();
+}
+function libDock(keepOpen) {                                      // back into the app window
+  const dlg = document.getElementById("vsfDlg") || (POP.w && !POP.w.closed ? POP.w.document.getElementById("vsfDlg") : null);
+  const w = POP.w; POP.w = null;
+  if (dlg) { document.body.appendChild(dlg); dlg.classList.remove("popped"); }
+  const b = document.getElementById("vsfDlgPop"); if (b) { b.textContent = "⧉"; b.title = "Pop out into a window of its own (drag it anywhere, also outside the app)"; }
+  if (w && !w.closed) { try { w.close(); } catch { /* gone */ } }
+  if (keepOpen) { libApplyGeom(); pickRender(); } else vsfBrowserClose();
+}

@@ -1,6 +1,6 @@
 r"""Builds the shareable, portable EVA toolkit: one folder that runs from anywhere, nothing personal in it.
 
-    python tools\build_portable.py [destination] [--full] [--zip]     (default: dist\EVAtoolkit-v0.3-alpha)
+    python tools\build_portable.py [destination] [--full] [--zip]     (default: dist\EVAtoolkit-v0.4-alpha)
 
 Result (about 0.7 GB):
     EVA toolkit.exe        starts the app (tools\launcher.cs)     Self-test.bat    checks this PC can run everything
@@ -24,8 +24,10 @@ SRC = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ARGS = [a for a in sys.argv[1:] if not a.startswith("--")]
 FULL = "--full" in sys.argv
 ZIP = "--zip" in sys.argv
-DEST = ARGS[0] if ARGS else os.path.join(SRC, "dist", "EVAtoolkit-v0.3-alpha")
-VERSION = "0.3.0-alpha"
+DEST = ARGS[0] if ARGS else os.path.join(SRC, "dist", "EVAtoolkit-v0.4-alpha")
+VERSION = "0.4.0-alpha"
+BASE = "0.4"          # the heavy parts (models, plugins, Electron, runtime pins): bump it whenever one of them changes. A copy whose BASE equals the
+                       # release's takes the small "-code-b<BASE>.zip" update (app + engine code); otherwise it takes the full zip
 PY = os.path.dirname(sys.executable)                      # the Python this runs with (3.12 with everything installed)
 GITHUB = "https://github.com/EVA0111"
 
@@ -120,7 +122,7 @@ def python_runtime(dst):
 
 
 def readme(dst):
-    open(os.path.join(dst, "README.md"), "w", encoding="utf-8").write(rf"""# EVA toolkit v0.3 alpha (portable)
+    open(os.path.join(dst, "README.md"), "w", encoding="utf-8").write(rf"""# EVA toolkit v0.4 alpha (portable)
 
 Restores NTSC and PAL DVD video, other video files and still images - anime, cartoons and live action:
 
@@ -195,12 +197,17 @@ def launchers(dst):
                        capture_output=True, text=True)
     if r.returncode:
         raise SystemExit("launcher did not compile:\n" + r.stdout + r.stderr)
+    r = subprocess.run([csc, "-nologo", "-target:winexe", "-optimize", "-win32icon:" + os.path.join(SRC, "app", "icon.ico"),
+                        "-r:System.Windows.Forms.dll", "-r:System.Drawing.dll", "-r:System.IO.Compression.dll", "-r:System.IO.Compression.FileSystem.dll",
+                        "-out:" + os.path.join(dst, "EVA updater.exe"), os.path.join(SRC, "tools", "updater.cs")], capture_output=True, text=True)
+    if r.returncode:
+        raise SystemExit("updater did not compile:\n" + r.stdout + r.stderr)
     open(os.path.join(dst, "Self-test.bat"), "w").write(
         '@echo off\r\ncd /d "%~dp0"\r\nif not exist "runtime\\python\\python.exe" (\r\n'
         '  echo Start EVA toolkit.exe first: its Dependencies window installs what the self-test needs.\r\n  pause\r\n  exit /b 1\r\n)\r\n'
         '"%~dp0runtime\\python\\python.exe" -I -W ignore tools\\selftest.py\r\npause\r\n')
     import json
-    json.dump({"name": "EVA toolkit", "version": VERSION, "portable": True,
+    json.dump({"name": "EVA toolkit", "version": VERSION, "base": BASE, "portable": True,
                "note": "This file makes the app use only its own runtime folder. Delete it to use installed tools."},
               open(os.path.join(dst, "portable.json"), "w"), indent=2)
 
@@ -292,6 +299,21 @@ def main():
         log(f"zip: {base}.zip")
         shutil.make_archive(base, "zip", os.path.dirname(base), os.path.basename(base))
         log(f"zip done: {os.path.getsize(base + '.zip') / 1e9:.2f} GB")
+        # the small update: code only (app, core, tools, your-filter examples, the models' python files), no models / plugins / Electron
+        name = os.path.basename(base) + f"-code-b{BASE}"
+        tmp = os.path.join(os.path.dirname(base), "_code_" + name); shutil.rmtree(tmp, ignore_errors=True)
+        top = os.path.join(tmp, name)
+        for d in ("app", "core", "tools"):
+            copytree(os.path.join(DEST, d), os.path.join(top, d))
+        for d, pat in (("my_filters", ".py"), ("models", ".py")):
+            for f in os.listdir(os.path.join(DEST, d)):
+                if f.endswith(pat):
+                    copy(os.path.join(DEST, d, f), os.path.join(top, d, f))
+        for f in ("LICENSE", "README.md"):
+            copy(os.path.join(DEST, f), os.path.join(top, f))
+        shutil.make_archive(os.path.join(os.path.dirname(base), name), "zip", tmp, name)
+        shutil.rmtree(tmp, ignore_errors=True)
+        log(f"code update: {os.path.join(os.path.dirname(base), name)}.zip ({os.path.getsize(os.path.join(os.path.dirname(base), name) + '.zip') / 1e6:.1f} MB)")
 
 
 if __name__ == "__main__":

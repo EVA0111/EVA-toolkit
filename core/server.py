@@ -1421,9 +1421,44 @@ def m_ai_engines(p):
         return {"error": f"{type(e).__name__}: {e}"}
 
 
+def m_ai_engine_status(p):
+    """the model library table: for each model path, whether TensorRT engines are built (and one fits this video)"""
+    import blocks
+    import engines
+    return {"status": engines.status(p.get("paths") or [], p.get("w") or 720, p.get("h") or 480, lambda path: blocks._ai_preset(path, "auto"))}
+
+
 def m_ai_engine_pick(p):
     import engines
     return engines.pick(p.get("model"), p.get("file"))
+
+
+def m_ai_model_delete(p):
+    """delete a model file from disk together with the TensorRT engines built from it (the model library's Delete)"""
+    import blocks
+    import engines
+    path = str(p.get("path") or "")
+    if not path.lower().endswith(blocks.AI_EXT_ALL) or not os.path.isfile(path):
+        return {"error": "That is not a model file this app can delete."}
+    freed = 0.0
+    try:
+        lst = engines.listing(path, None, 720, 480, lambda q: blocks._ai_preset(q, "auto"))
+        r = engines.delete([e["file"] for e in lst.get("engines") or []])
+        freed = r.get("freed_mb", 0)
+    except Exception:                                     # noqa: BLE001 - the file goes even if the engines cannot be listed
+        pass
+    try:
+        os.remove(path)
+    except OSError as e:
+        return {"error": f"Could not delete the file: {e}"}
+    return {"deleted": os.path.basename(path), "engines_freed_mb": freed}
+
+
+def m_engines_dir(p):
+    """the folder the TensorRT engines are kept in (the model library's Open engine folder)"""
+    import engines
+    os.makedirs(engines.ENGINE_DIR, exist_ok=True)
+    return {"path": str(engines.ENGINE_DIR)}
 
 
 def m_ai_engine_delete(p):
@@ -1452,7 +1487,14 @@ def m_build_ai_engine(p, rid):
             out = blocks.build_ai_engine(p["model"], p.get("engine"), p.get("w") or 720, p.get("h") or 480, p.get("backend"))
         finally:
             nnbackend.BUILD_HOOK[0] = None
-        log(f"Engine ready: {os.path.basename(p['model'])} ({out['w']}x{out['h']} out)")
+        name = os.path.basename(p["model"])
+        if out.get("built") is False:                    # TensorRT could not make the engine: the model runs on PyTorch instead
+            prec = str(out.get("precision") or "").upper()
+            why = (f"TensorRT cannot build {prec} for this model (it fails on the upsampler's transposed convolution) - choose FP16 or FP32."
+                   if prec == "BF16" else f"TensorRT could not build the {prec} engine - see the log; try another precision.")
+            msg = f"No engine was built for {name}: {why} Until then it runs on PyTorch (slower)."
+            return {"error": msg}
+        log(f"Engine ready: {name} ({out['w']}x{out['h']} out)" + (f" - {out['note']}" if out.get("note") else ""))
         return out
     TASKS.start(rid, fn)
 
@@ -1719,7 +1761,7 @@ def m_stop_play(p):
 SYNC = {"presets": m_presets, "preset_get": m_preset_get, "preset_save": m_preset_save, "preset_delete": m_preset_delete,
         "hello": m_hello, "save_settings": m_save_settings, "probe": m_probe, "dvd_titles": m_dvd_titles,
         "cancel": m_cancel, "stop_play": m_stop_play, "lut_info": m_lut_info, "vfr_auto": m_vfr_auto,
-        "temp_info": m_temp_info, "temp_clear": m_temp_clear, "script": m_script, "block_library": m_block_library, "ai_models": m_ai_models, "my_filter_add": m_my_filter_add, "my_nodes": m_my_nodes, "my_node_save": m_my_node_save, "my_node_delete": m_my_node_delete, "model_info": m_model_info, "vsview_update": m_vsview_update, "chain_default": m_chain_default, "toolbox_info": m_toolbox_info, "save_recipe": m_save_recipe, "check_script": m_check_script, "script_api": m_script_api, "make_report": m_make_report, "ai_engines": m_ai_engines, "ai_engine_pick": m_ai_engine_pick, "ai_engine_delete": m_ai_engine_delete, "env": lambda p: env_info()}
+        "temp_info": m_temp_info, "temp_clear": m_temp_clear, "script": m_script, "block_library": m_block_library, "ai_models": m_ai_models, "my_filter_add": m_my_filter_add, "my_nodes": m_my_nodes, "my_node_save": m_my_node_save, "my_node_delete": m_my_node_delete, "model_info": m_model_info, "vsview_update": m_vsview_update, "chain_default": m_chain_default, "toolbox_info": m_toolbox_info, "save_recipe": m_save_recipe, "check_script": m_check_script, "script_api": m_script_api, "make_report": m_make_report, "ai_engines": m_ai_engines, "ai_engine_pick": m_ai_engine_pick, "ai_engine_status": m_ai_engine_status, "ai_engine_delete": m_ai_engine_delete, "engines_dir": m_engines_dir, "ai_model_delete": m_ai_model_delete, "env": lambda p: env_info()}
 ASYNC = {"build_ai_engine": m_build_ai_engine, "import": m_import, "analyze": m_analyze, "autodetect": m_autodetect, "detect": m_detect, "report": m_report, "process": m_process,
          "vsview": m_vsview, "preview": m_preview, "play": m_play, "vfr_pass": m_vfr_pass, "scopes": m_scopes, "thumbs": m_thumbs, "scan_picture": m_scan_picture, "filter_preview": m_filter_preview, "media_tracks": m_media_tracks,
          "scenes": m_scenes, "locate": m_locate, "toolbox_update": m_toolbox_update, "toolbox_install": m_toolbox_install,

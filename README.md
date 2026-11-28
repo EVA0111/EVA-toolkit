@@ -1,4 +1,4 @@
-# EVA toolkit v0.3 alpha
+# EVA toolkit v0.4 alpha
 
 Restores NTSC and PAL DVD video, other video files and still images: anime, cartoons and live action.
 A Windows desktop app (Electron front-end, Python + VapourSynth engine, PyTorch / TensorRT networks).
@@ -9,7 +9,7 @@ A Windows desktop app (Electron front-end, Python + VapourSynth engine, PyTorch 
 
 ## Download and run
 
-1. Download **`EVAtoolkit-v0.3-alpha.zip`** from [Releases](../../releases) (about 0.5 GB).
+1. Download **`EVAtoolkit-v0.4-alpha.zip`** from [Releases](../../releases) (about 0.5 GB).
 2. Unpack it anywhere: another drive or a USB disk is fine.
 3. Start **`EVA toolkit.exe`**.
 4. **First start:** the *Dependencies* window installs what the engine needs with one click, into `runtime\` next to
@@ -17,7 +17,7 @@ A Windows desktop app (Electron front-end, Python + VapourSynth engine, PyTorch 
    **5.5 GB download, 9 GB on disk**, from their official download sites. Nothing is installed outside the folder:
    no registry, no PATH, no admin rights. Then press *Start EVA toolkit*.
 
-The folder stays portable: move or copy it any time. The app can update itself (*Settings → Updates*).
+The folder stays portable: move or copy it any time. The app updates itself: when there is a newer version it asks, and **Update now** closes the app and a small updater window with a progress bar installs it and starts it again (*Settings → Updates*). From v0.4 on most updates are a few MB.
 Optional: `Self-test.bat` checks every stage on test footage it makes itself.
 
 ### Needs
@@ -46,8 +46,13 @@ Optional: `Self-test.bat` checks every stage on test footage it makes itself.
 * Opens `.iso` images, `VIDEO_TS` folders and Blu-ray `BDMV` folders directly. Damaged discs: undecodable frames are
   found in seconds and replaced.
 
-## New in v0.3 alpha
+## New in v0.4 alpha
 
+* **Updater window**: *Update now* closes EVA toolkit and **EVA updater** shows a progress bar, downloads (a small code-only zip when only the program
+  changed, the full zip otherwise), installs over the folder and restarts the app. Cancel or an error brings the old version back.
+* **Model library**: a table with an engine badge per model, groups, favorites, recently used, a 1x / 2x filter, sort, one Files choice per model
+  and tabs (Overview, Files, Engines, Groups). Both libraries are floating panels you can resize, move and **pop out into a window of their own**;
+  click the name of a filter or model in the chain to **replace** it.
 * **A new window**: *Filtering → Colour → Deliver* over a Timeline, Media / Presets on the left, a live script beside
   the steps. Everything on one screen.
 * **Delete or add steps**: every built-in step has a ✕, **Delete all steps** starts empty, **+ Add a filter** builds your
@@ -58,7 +63,7 @@ Optional: `Self-test.bat` checks every stage on test footage it makes itself.
   **Stab, repeated**) built on MVTools' Depan functions.
 * **Models**: compact AI model nodes you can drag by the whole header, a **model library** per model (list / pick /
   edit / build / delete engines, with a build progress bar), and **upscale models by [evana01](https://huggingface.co/evana01)**
-  in the zip (`models\upscale`: 2xGTv6-cel, 2xGTv5-cel, 2xGTv5-digipaint, 2xGTv4, 2xGTv4.5, 1xGTv4.5s; non-commercial).
+  in the zip (`models\upscale`: 2xGTv6-cel, 2xGTv5-cel, 2xGTv5-digipaint, 2xGTv4, 2xGTv4.5, 1xGTv4.5s as dynamic ONNX; non-commercial).
 * **Timeline**: razor / cut / ripple, ranges of 1/30 of the episode by default, colour layers and LUT layers, jumps
   held exactly, picture-vs-sound check.
 * **Analyze** and **Auto** everywhere; a rebuilt IVTC with a truth benchmark; a faster damaged-frame scan (a disc
@@ -94,7 +99,7 @@ large binaries): drop your own `.dll` plugins into `my_filters\plugins`.
 ### Build the release
 
 ```powershell
-python tools\build_portable.py dist\EVAtoolkit-v0.3-alpha --zip
+python tools\build_portable.py dist\EVAtoolkit-v0.4-alpha --zip
 ```
 
 ## Licence

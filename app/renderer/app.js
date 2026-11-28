@@ -1,8 +1,10 @@
 // EVA toolkit - renderer. All processing happens in the Python backend; this file is UI + state.
 // Flow: Source (open / import disc / episodes) -> Analyze (all detectors) -> Repair (pipeline order, one Auto per group) -> Colour -> Crop & size -> Script -> Export.
 "use strict";
-const $ = (id) => document.getElementById(id);
-const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
+const POP = { w: null };                                     // the library popped out into its own window (picker.js libPopOut)
+const popDoc = () => (POP.w && !POP.w.closed ? POP.w.document : null);
+const $ = (id) => document.getElementById(id) || (popDoc() && popDoc().getElementById(id));
+const $$ = (sel, root) => (root ? [...root.querySelectorAll(sel)] : [...document.querySelectorAll(sel), ...(popDoc() ? popDoc().querySelectorAll(sel) : [])]);
 
 const S = {
   opts: null, info: null, episodes: [], detected: [], checked: new Set(), current: 0,
@@ -27,7 +29,7 @@ const S = {
   audio_codec: "copy", audio_bitrate: 192,
   busy: false, view: "after", zoom: "Fit", split: 50, img: null, frame: null, total: 0,
   backend: "pytorch", repairnet: "on", env: null,
-  ai_dirs: [], ai_files: [], auto_update: true,            // your AI model folders / single files (filter window: AI upscale & restore models)
+  ai_dirs: [], ai_files: [], ai_hidden: [], ai_groups: [], auto_update: true, upd_later: "",            // your AI model folders / single files (filter window: AI upscale & restore models)
   sharp: { luma: 0, chroma: 0, mode: "faithful", radius: "fine", lines: 0 },
   vs_filters: [],                       // Repair -> VapourSynth filters: [{type: "vs"|"jet", on, p: {call, args, ...}}]
   vs_filters_pos: "repairs",            // where they run: source | ivtc (instead of the app's) | after_ivtc | repairs | end
@@ -40,7 +42,7 @@ const S = {
 };
 // Preferences: kept between sessions and for every DVD. Picture settings (PICTURE below) are not: they belong to
 // one episode of one source and start from the defaults for every new DVD.
-const SAVED = ["auto_update", "temp_dir", "stage_order", "backend", "repairnet", "ai_model", "ai_dirs", "ai_files", "encoder", "crf", "name", "adv",
+const SAVED = ["auto_update", "upd_later", "temp_dir", "stage_order", "backend", "repairnet", "ai_model", "ai_dirs", "ai_files", "ai_hidden", "ai_groups", "encoder", "crf", "name", "adv",
                "enc_rate", "enc_bitrate", "enc_preset", "enc_tune", "enc_depth", "enc_chroma", "enc_keyint", "enc_extra", "audio_codec", "audio_bitrate"];
 // Picture settings: Repair, Colour (with its adjustment layers), Crop & size, and what Auto measured.
 // Every episode has its own (S.epSet[k]); a new episode starts from the defaults.
@@ -584,17 +586,45 @@ function vsfMyBar() {
   bar.append(add, open, re, el("span", "dim", "A function's first argument is the clip, the others are its settings; its docstring is the help."));
 }
 const VSF_AI_GROUP = ["ai", "AI upscale & restore models",
-  "Your own models (VapourKit, chaiNNer, OpenModelDB): .onnx on TensorRT, .pth / .safetensors on PyTorch. Upscalers make the picture bigger - best in a group after the stabilizer, so the slow steps run at DVD size."];
+  "Your own ONNX models (VapourKit, chaiNNer, OpenModelDB), run on TensorRT. Upscalers make the picture bigger - best in a group after the stabilizer, so the slow steps run at DVD size."];
 const VSF_AI_ARGS = [{ name: "model", type: "file", opt: false }, { name: "strength", type: "float", opt: true },
                      { name: "colour_fix", type: "off / on", opt: true }];
+// one model can come as several files (a .safetensors and static ONNX sizes): one library entry per model name, its files are "variants"
+const aiBase = (file) => file.replace(/\.(onnx|pth|safetensors)$/i, "").replace(/[_-](static|dynamic|dyn)[_-]?\w*$/i, "").replace(/[_-](fp32|32fp|fp16)$/i, "");
+function aiVariantInfo(m) {
+  const ext = m.file.split(".").pop().toLowerCase(), st = m.file.match(/_static_(\d+)x(\d+)/i);
+  return { ...m, ext, size: st ? [+st[1], +st[2]] : null, dynamic: ext === "onnx" && !st };
+}
+function aiVariantLabel(v) {
+  return v.ext === "onnx" ? (v.size ? `ONNX ${v.size[0]}×${v.size[1]}` : v.dynamic ? "ONNX dynamic" : "ONNX") : v.ext === "pth" ? "PTH" : "SAFETENSORS";
+}
+function aiAuto(f, w, h) {                         // the file "Automatic" uses: the PyTorch weights (any picture size), else the ONNX that fits the video best
+  const vs = f.variants || [];
+  const torch = vs.find((v) => v.ext !== "onnx"); if (torch) return torch;
+  const dyn = vs.find((v) => v.dynamic); if (dyn) return dyn;
+  const st = vs.filter((v) => v.size);
+  if (st.length && w && h) {
+    const fit = st.filter((v) => v.size[0] >= w && v.size[1] >= h).sort((a, b) => a.size[0] * a.size[1] - b.size[0] * b.size[1]);
+    return fit[0] || st.sort((a, b) => b.size[0] * b.size[1] - a.size[0] * a.size[1])[0];
+  }
+  return vs[0];
+}
 async function vsfAiModels() {
   let r = { models: [] };
   try { r = await rpc("ai_models", { dirs: S.ai_dirs || [], files: S.ai_files || [] }); } catch { /* none */ }
-  return (r.models || []).map((m) => {
-    const ext = m.file.split(".").pop().toLowerCase();
-    return { kind: "ai", call: "ai.model", shown: (ext === "onnx" ? "ONNX" : "PyTorch ." + ext) + (m.scale ? ` · ${m.scale}x` : ""),
-      name: m.file.replace(/\.(onnx|pth|safetensors)$/i, ""), group: "ai", plugin: m.folder, status: "ok", path: m.path, mb: m.mb, scale: m.scale,
-      doc: (m.scale === 1 ? "1x restore model (same size)" : m.scale ? `${m.scale}x upscaler` : "AI model") + ` · ${m.mb} MB · ${m.path}`,
+  const seen = new Set();                           // the same file reached twice (the shipped copy and one you added): once
+  const list = (r.models || []).filter((m) => !(S.ai_hidden || []).includes(m.path)).filter((m) => { const k = m.file.toLowerCase() + "|" + m.mb; if (seen.has(k)) return false; seen.add(k); return true; });
+  const groups = new Map();
+  for (const m of list) { const k = aiBase(m.file).toLowerCase(); if (!groups.has(k)) groups.set(k, []); groups.get(k).push(aiVariantInfo(m)); }
+  return [...groups.values()].map((vs) => {
+    const rank = (v) => (v.ext !== "onnx" ? 0 : v.dynamic ? 1 : 2);
+    vs.sort((a, b) => rank(a) - rank(b) || (a.size ? a.size[0] * a.size[1] : 0) - (b.size ? b.size[0] * b.size[1] : 0));
+    const m = vs[0], fmts = [...new Set(vs.map((v) => (v.ext === "onnx" ? "ONNX" : v.ext === "pth" ? "PTH" : "SAFETENSORS")))];
+    const onnxN = vs.filter((v) => v.ext === "onnx").length;
+    return { kind: "ai", call: "ai.model", variants: vs, shown: fmts.join(" · ") + (m.scale ? ` · ${m.scale}x` : ""),
+      fmts: fmts.map((x) => (x === "ONNX" && onnxN > 1 ? `ONNX ×${onnxN}` : x)).join(" · "),
+      name: aiBase(m.file), group: "ai", plugin: m.folder, status: "ok", path: m.path, mb: m.mb, scale: m.scale,
+      doc: (m.scale === 1 ? "1x restore model (same size)" : m.scale ? `${m.scale}x upscaler` : "AI model") + ` · ${vs.length} file${vs.length > 1 ? "s" : ""} · ${m.mb} MB · ${m.path}`,
       args: VSF_AI_ARGS, defaults: { model: m.path, strength: "1", colour_fix: "off" } };
   });
 }
@@ -609,12 +639,17 @@ function vsfAiBar() {                              // above the table in the AI 
   bar.classList.toggle("hidden", VSFB.cat !== "ai");
   if (VSFB.cat !== "ai") return;
   const addDir = el("button", null, "+ Add model folder");
-  addDir.onclick = async () => { const d = await window.api.openFolder("Folder with your AI models (.onnx / .pth / .safetensors)");
+  addDir.onclick = async () => { const d = await window.api.openFolder("Folder with your ONNX models (.onnx)");
     if (d && !S.ai_dirs.includes(d)) { S.ai_dirs = [...S.ai_dirs, d]; vsfAiReload(); } };
   const addFile = el("button", null, "+ Add model file");
   addFile.onclick = async () => { const fs = await window.api.openModel();
     const add = (fs || []).filter((f) => !S.ai_files.includes(f)); if (add.length) { S.ai_files = [...S.ai_files, ...add]; vsfAiReload(); } };
   bar.append(addDir, addFile);
+  if ((S.ai_hidden || []).length) {
+    const sh = el("button", "link", `Show ${S.ai_hidden.length} hidden`); sh.title = "Bring back the models you removed from the library";
+    sh.onclick = () => { S.ai_hidden = []; vsfAiReload(); };
+    bar.appendChild(sh);
+  }
   const list = el("div", "vsf-ai-src");
   for (const [k, label] of [["ai_dirs", "folder"], ["ai_files", "file"]])
     for (const p of S[k] || []) {
@@ -633,7 +668,7 @@ function vsgChanged() {
 }
 function vsfArgsOf(f) {                          // [{name, hint}] for the settings form
   if (f.kind === "code") return [{ name: "code", hint: "Python: change `clip`" }];
-  if (f.kind === "ai") return [{ name: "model", hint: "model file (.onnx / .pth / .safetensors)" }, { name: "strength", hint: "0-1, default 1 (less = blend with a plain resize)" },
+  if (f.kind === "ai") return [{ name: "model", hint: "model file (.onnx)" }, { name: "strength", hint: "0-1, default 1 (less = blend with a plain resize)" },
     { name: "colour_fix", hint: "off / on (keep the colours of the picture before the model)" }];
   if (f.kind === "vs") return (f.args || []).map((a) => ({ name: a.name, hint: !a.type.startsWith("vnode") ? a.type + (a.opt ? "" : " (required)")
     : a.auto ? "clip - made automatically (or @group / @prev / @self)" : "clip: @group, @prev or @self" + (a.opt ? "" : " (required)") }));
@@ -704,6 +739,29 @@ const VK_ICON = {
   lib: '<svg viewBox="0 0 16 16"><path d="M2 3h12l-4.5 5.5V13l-3 1.5v-6z" fill="none" stroke="currentColor" stroke-width="1.3"/></svg>',
 };
 let VK_DRAG = null;                                 // {gid, i} of the card being dragged
+// ---- replace: the library opened on a chain item; "Use this instead" swaps it in place (position, on / off and group stay;
+// a model keeps its strength and colour fix, a filter starts with the new filter's own settings)
+function vsfReplace(g, i) {
+  const f = g.filters[i]; if (!f) return;
+  vsfBrowser(g, null, { only: f.type === "ai" ? "ai" : null, replace: { gid: g.id, i }, where: `replacing ${f.label || f.p.call}` });
+}
+function vsfReplaceMatch(f) {                        // the library entry of a chain item (so it is highlighted when the library opens)
+  const a = f.p && f.p.args || {};
+  return PICK.items.find((x) => (f.type === "ai" ? x.kind === "ai" && (x.variants || []).some((v) => v.path === a.model)
+    : f.eva ? x.kind === "eva" && x.id === f.type : f.type === "code" ? (f.from ? x.call === f.from : (x.kind === "node" || x.kind === "tpl") && x.name === f.label) : x.call === f.p.call));
+}
+function vsfReplaceDo(rp, f) {
+  const g = S.vs_groups.find((x) => x.id === rp.gid), old = g && g.filters[rp.i];
+  if (!old) { status("That item is not in the chain any more.", "err"); VSFB.replace = null; return; }
+  const keep = old.type === "ai" && f.kind === "ai" && old.p.args ? { strength: old.p.args.strength, colour_fix: old.p.args.colour_fix } : null, wasOn = old.on !== false;
+  if (f.kind === "eva" || f.kind === "tpl" || f.kind === "node") vsfAddBlock(g, f); else vsfAddTo(g, f);      // they add at the end of the group
+  const G = S.vs_groups.find((x) => x.id === rp.gid), nf = G.filters.pop();
+  G.filters[rp.i] = nf; nf.on = wasOn;
+  if (keep && nf.p && nf.p.args) { if (keep.strength !== undefined) nf.p.args.strength = keep.strength; if (keep.colour_fix !== undefined) nf.p.args.colour_fix = keep.colour_fix; }
+  vsgChanged();
+  status(`${old.label || old.p.call} replaced by ${nf.label || nf.p.call}.`, "ok");
+  const dl = $("vsfDlgFor"); if (dl) dl.textContent = `replacing ${nf.label || nf.p.call}`;
+}
 function vsfFilterRow(g, i) {
   const f = g.filters[i], open = vsfOpen[g.id] === i, isCode = f.type === "code";
   const card = el("div", "vk-card" + (f.on === false ? " off" : "") + (open ? " open" : ""));
@@ -740,18 +798,14 @@ function vsfFilterRow(g, i) {
     vsgChanged();
   });
   const title = el("b", "vk-title", f.label || f.p.call); title.title = (f.from || f.p.call || "") + " · click to show / hide";
-  title.onclick = toggle;
+  title.onclick = () => vsfReplace(g, i);              // the name opens the library on this item: pick another to replace it (the arrow opens its settings)
   const chev = el("button", "vk-ib vk-chev"); chev.innerHTML = `<svg viewBox="0 0 16 16"><path d="${open ? "M4 10l4-4 4 4" : "M4 6l4 4 4-4"}" fill="none" stroke="currentColor" stroke-width="1.7"/></svg>`; chev.title = open ? "Close" : "Open"; chev.onclick = (e) => { e.stopPropagation(); toggle(); };
   const on = el("label", "switch vk-sw"), onCb = document.createElement("input");      // the same switch as the group's
   onCb.type = "checkbox"; onCb.checked = f.on !== false; on.title = "On / off";
   onCb.onchange = () => { f.on = onCb.checked; vsgChanged(); };
   on.append(onCb, el("span"));
-  let engBtn = null;
-  if (f.type === "ai") {                             // a model node: Engine sits in the header (its name is the title, its file is in the settings)
-    engBtn = el("button", "vk-eng", "⚙ Engine"); engBtn.title = "TensorRT engine settings (precision, shapes, build command)";
-    engBtn.onclick = (e) => { e.stopPropagation(); vsfEngineOpen(g, i, false); };
-  }
-  head.append(num, grip, title, el("span", "push"), ...(engBtn ? [engBtn] : []), chev, on,
+  if (f.type === "ai" && f.p.args && f.p.args.model) title.title = f.p.args.model + " · click to show / hide";   // the file is the tooltip; the engine was chosen in the model library
+  head.append(num, grip, title, el("span", "push"), chev, on,
     ib(VK_ICON.dup, "Duplicate", () => {
       if (g.filters.length === 1) {              // alone in its group: the copy is a group of its own, right after it
         const c = structuredClone(g); c.id = vsfNewGroup().id; if (c.filters[0]) delete c.filters[0].node;
@@ -792,7 +846,24 @@ function vsfFilterRow(g, i) {
     body.appendChild(codeEditor((f.p.args && f.p.args.code) || f.p.code || "clip = clip", (v) => { f.p.args = { ...(f.p.args || {}), code: v }; vsgChanged(); }, true));
     body.appendChild(el("div", "vk-foot", "`clip` in, `clip` out · Ctrl+Enter or clicking away applies it"));
   } else if (f.eva) body.appendChild(blockForm(f.type, f.p, () => vsgChanged()));
-  else {
+  else if (f.type === "ai") {                        // a model node: strength as a slider, colour fix as a switch (no model path, no engine button)
+    const form = el("div", "vsf-args ai-args"), A = f.p.args || (f.p.args = {});
+    const sv = Math.max(0, Math.min(1, parseFloat(A.strength ?? "1"))); const s0 = Number.isNaN(sv) ? 1 : sv;
+    const sl = el("input"); sl.type = "range"; sl.min = "0"; sl.max = "1"; sl.step = "0.05"; sl.value = String(s0);
+    const val = el("span", "ai-val", s0.toFixed(2));
+    sl.oninput = () => { val.textContent = (+sl.value).toFixed(2); };
+    sl.onchange = () => { f.p.args = { ...f.p.args, strength: String(+(+sl.value).toFixed(2)) }; vsgChanged(); };
+    const sw = el("label", "switch"), cb = document.createElement("input"); cb.type = "checkbox";
+    cb.checked = /^(on|1|true|yes)$/i.test(String(A.colour_fix ?? "off"));
+    cb.onchange = () => { f.p.args = { ...f.p.args, colour_fix: cb.checked ? "on" : "off" }; vsgChanged(); };
+    sw.append(cb, el("span"));
+    const wrap = el("div", "ai-sl"); wrap.append(sl, val);
+    const cap = el("div", "ai-cap"); cap.append(sw, el("span", "dim", "Keep the input's colour and brightness"));
+    const l1 = el("label", null, "Strength"), l2 = el("label", null, "Colour fix");
+    l1.title = "0 = a plain resize, 1 = the model's full result"; l2.title = "Wavelet colour fix: the model's detail with the colour and brightness of its input";
+    form.append(l1, wrap, l2, cap);
+    body.appendChild(form);
+  } else {
     const form = el("div", "vsf-args"), spec = f.argspec || [];
     if (!spec.length) form.appendChild(el("div", "vsf-doc", "No settings."));
     for (const a of spec) {
@@ -847,6 +918,8 @@ function parseEngineArgs(text) {
     const d = shapes["--optShapes"] || shapes["--shapes"];
     if (d) { o.type = d.length === 5 || (d.length === 4 && +d[1] > 3) ? "vsr" : "image"; if (o.type === "vsr") o.frames = d.length === 5 ? +d[1] : (+d[1]) / 3; }
   }
+  const sh = shapes && shapes["--shapes"];
+  if (sh && sh.length === 4 && /^\d+$/.test(sh[2]) && /^\d+$/.test(sh[3])) o.fixedSize = [Math.ceil(+sh[3] / 8) * 8, Math.ceil(+sh[2] / 8) * 8];   // [W, H], multiples of 8
   o.unknown = unknown;
   return o;
 }
@@ -865,7 +938,7 @@ async function vsfEnginePending(path, label, settings, cb) {       // the same w
   add(info.kind === "onnx" ? "ONNX" : `PyTorch · ${info.arch}`); if (info.scale) add(`${info.scale}x`);
   add(info.fixed ? `fixed input ${info.fixed[0]}x${info.fixed[1]}` : "any input size");
   if (info.vsr) add(`video model: ${info.frames || "?"} frames in`);
-  add(`stored as ${info.precision}`);
+  add(`model file: ${info.precision}`);
   engineUi();
   $("engineDlg").classList.remove("hidden");
 }
@@ -886,7 +959,7 @@ async function vsfEngineOpen(g, i, isNew) {
   add(info.kind === "onnx" ? "ONNX" : `PyTorch · ${info.arch}`); if (info.scale) add(`${info.scale}x`);
   add(info.fixed ? `fixed input ${info.fixed[0]}x${info.fixed[1]}` : "any input size");
   if (info.vsr) add(`video model: ${info.frames || "?"} frames in`);
-  add(`stored as ${info.precision}`);
+  add(`model file: ${info.precision}`);
   engineUi();
   $("engineDlg").classList.remove("hidden");
 }
@@ -904,7 +977,9 @@ function engineUi(fillText = true) {
   const p = parseEngineArgs($("engArgs").value);
   $("engArgsNote").textContent = p.unknown.length ? `Not understood (ignored): ${p.unknown.join(" ")}` : "";
   $("engArgsNote").classList.toggle("err", !!p.unknown.length);
-  $("engNote").textContent = (e.precision !== "fp32" ? `The first frame checks the ${e.precision} engine against fp32; if the picture differs by more than 0.75 levels on average, fp32 is used for this model. ` : "")
+  $("engNote").textContent = (e.precision === "bf16" && i.kind !== "onnx" ? "Warning: TensorRT may not be able to build BF16 for this kind of PyTorch model (FDAT / pixel-shuffle upsamplers fail): the build then reports it and the model runs on PyTorch. FP16 is the safe choice. " : "")
+    + (p.fixedSize && !i.fixed ? `Typed size: the engine is built for exactly ${p.fixedSize[0]}×${p.fixedSize[1]} (W×H, rounded up to multiples of 8). The picture is resized to it before the model, as fixed-size models do, so its shape changes if it differs; write H and W as letters (1x3xHxW) to follow the picture. ` : "")
+    + (e.precision !== "fp32" ? `The first frame checks the ${e.precision} engine against fp32; if the picture differs by more than 0.75 levels on average, fp32 is used for this model. ` : "")
     + (e.shape === "dynamic" && !i.fixed ? "Dynamic: one engine for every picture size in the range (no rebuild when the size changes); if TensorRT cannot build the whole range, a static engine per size is used. " : "")
     + (i.kind !== "onnx" ? "PyTorch models (.pth / .safetensors): the engine is built per picture size; the precision applies. " : "")
     + "Engines are kept in engines\\.";
@@ -918,7 +993,7 @@ function engineDone(save, build) {
   }
   const { g, f } = engTarget(), i = ENG.i;
   if (!f) return;
-  if (!save) { if (ENG.isNew) { g.filters.splice(i, 1); vsfOpen[g.id] = -1; vsgChanged(); } return; }
+  if (!save) { if (ENG.isNew) { g.filters.splice(i, 1); vsfOpen[g.id] = -1; if (!g.filters.length) S.vs_groups = S.vs_groups.filter((x) => x.id !== g.id); vsgChanged(); } return; }   // nothing chosen: no empty group left behind
   f.p.engine = { ...ENG.e };
   f.p.args = { ...f.p.args, strength: String(ENG.strength) };
   delete f.p.args.preset;                          // the engine settings replace the preset
@@ -1144,7 +1219,7 @@ function sync() {
   for (const c of $$("[data-bind]")) {
     const v = getv(c.dataset.bind);
     if (c.classList.contains("seg")) for (const b of c.children) b.classList.toggle("on", b.dataset.v === String(v));
-    else if (c.classList.contains("stepper")) { const i = c.querySelector("input"); if (document.activeElement !== i) i.value = v; }
+    else if (c.classList.contains("stepper")) { const i = c.querySelector("input"); if (i && document.activeElement !== i) i.value = v; }
     else if (c.type === "checkbox") c.checked = !!v;
     else if (document.activeElement !== c) c.value = v;
   }
@@ -3726,7 +3801,6 @@ function renderRangeBoxes() {
     }
     const f = el("div", "field"); f.append(el("label", null, "Applies to"), seg); box.appendChild(f);
     if (!only) { g.classList.toggle("editing-range", false); continue; }   // the whole episode: no ranges (they are kept, and come back with Specific ranges)
-    if (!rangeList(key).length) box.appendChild(el("div", "note", "No range yet: the step is off everywhere until you add one. Type the first and last frame below, or drag the step onto the Timeline."));
     for (const r of rangeList(key)) {
       const row = el("div", "rng" + (S.rangeSel === r.id ? " sel" : ""));
       const dot = el("span", "rdot"); dot.style.background = rangeColor(key);
@@ -3751,10 +3825,11 @@ function renderRangeBoxes() {
     add.onclick = go;
     for (const i of [inA, inB]) i.onkeydown = (e) => { if (e.key === "Enter") go(); };
     add.title = "Add the range From - To (both frames included). Nothing typed: 1/30 of the video at the playhead";
-    if (only) {
-      const ff = el("div", "field rng-frames"), wrap = el("div", "rng-fr");
-      wrap.append(inA, el("span", "muted", "to"), inB, add);
-      ff.append(el("label", null, "Frames"), wrap); box.appendChild(ff);
+    if (only) {                                    // one compact row: the warning (when no range yet), the frames, + Range and the hint
+      const line = el("div", "rng-line");
+      if (!rangeList(key).length) { const w = el("span", "rng-warn", "No range yet: off everywhere · or drag the step onto the Timeline"); w.title = "The step does nothing until you add a range: type the first and last frame and press + Range, or drag the step onto the Timeline."; line.appendChild(w); }
+      line.append(inA, el("span", "muted", "to"), inB, add);
+      box.appendChild(line);
     }
     g.classList.toggle("editing-range", !isVs && rangeList(key).some((r) => r.id === S.rangeSel));
   }
@@ -4153,59 +4228,45 @@ function initPresets() {
   renderPresets();
 }
 
-// ---------------------------------------------------------------- updates (app/update.js in the main process)
-const UPD = { info: null, state: "idle", hidden: false };
-function updBanner() {
-  const b = $("updBanner"), i = UPD.info;
-  b.classList.toggle("hidden", !i || !i.newer || UPD.hidden);
-  if (!i || !i.newer) return;
-  const mb = i.asset ? Math.round(i.asset.size / 1048576) + " MB" : "";
-  $("updTitle").textContent = `${i.name || i.latest} is available`;
-  $("updText").textContent = UPD.state === "downloading" ? "Downloading…" : UPD.state === "unpack" ? "Unpacking…"
-    : UPD.state === "ready" ? "Downloaded. Restart to install it (your settings and engine stay)."
-    : UPD.state === "error" ? UPD.error : `You have ${i.current}.${mb ? " Download " + mb + "." : ""}`;
-  $("updBar").classList.toggle("hidden", !["downloading", "unpack"].includes(UPD.state));
-  $("btnUpdGo").textContent = UPD.state === "ready" ? "Restart & install" : UPD.state === "downloading" || UPD.state === "unpack" ? "Cancel" : "Update";
-  $("btnUpdLater").classList.toggle("hidden", UPD.state === "downloading" || UPD.state === "unpack");
-}
+// ---------------------------------------------------------------- updates (app/update.js asks GitHub; tools\updater.cs installs)
+// Check (at start, or "Check now"): no newer version = a line of text; a newer one = a dialog with the choice. "Update now" closes this app and
+// EVA updater.exe shows its own window with a progress bar, installs and starts the app again. "Later" is remembered for that version
+// (the start-up check does not ask again for it; "Check now" always does).
+const UPD = { info: null };
 async function updCheck(manual) {
   if (manual) $("updStatus").textContent = "Checking…";
-  const r = await window.api.updateCheck();
-  if (r.error) {
-    if (manual) $("updStatus").textContent = `Could not check: ${r.error}`;
-    return;
-  }
-  UPD.info = r; UPD.hidden = false;
+  let r; try { r = await window.api.updateCheck(); } catch (e) { r = { error: String(e) }; }
+  if (r.error) { if (manual) $("updStatus").textContent = `Could not check: ${r.error}`; return; }
+  UPD.info = r;
   $("updStatus").textContent = r.newer ? `${r.latest} is available (you have ${r.current}).` : `You have the latest version (${r.current}).`;
-  if (r.newer) log(`Update available: ${r.name || r.latest} (you have ${r.current})`, "ok");
-  updBanner();
+  if (!r.newer) return;                              // nothing to install: the line in Settings > Updates says so
+  log(`Update available: ${r.name || r.latest} (you have ${r.current})`, "ok");
+  if (manual || S.upd_later !== r.latest) updDialog();
 }
-async function updGo() {
-  if (UPD.state === "downloading" || UPD.state === "unpack") { await window.api.updateCancel(); return; }
-  if (UPD.state === "ready") {
-    if (S.busy || QUEUE.running) { status("Finish (or stop) the export first - installing restarts the app.", "err"); return; }
-    if (!confirm(`Install ${UPD.info.latest} now?\n\nEVA toolkit closes, the new files are copied over this folder and the new version starts. ` +
-                 "Your settings, the installed engine, engines\\, temp\\ and your own filters stay.")) return;
-    const r = await window.api.updateInstall();
-    if (r.error) { UPD.state = "error"; UPD.error = r.error; updBanner(); }
-    return;
-  }
-  UPD.state = "downloading"; updBanner();
-  const r = await window.api.updateDownload();
-  if (r.error) { UPD.state = r.error === "cancelled" ? "idle" : "error"; UPD.error = `Download failed: ${r.error}`; }
-  else { UPD.state = "ready"; log(`Update ${UPD.info.latest} downloaded - restart to install it.`, "ok"); }
-  updBanner();
+function updDialog() {
+  const i = UPD.info; if (!i || !i.newer) return;
+
+  const mb = i.asset ? (i.asset.size / 1048576 >= 100 ? Math.round(i.asset.size / 1048576) : (i.asset.size / 1048576).toFixed(1)) + " MB" : "";
+  $("updDlgTitle").textContent = `EVA toolkit ${i.latest} is available`;
+  $("updDlgText").textContent = `You have ${i.current}. ${i.kind === "code" ? "This is a small update (only the program changed)" : "This is the full update"}${mb ? ", " + mb : ""}.`;
+  const n = String(i.notes || "").trim();
+  $("updDlgNotes").textContent = n.length > 700 ? n.slice(0, 700) + "…" : n; $("updDlgNotes").classList.toggle("hidden", !n);
+  $("updDlgNote").textContent = i.portable ? "Update now closes EVA toolkit. A small window shows the progress, installs it and starts EVA toolkit again. Your settings, engine and filters stay."
+    : "This copy runs from the source folder: update it with git pull. The installer works in the portable copy (the zip).";
+  $("btnUpdYes").disabled = !i.portable;
+  $("updDlg").classList.remove("hidden");
+}
+async function updYes() {
+  if (S.busy || (typeof QUEUE !== "undefined" && QUEUE.running)) { status("Finish (or stop) the export first - updating closes EVA toolkit.", "err"); return; }
+  $("btnUpdYes").disabled = true; $("updDlgNote").textContent = "Starting the updater…";
+  const r = await window.api.updateRun();
+  if (r && r.error) { $("btnUpdYes").disabled = false; $("updDlgNote").textContent = r.error; status(r.error, "err"); }
 }
 function initUpdates() {
-  $("btnUpdGo").onclick = updGo;
+  $("btnUpdYes").onclick = updYes;
   $("btnUpdNotes").onclick = () => window.api.openRelease();
-  $("btnUpdLater").onclick = () => { UPD.hidden = true; updBanner(); };
+  $("btnUpdLater").onclick = () => { if (UPD.info && UPD.info.newer) { S.upd_later = UPD.info.latest; saveSettings(); } $("updDlg").classList.add("hidden"); };
   $("btnUpdCheck").onclick = () => updCheck(true);
-  window.api.onUpdate((m) => {
-    if (m.stage === "download") { UPD.state = "downloading"; $("updFill").style.width = (m.total ? 100 * m.got / m.total : 0).toFixed(1) + "%"; }
-    else if (m.stage === "unpack") { UPD.state = "unpack"; $("updFill").style.width = "100%"; }
-    updBanner();
-  });
   if (S.auto_update !== false && !window.__selftest) setTimeout(() => updCheck(false).catch(() => {}), 4000);
 }
 

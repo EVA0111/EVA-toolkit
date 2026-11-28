@@ -33,9 +33,7 @@ contextBridge.exposeInMainWorld("api", {
   onDeps: (cb) => ipcRenderer.on("deps-event", (_e, msg) => cb(msg)),
   // updates
   updateCheck: () => ipcRenderer.invoke("update-check"),
-  updateDownload: () => ipcRenderer.invoke("update-download"),
-  updateCancel: () => ipcRenderer.invoke("update-cancel"),
-  updateInstall: () => ipcRenderer.invoke("update-install"),
+  updateRun: () => ipcRenderer.invoke("update-run"),
   openRelease: () => ipcRenderer.invoke("open-release"),
   onUpdate: (cb) => ipcRenderer.on("update-event", (_e, msg) => cb(msg)),
 });
