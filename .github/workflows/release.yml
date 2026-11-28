@@ -1,0 +1,74 @@
+name: Build the portable release
+
+# Push a tag like v0.4-alpha and this builds the portable zip (EVAtoolkit-<tag>.zip), the small code-only update zip
+# (EVAtoolkit-<tag>-code-b<BASE>.zip, what the app's updater takes when only the program changed) and publishes both as a
+# GitHub release. Run it by hand (Actions > Build the portable release > Run workflow) for a test build: the zips are kept
+# as a workflow artifact and nothing is published.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Name for a test build, e.g. v0.4-alpha (nothing is published)"
+        default: "v0.0-test"
+
+permissions:
+  contents: write
+
+jobs:
+  portable:
+    runs-on: windows-latest
+    env:
+      TAG: ${{ github.event.inputs.tag || github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+
+      - name: The tag must match the app's version
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $pkg = (Get-Content app/package.json -Raw | ConvertFrom-Json).version
+          $num = ($env:TAG -replace '^v', '') -replace '-.*$', ''
+          if (-not $pkg.StartsWith($num)) { throw "Tag $env:TAG does not match app/package.json version $pkg (and VERSION in tools/build_portable.py). Fix the version first." }
+          "Tag $env:TAG matches version $pkg"
+
+      - name: Install Electron
+        working-directory: app
+        run: npm ci
+
+      - name: Build the portable folder, the zip and the code update
+        run: python tools/build_portable.py "dist/EVAtoolkit-$env:TAG" --zip
+
+      - name: The files
+        shell: pwsh
+        run: Get-ChildItem dist -Filter *.zip | Select-Object Name, @{n="MB";e={[math]::Round($_.Length/1MB,1)}}
+
+      - name: Keep the zips (test builds)
+        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: EVAtoolkit-${{ env.TAG }}
+          path: dist/*.zip
+          retention-days: 7
+
+      - name: Publish the release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*.zip
+          prerelease: ${{ contains(github.ref_name, 'alpha') }}
+          generate_release_notes: true
+          body: |
+            Download **EVAtoolkit-${{ github.ref_name }}.zip**, unpack it anywhere and start `EVA toolkit.exe`. Copies that are already installed update themselves: *Settings > Updates > Check now*.
+            The small `-code-b…` zip is only for the app's updater.
