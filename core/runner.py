@@ -748,7 +748,7 @@ class JobRunner:
                     m = re.match(r"Frame: (\d+)/(\d+)", line)
                     if m:
                         self.log(None, int(m[1]), int(m[2]))
-                    elif line.strip() and "API 3" not in line:
+                    elif line.strip() and "API 3" not in line and "differs from one already registered" not in line:
                         self.log(line.strip())
                 else:
                     m = re.match(r"PROGRESS (\d+) (\d+)", line)
@@ -756,7 +756,7 @@ class JobRunner:
                         self.log(None, int(m[1]), int(m[2]))
                     elif line.startswith("RESULT "):
                         return json.loads(line[7:])
-                    elif line.strip() and "API 3" not in line:
+                    elif line.strip() and "API 3" not in line and "differs from one already registered" not in line:
                         self.log(line.strip())
             else:
                 buf += ch

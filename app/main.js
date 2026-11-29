@@ -78,7 +78,8 @@ function startBackend() {
     }
   });
   readline.createInterface({ input: py.stderr }).on("line", (line) => {
-    if (line && !line.includes("API 3") && !line.includes("API3")) {
+    // two lines that are noise: old plugins (API 3) and TensorRT telling that the vs-mlrt plugin and the Python side each brought their own logger
+    if (line && !line.includes("API 3") && !line.includes("API3") && !line.includes("differs from one already registered")) {
       if (!/DeprecationWarning|UserWarning/.test(line)) logf("ENGINE", line.slice(0, 4000));
       if (win) win.webContents.send("backend-event", { event: "stderr", msg: line });
     }
