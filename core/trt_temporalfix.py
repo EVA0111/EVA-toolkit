@@ -1,12 +1,13 @@
-"""TemporalFix AI on TensorRT without the vs-mlrt plugin.
+"""TemporalFix AI on TensorRT through the vs-mlrt plugin (PyPI: vapoursynth-mlrt-trt, VapourSynth API 4).
 
-vs-mlrt's vstrt plugin uses VapourSynth API 3, which VapourSynth R81 no longer loads. This runs the same
-TemporalFix ONNX models with the TensorRT Python package instead: the engine is built once per strength and
-frame size (cached in ./engines), inference runs on GPU buffers owned by PyTorch, and frames are prepared
-exactly like vs_temporalfix does (clamped RGBH, 7 frames: n-3 .. n+3, concatenated to 21 channels).
+The engine is built here once per strength and frame size (the TensorRT Python package, cached in ./engines; strengths in between
+blend the weights of the two neighbouring models, as vs_temporalfix does) and run by the plugin's core.trt.Model on the seven
+frames n-3 .. n+3 (RGBH, clamped) - no Python in the frame loop. vs_temporalfix's own tensorrt backend is not used: with
+VapourSynth R81 it fails in _get_engine (core.trt.Version() returns str, the library calls .decode() on it).
+Before 2026-11-29 this module ran the engine itself from Python on every frame, believing the plugin was API 3: only the GitHub
+build of vs-mlrt is; the PyPI one is current (thanks to the person who pointed that out).
 """
 import os
-from collections import OrderedDict
 
 import vapoursynth as vs
 import paths  # noqa: E402  (core/paths.py: every folder in one place)
@@ -18,10 +19,14 @@ MODELS = {0: "temporalfix_s0_v1_op18_fp16.onnx", 1: "temporalfix_s1_v1.1_op18_fp
 
 
 def available():
-    """True when TensorRT and a usable CUDA PyTorch are installed."""
+    """True when the vs-mlrt TensorRT plugin loads, matches the TensorRT Python package, and a CUDA GPU runs kernels."""
     try:
-        import tensorrt  # noqa: F401
+        import tensorrt
         import torch
+        info = core.trt.Version()
+        v = lambda x: int(x.decode() if isinstance(x, bytes) else x)
+        if v(info["tensorrt_version"]) // 100 != int(tensorrt.__version__.split(".")[0]) * 100 + int(tensorrt.__version__.split(".")[1]):
+            return False                                  # an engine built by one TensorRT cannot be loaded by another
         if not torch.cuda.is_available():
             return False
         (torch.ones(8, device="cuda") * 2).sum().item()
@@ -100,61 +105,24 @@ def build_engine(strength, w, h, log=print):
 
 
 def temporalfix(clip, strength=2, log=print):
-    """clip: RGB (any float/int). Returns RGBH with TemporalFix AI applied (strength 1-3, integer)."""
-    import numpy as np
-    import tensorrt as trt
-    import torch
+    """clip: RGB (any float/int). Returns RGBH with TemporalFix AI applied (strength 0-3, fractions blend two models)."""
     from vs_temporalfix.utils import gen_shifts
 
-    strength = round(max(0.0, min(3.0, float(strength))), 2)       # 0-3, fractions blend two models
+    strength = round(max(0.0, min(3.0, float(strength))), 2)
     if strength <= 0:
         return clip
     w, h = clip.width, clip.height
     path = build_engine(strength, w, h, log)
 
-    runtime = trt.Runtime(__import__('nnbackend').trt_logger(trt))
-    with open(path, "rb") as f:
-        engine = runtime.deserialize_cuda_engine(f.read())
-    if engine is None:                                   # stale engine (driver / TensorRT update): rebuild
+    src = core.std.Expr(core.resize.Point(clip, format=vs.RGBS), "x 0 max 1 min")        # clamped, like vs_temporalfix
+    src = core.resize.Point(src, format=vs.RGBH)
+    shifts = gen_shifts(src, radius=3)                   # n-3 .. n+3 (the edges repeat)
+    try:
+        out = core.trt.Model(shifts, engine_path=path, num_streams=1, device_id=0)
+    except vs.Error as e:
+        if not any(k in str(e).lower() for k in ("serializ", "deserializ")):
+            raise
+        log("TemporalFix TensorRT: the engine does not load (a TensorRT or driver update?) - building it again...")
         os.remove(path)
-        with open(build_engine(strength, w, h, log), "rb") as f:
-            engine = runtime.deserialize_cuda_engine(f.read())
-    ctx = engine.create_execution_context()
-    ctx.set_input_shape("input", (1, 21, h, w))
-    dev = torch.device("cuda", 0)
-    inp = torch.empty((1, 21, h, w), dtype=torch.float16, device=dev)
-    out = torch.empty((1, 3, h, w), dtype=torch.float16, device=dev)
-    ctx.set_tensor_address("input", inp.data_ptr())
-    ctx.set_tensor_address("output", out.data_ptr())
-    stream = torch.cuda.Stream(device=dev)
-    import nnbackend
-    lock = nnbackend.TRT_LOCK                            # one lock for every TensorRT engine in the process
-    cache = OrderedDict()                                # frame index -> [3, h, w] half tensor on the GPU
-
-    def to_gpu(frame, idx):
-        t = cache.pop(idx, None)
-        if t is None:
-            a = np.empty((3, h, w), dtype=np.float16)
-            for p in range(3):
-                a[p] = np.asarray(frame[p])
-            t = torch.from_numpy(a).to(dev, non_blocking=True)
-        cache[idx] = t
-        while len(cache) > 12:
-            cache.popitem(last=False)
-        return t
-
-    def infer(n, f):
-        dst = f[3].copy()
-        with lock, torch.cuda.stream(stream):
-            for i, idx in enumerate(range(n - 3, n + 4)):
-                inp[0, 3 * i:3 * i + 3] = to_gpu(f[i], idx)
-            ctx.execute_async_v3(stream.cuda_stream)
-            res = out[0].cpu().numpy()                   # synchronises the stream
-        for p in range(3):
-            np.copyto(np.asarray(dst[p]), res[p])
-        return dst
-
-    clip = core.std.Expr(core.resize.Point(clip, format=vs.RGBS), "x 0 max 1 min")
-    clip = core.resize.Point(clip, format=vs.RGBH)
-    shifts = gen_shifts(clip, radius=3)                  # n-3 .. n+3 (edges repeat)
-    return core.std.ModifyFrame(clip, clips=shifts, selector=infer)
+        out = core.trt.Model(shifts, engine_path=build_engine(strength, w, h, log), num_streams=1, device_id=0)
+    return core.std.CopyFrameProps(out, src)             # not the props of the shifted -3 clip

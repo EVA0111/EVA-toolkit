@@ -33,6 +33,7 @@ vapoursynth-bwdif==5.1
 vapoursynth-composite==2
 vapoursynth-edgemasks==4.1
 vapoursynth-mlrt-ort==16.2
+vapoursynth-mlrt-trt==17.1
 vapoursynth-mvtools==29
 vapoursynth-mvutensils==9
 vapoursynth-resize2==0.5.1
