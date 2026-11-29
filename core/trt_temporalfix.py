@@ -117,12 +117,18 @@ def temporalfix(clip, strength=2, log=print):
     src = core.std.Expr(core.resize.Point(clip, format=vs.RGBS), "x 0 max 1 min")        # clamped, like vs_temporalfix
     src = core.resize.Point(src, format=vs.RGBH)
     shifts = gen_shifts(src, radius=3)                   # n-3 .. n+3 (the edges repeat)
+    # two CUDA streams + CUDA graphs: 195 -> 265 fps at 720x480 (RTX 5070 Ti). Past full HD one stream keeps the VRAM down.
+    opts = dict(num_streams=2 if w * h <= 1920 * 1088 else 1, device_id=0, use_cuda_graph=1)
     try:
-        out = core.trt.Model(shifts, engine_path=path, num_streams=1, device_id=0)
+        out = core.trt.Model(shifts, engine_path=path, **opts)
     except vs.Error as e:
-        if not any(k in str(e).lower() for k in ("serializ", "deserializ")):
+        msg = str(e).lower()
+        if "serializ" in msg:
+            log("TemporalFix TensorRT: the engine does not load (a TensorRT or driver update?) - building it again...")
+            os.remove(path)
+            out = core.trt.Model(shifts, engine_path=build_engine(strength, w, h, log), **opts)
+        elif "use_cuda_graph" in msg or "num_streams" in msg:          # a plugin without these options
+            out = core.trt.Model(shifts, engine_path=path, device_id=0)
+        else:
             raise
-        log("TemporalFix TensorRT: the engine does not load (a TensorRT or driver update?) - building it again...")
-        os.remove(path)
-        out = core.trt.Model(shifts, engine_path=build_engine(strength, w, h, log), num_streams=1, device_id=0)
     return core.std.CopyFrameProps(out, src)             # not the props of the shifted -3 clip
