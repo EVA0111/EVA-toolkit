@@ -1,4 +1,4 @@
-# EVA toolkit v0.4 alpha
+# EVA toolkit v0.41 alpha
 
 Restores NTSC and PAL DVD video, other video files and still images: anime, cartoons and live action.
 A Windows desktop app (Electron front-end, Python + VapourSynth engine, PyTorch / TensorRT networks).
@@ -9,7 +9,7 @@ A Windows desktop app (Electron front-end, Python + VapourSynth engine, PyTorch 
 
 ## Download and run
 
-1. Download **`EVAtoolkit-v0.4-alpha.zip`** from [Releases](../../releases) (about 0.5 GB).
+1. Download **`EVAtoolkit-v0.41-alpha.zip`** from [Releases](../../releases) (about 0.5 GB).
 2. Unpack it anywhere: another drive or a USB disk is fine.
 3. Start **`EVA toolkit.exe`**.
 4. **First start:** the *Dependencies* window installs what the engine needs with one click, into `runtime\` next to
@@ -45,6 +45,13 @@ Optional: `Self-test.bat` checks every stage on test footage it makes itself.
   sound **and picture** sync check, and cuts joined exactly. Stills are saved as 16-bit PNG.
 * Opens `.iso` images, `VIDEO_TS` folders and Blu-ray `BDMV` folders directly. Damaged discs: undecodable frames are
   found in seconds and replaced.
+
+## New in v0.41 alpha
+
+* **TemporalFix AI on the vs-mlrt plugin**: it now runs through the `vapoursynth-mlrt-trt` plugin from PyPI (VapourSynth API 4) with two CUDA
+  streams and CUDA graphs, instead of a Python round trip on every frame: 195 to 265 fps on the engine alone (720x480), identical output.
+  Thanks to the reader who pointed out that the PyPI build is current. The Dependencies window installs the plugin on the first start after the update.
+* **Automatic builds**: pushing a tag builds the portable zip and the small code-only update zip on GitHub and publishes the release.
 
 ## New in v0.4 alpha
 
@@ -99,8 +106,14 @@ large binaries): drop your own `.dll` plugins into `my_filters\plugins`.
 ### Build the release
 
 ```powershell
-python tools\build_portable.py dist\EVAtoolkit-v0.4-alpha --zip
+python tools\build_portable.py dist\EVAtoolkit-v0.41-alpha --zip
 ```
+
+## Credits
+
+* **TemporalFix AI and classic**: [vs_temporalfix](https://github.com/pifroggi/vs_temporalfix) by **pifroggi**. Its trained models and its classic filter
+  are what the stabilizer's *TemporalFix AI* and *TemporalFix classic* methods run (EVA toolkit builds the TensorRT engine and runs it through the
+  vs-mlrt plugin; see `core/trt_temporalfix.py`). Please star and support the original.
 
 ## Licence
 
