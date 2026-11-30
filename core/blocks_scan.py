@@ -20,7 +20,17 @@ TIMEOUT = 90
 
 
 def versions():
+    """what the compatibility results were made with. Your own plugins (my_filters/plugins) are loaded first: the scan loads them, so the
+    list must be the same wherever it is asked (the engine did not load them -> every opening of the library looked stale and ran the
+    ~40 s scan again)"""
     import vapoursynth as vs
+    if HERE not in sys.path:
+        sys.path.insert(0, HERE)
+    try:
+        import blocks
+        blocks.load_my_plugins()
+    except Exception:                                    # noqa: BLE001
+        pass
     try:
         from importlib.metadata import version
         jet = version("vsjetpack")

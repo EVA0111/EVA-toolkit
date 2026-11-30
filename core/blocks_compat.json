@@ -101,7 +101,7 @@
    "zsmooth:PluginVersion(major=0, minor=20)"
   ]
  },
- "made": "2026-11-28 12:44",
+ "made": "2026-11-30 20:56",
  "results": {
   "vs:akarin.DLISR": {
    "status": "hidden",
@@ -6184,6 +6184,7 @@
    "status": "ok",
    "formats": [
     "YUV420P8",
+    "YUV420P16",
     "YUV444P8",
     "YUV444P16",
     "YUV444PS",
