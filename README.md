@@ -1,4 +1,4 @@
-# EVA toolkit v0.41 alpha
+# EVA toolkit v0.42 alpha
 
 Restores NTSC and PAL DVD video, other video files and still images: anime, cartoons and live action.
 A Windows desktop app (Electron front-end, Python + VapourSynth engine, PyTorch / TensorRT networks).
@@ -9,7 +9,7 @@ A Windows desktop app (Electron front-end, Python + VapourSynth engine, PyTorch 
 
 ## Download and run
 
-1. Download **`EVAtoolkit-v0.41-alpha.zip`** from [Releases](../../releases) (about 0.5 GB).
+1. Download **`EVAtoolkit-v0.42-alpha.zip`** from [Releases](../../releases) (about 0.5 GB).
 2. Unpack it anywhere: another drive or a USB disk is fine.
 3. Start **`EVA toolkit.exe`**.
 4. **First start:** the *Dependencies* window installs what the engine needs with one click, into `runtime\` next to
@@ -45,6 +45,14 @@ Optional: `Self-test.bat` checks every stage on test footage it makes itself.
   sound **and picture** sync check, and cuts joined exactly. Stills are saved as 16-bit PNG.
 * Opens `.iso` images, `VIDEO_TS` folders and Blu-ray `BDMV` folders directly. Damaged discs: undecodable frames are
   found in seconds and replaced.
+
+## New in v0.42 alpha
+
+* **The filter list opens at once.** It used to run the ~45 s compatibility test of every filter each time the library was opened; the saved results
+  were never recognised as current once the extra plugins were added. Now: 0.2 s.
+* **TensorRT's "logger differs from one already registered" notice** (harmless, from TemporalFix AI and the upscaler engines sharing a process) no longer fills the log.
+* **Script window**: loading another script, *Rebuild from settings* or opening a new source clears the old error mark, Check message and preview-to-line chip.
+  Manual scripting (edit, Check, preview to a line, outside .vpy scripts, export with either) was tested end to end on a real DVD title.
 
 ## New in v0.41 alpha
 
@@ -106,7 +114,7 @@ large binaries): drop your own `.dll` plugins into `my_filters\plugins`.
 ### Build the release
 
 ```powershell
-python tools\build_portable.py dist\EVAtoolkit-v0.41-alpha --zip
+python tools\build_portable.py dist\EVAtoolkit-v0.42-alpha --zip
 ```
 
 ## Credits
