@@ -244,7 +244,7 @@ async function scriptOpen(given) {                  // given = {path, text} (alr
   if (!r) return;
   if (!S.info) { status("Open the video the script is for first: its sound and subtitles come from there.", "err"); return; }
   if (S.script && S.script !== r.text && !confirm("Replace the script in the editor with " + basename(r.path) + "?")) return;
-  S.script = r.text; S.scriptFile = basename(r.path); S.scriptLine = null;
+  S.script = r.text; S.scriptFile = basename(r.path); scedClear();
   $("scriptBox").value = r.text;
   goto("adjust"); scriptStateUi(); rmodeSync(); scedRefresh(); schedulePreview(30); sync();
   log(`Script loaded: ${r.path}`, "ok");
@@ -256,6 +256,10 @@ async function scriptOpen(given) {                  // given = {path, text} (alr
     status(`${basename(r.path)}: ${c.width}x${c.height} ${c.format}, ${c.fps} fps, ${c.frames} frames.${w}`, w ? "err" : "ok");
     scedRefresh();
   } catch { /* logged */ }
+}
+function scedClear() {                              // another script (loaded, rebuilt from the settings, a new source): nothing of the old one stays on screen
+  SCE.info = null; SCE.err = null; SCE.ext = []; S.scriptLine = null;
+  const m = $("scriptMsg"); if (m) { m.className = "note"; m.textContent = ""; }
 }
 function scedShowError(line, msg) { SCE.err = line ? { line, msg } : null; scedRefresh(); }
 function scedPreviewError(e) {                       // a script error in the preview: mark its line

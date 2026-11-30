@@ -1486,7 +1486,7 @@ async function loadVideo(path) {
     const restored = autosaveRestore(path, S.info.frames);
     if (restored) { sync(); log("Your auto-saved settings for this source came back (View > Auto-save settings).", "ok"); }
     if (S.script) {                              // an edited script belongs to the source it was written for
-      S.script = null; refreshScript(true);
+      S.script = null; scedClear(); refreshScript(true);
       log("Your edited script was for the previous source: the new one starts from its settings again (Script step).", "warn");
     }
     $("discBox").classList.add("hidden");
@@ -2619,7 +2619,7 @@ function bind() {
   box.addEventListener("keydown", (e) => {
     if (e.key === "Tab" && !e.defaultPrevented) { e.preventDefault(); const a = box.selectionStart; box.setRangeText("    ", a, box.selectionEnd, "end"); box.dispatchEvent(new Event("input")); }
   });
-  $("btnScriptReset").onclick = () => { S.script = null; S.scriptFile = null; refreshScript(true); schedulePreview(); sync(); };
+  $("btnScriptReset").onclick = () => { S.script = null; S.scriptFile = null; scedClear(); refreshScript(true); schedulePreview(); sync(); };
   $("btnScriptCheck").onclick = checkScript;
   $("btnScriptSave").onclick = saveScript;
   $("btnScriptOpen").onclick = () => scriptOpen();
