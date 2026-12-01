@@ -9,7 +9,7 @@ A Windows desktop app (Electron front-end, Python + VapourSynth engine, PyTorch 
 
 ## Download and run
 
-1. Download **`EVAtoolkit-v0.43-alpha.zip`** from [Releases](../../releases) (about 0.5 GB).
+1. Download **`EVAtoolkit-v0.43.zip`** from [Releases](../../releases) (about 0.5 GB).
 2. Unpack it anywhere: another drive or a USB disk is fine.
 3. Start **`EVA toolkit.exe`**.
 4. **First start:** the *Dependencies* window installs what the engine needs with one click, into `runtime\` next to
