@@ -3681,6 +3681,161 @@ def chain_context(job, before=False):
     return blocks.chain_context(job, before)
 
 
+AVS_FORMATS = {(1, 1): vs.YUV420P8, (1, 0): vs.YUV422P8, (0, 0): vs.YUV444P8, (2, 0): vs.YUV411P8, (2, 2): vs.YUV420P8}
+
+
+_AVS_BRIDGES = []
+
+
+def avisynth_dir():
+    """my_filters\\avisynth: your 64-bit AviSynth plugins (.dll, loaded for every AviSynth step) and function files (.avsi, imported)"""
+    d = os.path.join(paths.MY_FILTERS, "avisynth")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def avisynth(clip, job, script, slave=None):
+    """AviSynth step: runs AviSynth code on the picture of the chain and returns the result. `last` in the code is the picture.
+    It runs in the installed 64-bit AviSynth+ inside this process (core/avsbridge.py): all its 64-bit plugins and the .avsi files
+    of my_filters\avisynth work, 8-16 bit YUV / gray / planar RGB pass as they are. Only when no 64-bit AviSynth+ is installed
+    (or `slave` names an AvsProxy host) the older 32-bit route through AvsProxy is used."""
+    if slave is None:
+        import avsbridge
+        ok, why = avsbridge.available()
+        if ok:
+            f = clip.format
+            fit = avsbridge.fit_format(clip)
+            first = next((l for l in str(script).splitlines() if l.strip()), "")
+            keep_depth = bool(re.match(r"#\s*avisynth.*(keep|native|high)[\s_-]*(bit)?[\s_-]*(depth|bits?)", first, re.I))
+            if not keep_depth and fit.bits_per_sample != 8:      # most AviSynth plugins are 8-bit only (TComb, TDeint, ...): 8-bit by default
+                fit = core.query_video_format(fit.color_family, vs.INTEGER, 8, fit.subsampling_w, fit.subsampling_h)
+            c = clip if fit.id == f.id else core.resize.Bicubic(clip, format=fit.id, dither_type="error_diffusion")
+            try:
+                out, br = avsbridge.run(c, str(script), avisynth_dir(), os.path.join(paths.TEMP, "avs_autoload64"))
+                out.get_frame(0)                          # a mistake that only shows when a frame is made (a plugin, a bad argument)
+            except avsbridge.AvsError as e:
+                text = str(e).strip()
+                ln = re.findall(r"line (\d+)", text)
+                first = re.sub(r"\s*\([^()]*line \d+[^()]*\)\s*$", "", text.splitlines()[0] if text else "").strip() or "error"
+                if len(text.splitlines()) > 1 and "line" not in text.splitlines()[0]:
+                    first = text.splitlines()[0].strip()
+                raise RuntimeError("AviSynth: " + first + (f" (line {ln[-1]} of your AviSynth code)" if ln else "")) from None
+            # the AviSynth environment lives as long as the clip (the clip's frame function holds it) and frees itself after
+            if out.format.id != f.id:
+                out = core.resize.Bicubic(out, format=f.id, dither_type="error_diffusion")
+            if out.num_frames == clip.num_frames:
+                out = core.std.CopyFrameProps(out, clip)
+            return out
+        if not os.path.isfile(os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "SysWOW64", "AviSynth.dll")):
+            raise RuntimeError("AviSynth: " + why)
+    return _avisynth_proxy(clip, job, script, slave)
+
+
+def _avisynth_proxy(clip, job, script, slave=None):
+    """32-bit route (AvsProxy): runs AviSynth code on the picture of the chain and returns the result. `last` in the code is the picture. It runs in
+    AviSynth+ (64-bit, installed on this PC) through the AvsProxy plugin (avsproxy.dll + avshost_native.exe in my_filters\\plugins), one host
+    process per step. AviSynth sees 8-bit YUV only (the plugin refuses more bits and RGB): the picture is converted to the matching 8-bit
+    YUV format with dithering and back to the chain's own format afterwards. Plugins and .avsi files in my_filters\\avisynth are loaded first.
+    slave = a different AvsProxy host (e.g. a 32-bit one for 32-bit AviSynth plugins)."""
+    import tempfile
+    if not hasattr(core, "avsw"):
+        import blocks
+        blocks.load_my_plugins()
+    if not hasattr(core, "avsw"):
+        raise RuntimeError("AviSynth step: the AvsProxy plugin is missing (avsproxy.dll and avshost_native.exe belong in my_filters\\plugins).")
+    d = avisynth_dir()
+    # the folder is an AviSynth plugin folder: AviSynth's own autoload takes the plugins and .avsi files it can use when a function
+    # is called (a whole collection, 32-bit plugins, runtime DLLs and old copies of a script can all sit there)
+    # The AvsProxy host is 32-bit: only the 32-bit plugins (and the .avsi files) of the folder are offered to it, in a staging folder
+    # (a 64-bit plugin makes AviSynth stop with "Cannot load a 64 bit DLL in 32 bit Avisynth").
+    stage = os.path.join(paths.TEMP, "avs_autoload")
+    os.makedirs(stage, exist_ok=True)
+    want = set()
+    for n in os.listdir(d):
+        src = os.path.join(d, n)
+        low = n.lower()
+        if not os.path.isfile(src):
+            continue
+        if low.endswith(".dll"):
+            try:
+                with open(src, "rb") as fh:
+                    b = fh.read(4096)
+                off = int.from_bytes(b[0x3C:0x40], "little")
+                if int.from_bytes(b[off + 4:off + 6], "little") != 0x14C:
+                    continue                                     # not 32-bit
+            except (OSError, ValueError):
+                continue
+        elif not low.endswith(".avsi"):
+            continue
+        want.add(n)
+        dst = os.path.join(stage, n)
+        try:
+            if not os.path.isfile(dst) or os.path.getmtime(dst) < os.path.getmtime(src) or os.path.getsize(dst) != os.path.getsize(src):
+                shutil.copy2(src, dst)
+        except OSError:
+            pass
+    for n in os.listdir(stage):
+        if n not in want:
+            try:
+                os.remove(os.path.join(stage, n))
+            except OSError:
+                pass
+    pre = ['AddAutoloadDir("%s")' % stage.replace("\\", "/")]
+    code ="\n".join(pre + [str(script)])
+    f = clip.format
+    mat = "709" if clip.height > 576 else "170m"
+    if f.color_family == vs.GRAY:
+        tgt = vs.GRAY8
+    elif f.color_family == vs.RGB:
+        tgt = vs.YUV444P8
+    else:
+        tgt = AVS_FORMATS.get((f.subsampling_w, f.subsampling_h), vs.YUV420P8)
+    c8 = clip
+    if f.id != tgt:
+        kw = dict(matrix_s=mat) if f.color_family == vs.RGB else {}
+        c8 = core.resize.Bicubic(clip, format=tgt, dither_type="error_diffusion", **kw)
+    log = os.path.join(tempfile.gettempdir(), f"eva_avs_{os.getpid()}_{abs(hash(code)) % 10**8}.log")
+    try:
+        os.remove(log)
+    except OSError:
+        pass
+    args = dict(clips=[c8], clip_names=["last"], slave_log=log)
+    if slave:
+        args["slave"] = str(slave)
+    try:
+        out = core.avsw.Eval(code, **args)
+        out.get_frame(0)                                  # the host runs the script now: its errors come here
+    except vs.Error as e:
+        msg = ""
+        try:
+            tail = open(log, encoding="utf-8", errors="replace").read()
+            t = tail.strip()
+            m = re.findall(r"AvisynthError_?: (.+)", t)
+            if m:
+                text = re.sub(r"\s*\(\(null\), line \d+, column \d+\)\s*$", "", m[-1]).strip()
+                ln = re.findall(r"line (\d+), column \d+", t)
+                msg = text + (f" (line {max(1, int(ln[-1]) - len(pre))} of your AviSynth code)" if ln else "")
+        except OSError:
+            pass
+        if not msg:
+            sysdir = os.environ.get("SystemRoot", r"C:\Windows")
+            msg = ("AviSynth+ (64-bit) is not installed - get it from github.com/AviSynth/AviSynthPlus/releases" if not os.path.isfile(os.path.join(sysdir, "System32", "AviSynth.dll"))
+                   else str(e))
+        raise RuntimeError("AviSynth: " + msg) from None
+    finally:
+        pass
+    try:
+        os.remove(log)
+    except OSError:
+        pass
+    if out.format.id != f.id:
+        kw = dict(matrix_in_s=mat) if f.color_family == vs.RGB else {}
+        out = core.resize.Bicubic(out, format=f.id, dither_type="error_diffusion", **kw)
+    if out.num_frames == clip.num_frames:
+        out = core.std.CopyFrameProps(out, clip)
+    return out
+
+
 def chain_finish(clip, ctx):
     import blocks
     return blocks.chain_finish(clip, ctx)
@@ -3865,8 +4020,11 @@ def locate_source_frame(job, src_n):
 
 def _timecode_durations(path, n_frames):
     """Frame durations (seconds) from an mkv timecodes v2 file."""
-    with open(path, encoding="utf-8") as f:
-        ts = [float(l) for l in f if l.strip() and not l.startswith("#")]
+    try:
+        with open(path, encoding="utf-8") as f:
+            ts = [float(l) for l in f if l.strip() and not l.startswith("#")]
+    except (OSError, ValueError):                        # the analysis is still running (timecodes.txt comes last) or was cleared: CFR timing
+        return None
     d = [(b - a) / 1000 for a, b in zip(ts, ts[1:])]
     d.append(1001 / 24000)
     return d[:n_frames] if len(d) >= n_frames else None

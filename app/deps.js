@@ -20,6 +20,7 @@ function layout(root) {
     ffprobe: path.join(rt, "ffmpeg", "ffprobe.exe"),
     stampFf: path.join(rt, "ffmpeg", "dvdrestore-ffmpeg.txt"),
     mkvmerge: path.join(rt, "mkvtoolnix", "mkvmerge.exe"),
+    avisynth: path.join(rt, "avisynth", "AviSynth.dll"),
     downloads: path.join(rt, "downloads"),
     req: path.join(root, "core", "requirements.txt"),
     reqView: path.join(root, "core", "requirements-vsview.txt"),
@@ -40,6 +41,12 @@ const COMPONENTS = [
   { id: "mkvtoolnix", name: "MKVToolNix", what: "puts video, audio and subtitles together (.mkv)", size: 31e6, required: true,
     url: "https://mkvtoolnix.download/windows/releases/103.0/mkvtoolnix-64-bit-103.0.7z", file: "mkvtoolnix-103.0.7z" },
   { id: "vsview", name: "vsview (optional)", what: "frame-accurate preview window for the Script step", size: 700e6, required: false },
+  // the portable "files only" build of AviSynth+ (GPL, downloaded from its own release page, nothing is installed system-wide). An installed
+  // AviSynth+ (64-bit) counts too and is the one used.
+  { id: "avisynth", name: "AviSynth+ 64-bit (optional)", what: "runs the AviSynth code step: your AviSynth plugins and scripts (not needed for anything else)",
+    size: 19e6, required: false,
+    url: "https://github.com/AviSynth/AviSynthPlus/releases/download/v3.7.6/AviSynthPlus_3.7.6_20261025-filesonly.7z",
+    file: "AviSynthPlus_3.7.6_20261025-filesonly.7z" },
 ];
 
 function hashFile(p) {
@@ -60,6 +67,7 @@ function check(root) {
   st.mkvtoolnix = fs.existsSync(L.mkvmerge) ? "ok" : "missing";
   const wantV = hashFile(L.reqView), haveV = readStamp(L.stampView);
   st.vsview = !haveV || st.python !== "ok" ? "missing" : (haveV === wantV ? "ok" : "update");
+  st.avisynth = fs.existsSync(path.join(process.env.SystemRoot || "C:\\Windows", "System32", "AviSynth.dll")) || fs.existsSync(L.avisynth) ? "ok" : "missing";
   const list = COMPONENTS.map((c) => ({ id: c.id, name: c.name, what: c.what, size: c.size, required: c.required, state: st[c.id] }));
   const ready = list.every((c) => !c.required || c.state === "ok");
   return { ready, list, folder: L.rt };
@@ -72,7 +80,7 @@ function download(url, dest, onProgress, signal) {
     const part = dest + ".part";
     const out = fs.createWriteStream(part);
     const req = net.request({ url, redirect: "follow" });
-    req.setHeader("User-Agent", "EVAtoolkit/0.42");
+    req.setHeader("User-Agent", "EVAtoolkit/0.43");
     let got = 0, total = 0, last = 0;
     const abort = () => { try { req.abort(); } catch {} out.destroy(); reject(new Error("cancelled")); };
     if (signal) signal.onCancel = abort;
@@ -122,6 +130,42 @@ function freeBytes(dir) {
 }
 
 // ---------------------------------------------------------------- installers
+
+// Unpacks an archive into dest. Windows' own tar.exe opens .zip but on some Windows 10 builds cannot read .7z ("LZMA codec is unsupported"):
+// then an installed 7-Zip is used, or the official standalone 7zr.exe (7-Zip 26.06, public domain; downloaded once, SHA-256 checked).
+const SEVENZR = { url: "https://github.com/ip7z/7zip/releases/download/26.06/7zr.exe", file: "7zr-26.06.exe",
+                  sha256: "e80db2dad715a6c5adabe292d31ed54e11f4e9b99ca349827b50573b175891bc" };
+
+function sha256(p) { try { return crypto.createHash("sha256").update(fs.readFileSync(p)).digest("hex"); } catch { return ""; } }
+
+async function sevenZip(L, id, ui, signal) {
+  for (const base of [process.env.ProgramFiles, process.env["ProgramFiles(x86)"], process.env.ProgramW6432]) {
+    const x = base && path.join(base, "7-Zip", "7z.exe");
+    if (x && fs.existsSync(x)) return x;                       // the user's own 7-Zip
+  }
+  const dst = path.join(L.rt, "tools", SEVENZR.file);
+  if (sha256(dst) === SEVENZR.sha256) return dst;
+  fs.mkdirSync(path.dirname(dst), { recursive: true });
+  ui.status(id, "downloading");
+  ui.log(id, "tar.exe cannot open .7z files on this Windows - downloading 7-Zip's extractor (0.6 MB)");
+  await download(SEVENZR.url, dst, (g, t) => ui.progress(id, g, t), signal);
+  if (sha256(dst) !== SEVENZR.sha256) { fs.rmSync(dst, { force: true }); throw new Error("the downloaded 7-Zip extractor did not match its checksum - try again"); }
+  return dst;
+}
+
+async function unpack(L, arc, dest, id, ui, signal) {
+  fs.mkdirSync(dest, { recursive: true });
+  if (!process.env.EVA_FORCE_7Z) {                            // EVA_FORCE_7Z=1: test the 7-Zip route on a PC where tar works
+    try { await run(TAR, ["-xf", arc, "-C", dest], {}, null, signal); return; }
+    catch (e) {
+      if ((signal && signal.cancelled) || !/\.7z$/i.test(arc)) throw e;
+      rmrf(dest); fs.mkdirSync(dest, { recursive: true });      // whatever tar half-wrote
+    }
+  }
+  const x = await sevenZip(L, id, ui, signal);
+  ui.status(id, "unpacking");
+  await run(x, ["x", "-y", "-bso0", "-bsp0", "-o" + dest, arc], {}, null, signal);
+}
 
 async function get(L, c, ui, signal) {
   fs.mkdirSync(L.downloads, { recursive: true });
@@ -174,8 +218,8 @@ async function installFfmpeg(L, c, ui, signal) {
   const zip = await get(L, c, ui, signal);
   ui.status(c.id, "unpacking");
   const tmp = path.join(L.downloads, "ffmpeg-unpack");
-  rmrf(tmp); fs.mkdirSync(tmp, { recursive: true });
-  await run(TAR, ["-xf", zip, "-C", tmp], {}, null, signal);
+  rmrf(tmp);
+  await unpack(L, zip, tmp, c.id, ui, signal);
   const top = fs.readdirSync(tmp).find((d) => fs.existsSync(path.join(tmp, d, "bin", "ffmpeg.exe")));
   if (!top) throw new Error("ffmpeg.exe was not in the download");
   const dst = path.dirname(L.ffmpeg);
@@ -189,28 +233,47 @@ async function installFfmpeg(L, c, ui, signal) {
   rmrf(tmp); fs.rmSync(zip, { force: true });
 }
 
+async function installAvisynth(L, c, ui, signal) {
+  const arc = await get(L, c, ui, signal);
+  ui.status(c.id, "unpacking");
+  const tmp = path.join(L.downloads, "avisynth-unpack");
+  rmrf(tmp);
+  await unpack(L, arc, tmp, c.id, ui, signal);
+  const top = fs.readdirSync(tmp).find((d) => fs.existsSync(path.join(tmp, d, "x64", "AviSynth.dll")));
+  if (!top) throw new Error("x64\\AviSynth.dll was not in the download");
+  const dst = path.dirname(L.avisynth);
+  rmrf(dst); fs.mkdirSync(dst, { recursive: true });
+  fs.copyFileSync(path.join(tmp, top, "x64", "AviSynth.dll"), L.avisynth);
+  fs.cpSync(path.join(tmp, top, "x64", "plugins"), path.join(dst, "plugins"), { recursive: true });
+  for (const f of ["gpl.txt", "lgpl_for_used_libs.txt", "OFL.TXT"]) {
+    const s = path.join(tmp, top, f);
+    if (fs.existsSync(s)) fs.copyFileSync(s, path.join(dst, f));
+  }
+  rmrf(tmp); fs.rmSync(arc, { force: true });
+}
+
 async function installMkv(L, c, ui, signal) {
   const arc = await get(L, c, ui, signal);
   ui.status(c.id, "unpacking");
   const dst = path.dirname(L.mkvmerge);
   fs.mkdirSync(dst, { recursive: true });
-  await run(TAR, ["-xf", arc, "-C", dst, "--strip-components=1", "mkvtoolnix/mkvmerge.exe"], {}, null, signal);
-  const tmp = path.join(L.downloads, "mkv-doc");
-  fs.mkdirSync(tmp, { recursive: true });
-  try {
-    await run(TAR, ["-xf", arc, "-C", tmp, "mkvtoolnix/doc/COPYING.txt"], {}, null, signal);
-    fs.copyFileSync(path.join(tmp, "mkvtoolnix", "doc", "COPYING.txt"), path.join(dst, "COPYING.txt"));
-  } catch {}
+  const tmp = path.join(L.downloads, "mkv-unpack");
   rmrf(tmp);
-  if (!fs.existsSync(L.mkvmerge)) throw new Error("mkvmerge.exe was not in the download");
+  await unpack(L, arc, tmp, c.id, ui, signal);
+  const top = fs.readdirSync(tmp).find((d) => fs.existsSync(path.join(tmp, d, "mkvmerge.exe")));
+  if (!top) { rmrf(tmp); throw new Error("mkvmerge.exe was not in the download"); }
+  fs.copyFileSync(path.join(tmp, top, "mkvmerge.exe"), L.mkvmerge);
+  const doc = path.join(tmp, top, "doc", "COPYING.txt");
+  if (fs.existsSync(doc)) fs.copyFileSync(doc, path.join(dst, "COPYING.txt"));
+  rmrf(tmp);
   fs.rmSync(arc, { force: true });
 }
 
 // installs every missing / outdated component (+ vsview when asked); ui = {status, progress, log}
-async function install(root, { vsview = false } = {}, ui, signal) {
+async function install(root, { vsview = false, avisynth = false } = {}, ui, signal) {
   const L = layout(root);
   const st = Object.fromEntries(check(root).list.map((c) => [c.id, c.state]));
-  const todo = COMPONENTS.filter((c) => st[c.id] !== "ok" && (c.required || (c.id === "vsview" && vsview)));
+  const todo = COMPONENTS.filter((c) => st[c.id] !== "ok" && (c.required || (c.id === "vsview" && vsview) || (c.id === "avisynth" && avisynth)));
   const need = todo.reduce((a, c) => a + c.size, 0) * 1.6;      // download + unpacked
   fs.mkdirSync(L.rt, { recursive: true });
   if (freeBytes(L.rt) < need)
@@ -224,6 +287,7 @@ async function install(root, { vsview = false } = {}, ui, signal) {
       else if (c.id === "packages") await installPackages(L, "packages", L.req, L.stamp, ui, signal);
       else if (c.id === "ffmpeg") await installFfmpeg(L, c, ui, signal);
       else if (c.id === "mkvtoolnix") await installMkv(L, c, ui, signal);
+      else if (c.id === "avisynth") await installAvisynth(L, c, ui, signal);
       else if (c.id === "vsview") await installPackages(L, "vsview", L.reqView, L.stampView, ui, signal);
       ui.status(c.id, "ok");
     } catch (e) {
@@ -248,4 +312,4 @@ function syncLayout(root) {
   return { made, missing };
 }
 
-module.exports = { check, install, syncLayout, layout, COMPONENTS, download };
+module.exports = { check, install, syncLayout, layout, COMPONENTS, download, installAvisynth, installFfmpeg, installMkv };

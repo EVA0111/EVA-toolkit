@@ -1,4 +1,4 @@
-# EVA toolkit v0.42 alpha
+# EVA toolkit v0.43 alpha
 
 Restores NTSC and PAL DVD video, other video files and still images: anime, cartoons and live action.
 A Windows desktop app (Electron front-end, Python + VapourSynth engine, PyTorch / TensorRT networks).
@@ -9,7 +9,7 @@ A Windows desktop app (Electron front-end, Python + VapourSynth engine, PyTorch 
 
 ## Download and run
 
-1. Download **`EVAtoolkit-v0.42-alpha.zip`** from [Releases](../../releases) (about 0.5 GB).
+1. Download **`EVAtoolkit-v0.43-alpha.zip`** from [Releases](../../releases) (about 0.5 GB).
 2. Unpack it anywhere: another drive or a USB disk is fine.
 3. Start **`EVA toolkit.exe`**.
 4. **First start:** the *Dependencies* window installs what the engine needs with one click, into `runtime\` next to
@@ -45,6 +45,24 @@ Optional: `Self-test.bat` checks every stage on test footage it makes itself.
   sound **and picture** sync check, and cuts joined exactly. Stills are saved as 16-bit PNG.
 * Opens `.iso` images, `VIDEO_TS` folders and Blu-ray `BDMV` folders directly. Damaged discs: undecodable frames are
   found in seconds and replaced.
+
+## New in v0.43 alpha
+
+* **AviSynth code step.** Add an *AviSynth code* node (Add a filter) and write a normal AviSynth script in it: comments, variables, `return`,
+  your own plugins and `.avsi` functions (put them in `my_filters\avisynth`). `last` is the picture of the chain. It runs in the real
+  64-bit AviSynth+ inside EVA (no helper process; 8 to 16 bit pictures, gray and planar RGB pass through). Scripts that deinterlace or
+  IVTC (TDeint, QTGMC, TFM, SRestore ...) go in the *Telecine & interlacing* group with **do the IVTC myself** on.
+  AviSynth+ itself: use the one installed on the PC, or tick **Also download AviSynth+** in the Dependencies window (19 MB, portable, nothing
+  installed system-wide).
+* **Fix: the Dependencies window failed on some Windows 10 builds** ("tar.exe: LZMA codec is unsupported" for ffmpeg and MKVToolNix,
+  [#1](../../issues/1)). Windows' own `tar` cannot read `.7z` there; EVA now uses an installed 7-Zip or downloads 7-Zip's small official
+  extractor (0.6 MB, checksum-verified) and carries on.
+* **Fix: fft3dfilter and composite did not load on a PC without FFTW** (self-test failure in the same report). EVA now ships FFTW and the
+  Visual C++ runtime next to its plugins (`my_filters\plugins\_libs`).
+* **Fix: a custom code node inside a filter group did not run at all.** Found while testing the AviSynth node.
+* **Ctrl+Z / Ctrl+Y** (also Ctrl+Shift+Z) in every node's code box, its description and the Script editor.
+* **Fixes:** a preview error in the status bar goes away when the preview works again; *Preview in vsview* no longer stops when the VFR
+  analysis is not finished (it shows constant frame rate timing then).
 
 ## New in v0.42 alpha
 
@@ -114,7 +132,7 @@ large binaries): drop your own `.dll` plugins into `my_filters\plugins`.
 ### Build the release
 
 ```powershell
-python tools\build_portable.py dist\EVAtoolkit-v0.42-alpha --zip
+python tools\build_portable.py dist\EVAtoolkit-v0.43-alpha --zip
 ```
 
 ## Credits

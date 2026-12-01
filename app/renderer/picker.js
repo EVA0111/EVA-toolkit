@@ -12,6 +12,8 @@ const PICK = { items: [], cats: [], cat: "all", chip: "all", sel: null, showUnte
 const PICK_EVA_OK = new Set(["deblend_ai", "aa", "cleanup", "xtalk", "deblock", "halos", "chroma", "neutral", "stab", "still_lock",
                              "sharpen", "lines", "format", "jet_qtgmc", "jet_dfttest", "jet_aa"]);
 const PICK_TEMPLATES = [
+  { name: "AviSynth code", desc: "Run AviSynth code on the picture (`last`). Needs AviSynth+ 64-bit installed (its own plugins work too); more plugins (.dll, 64-bit) and functions (.avsi) go in my_filters\\avisynth. The picture is 8-bit by default (most AviSynth plugins need that); add 'keep bit depth' to the first line to keep 10/16-bit. A script that deinterlaces or does the IVTC itself (TDeint, QTGMC, TFM, SRestore): turn on 'do the IVTC myself' in this group, so it gets the raw interlaced picture.",
+    code: "# AviSynth script - `last` is the picture of the chain; end with `return clip` or just let the last line be the result.\n# Deinterlacing / IVTC in this script: switch 'do the IVTC myself' on for this group (the script then gets the raw interlaced picture).\n# Plugins (.dll) and functions (.avsi) in my_filters\\avisynth load by themselves. The picture is 8-bit; write `# AviSynth script - keep bit depth` above to keep 10/16-bit.\nsrc = last\nwork = src.Blur(0.5)\nreturn work" },
   { name: "Mask merge (two ways through a mask)", desc: "Strong denoise in flat areas, the original lines kept - a branch and a mask in a few lines.",
     code: "import vstools, vsmasktools\nstrong = core.zsmooth.FluxSmoothST(clip, temporal_threshold=12, spatial_threshold=12)   # way 1: strong\nmask = vsmasktools.Kirsch.edgemask(vstools.get_y(clip)).std.Maximum()   # the outlines\nclip = core.std.MaskedMerge(strong, clip, mask, first_plane=True)" },
   { name: "Only some frames (a frame range)", desc: "A filter on source frames A to B only (as numbered on the Timeline).",
@@ -522,7 +524,11 @@ function pyVal(v, raw) {                              // a setting as Python: pl
 function filterCode(type, p, label) {
   p = p || {};
   const args = Object.entries(p.args || {}).filter(([, v]) => v !== "" && v != null);
-  if (type === "code") return (p.code || (p.args && p.args.code) || "clip = clip").trim();
+  if (type === "code") {
+    const c = (p.code || (p.args && p.args.code) || "clip = clip").trim();
+    if (/^\s*#\s*avisynth\b/i.test(c)) return 'clip = dr.avisynth(clip, job, r"""\n' + c + '\n""")';   // an AviSynth script in the Python script window
+    return c;
+  }
   if (type === "vs") return `clip = core.${p.call}(clip${args.map(([k, v]) => `, ${k}=${pyVal(v)}`).join("")})`;
   if (type === "jet") { const mod = p.call.split(".")[0]; return `import ${mod}\nclip = ${p.call}(clip${args.map(([k, v]) => `, ${k}=${pyVal(v, true)}`).join("")})`; }
   const dict = (o) => "{" + Object.entries(o).map(([k, v]) => `'${k}': ${typeof v === "object" && v ? JSON.stringify(v).replace(/"/g, "'") : pyVal(v)}`).join(", ") + "}";
@@ -616,8 +622,45 @@ function filterTemplate(f) {
   if (need) L.push("# the app turns the result back into the chain's own format by itself");
   return L.join("\n");
 }
+// Undo / redo (Ctrl+Z, Ctrl+Y, Ctrl+Shift+Z) for a code box. The browser's own undo is lost whenever the box is changed by code (Tab, Enter,
+// completion, loading a script) or the card is redrawn, so the box keeps its own history. `key` names the history so a redrawn node keeps it.
+const UNDO_KEEP = new Map();
+function codeUndo(ta, key, afterChange) {
+  const st = (key && UNDO_KEEP.get(key)) || { stack: [], i: -1 };
+  if (key) UNDO_KEEP.set(key, st);
+  let timer = 0;
+  const snap = () => {
+    clearTimeout(timer); timer = 0;
+    const top = st.stack[st.i];
+    if (top && top.v === ta.value) { top.s = ta.selectionStart; top.e = ta.selectionEnd; return; }
+    st.stack.length = st.i + 1;                       // a new edit drops the redo steps
+    st.stack.push({ v: ta.value, s: ta.selectionStart, e: ta.selectionEnd });
+    if (st.stack.length > 400) st.stack.shift();
+    st.i = st.stack.length - 1;
+  };
+  const go = (d) => {
+    snap();                                           // what is typed now becomes a step first
+    const j = st.i + d;
+    if (j < 0 || j >= st.stack.length) return;
+    st.i = j;
+    const t = st.stack[j];
+    ta.value = t.v; ta.setSelectionRange(t.s, t.e);
+    ta.dispatchEvent(new Event("input")); ta.dispatchEvent(new Event("change"));
+    if (afterChange) afterChange();
+  };
+  if (!st.stack.length || st.stack[st.i].v !== ta.value) { st.stack.length = st.i + 1; st.stack.push({ v: ta.value, s: 0, e: 0 }); st.i = st.stack.length - 1; }
+  ta.addEventListener("input", () => { clearTimeout(timer); timer = setTimeout(snap, 350); });
+  ta.addEventListener("keydown", (e) => {
+    if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
+    const k = e.key.toLowerCase();
+    if (k === "z" && !e.shiftKey) { e.preventDefault(); e.stopImmediatePropagation(); go(-1); }
+    else if (k === "y" || (k === "z" && e.shiftKey)) { e.preventDefault(); e.stopImmediatePropagation(); go(1); }
+  }, true);
+  ta.undoSnap = snap;                                 // call before a change made by code, so it is its own step
+  return ta;
+}
 // a small code editor: coloured Python behind a transparent text area
-function codeEditor(value, onChange, numbers) {     // numbers: line numbers on the left
+function codeEditor(value, onChange, numbers, undoKey) {     // numbers: line numbers on the left
   const box = el("div", "cedit" + (numbers ? " nums" : "")), pre = el("pre", "cedit-hl"), ta = el("textarea", "cedit-ta");
   const gut = el("div", "cedit-gut"), area = el("div", "cedit-area");
   ta.spellcheck = false; ta.wrap = "off"; ta.value = value;
@@ -628,10 +671,11 @@ function codeEditor(value, onChange, numbers) {     // numbers: line numbers on 
     if (numbers) { gut.textContent = Array.from({ length: n }, (_, k) => k + 1).join("\n"); gut.style.height = ta.style.height; gut.scrollTop = ta.scrollTop; }
   };
   ta.addEventListener("input", paint);
+  codeUndo(ta, undoKey, paint);
   ta.addEventListener("scroll", () => { pre.scrollTop = ta.scrollTop; pre.scrollLeft = ta.scrollLeft; gut.scrollTop = ta.scrollTop; });
   ta.addEventListener("change", () => onChange(ta.value));
   ta.addEventListener("keydown", (e) => {
-    if (e.key === "Tab") { e.preventDefault(); const a = ta.selectionStart; ta.setRangeText("    ", a, ta.selectionEnd, "end"); paint(); }
+    if (e.key === "Tab") { e.preventDefault(); ta.undoSnap(); const a = ta.selectionStart; ta.setRangeText("    ", a, ta.selectionEnd, "end"); paint(); ta.undoSnap(); }
     if (e.key === "Enter" && e.ctrlKey) { e.preventDefault(); onChange(ta.value); }
   });
   if (numbers) { area.append(pre, ta); box.append(gut, area); } else box.append(pre, ta);
@@ -658,7 +702,7 @@ function blockForm(type, p, onChange) {           // the settings of an app stag
         inp = el("div", "seg"); for (const [k2, t] of q.options) { const b = el("button", v === k2 ? "on" : "", t); b.onclick = () => { p[q.key] = k2; onChange(); }; inp.appendChild(b); }
       } else { inp = el("select"); for (const [k2, t] of q.options || []) { const o = el("option", null, t); o.value = k2; inp.appendChild(o); } inp.value = v; inp.onchange = () => { p[q.key] = inp.value; onChange(); }; }
     } else if (q.kind === "bool") { inp = el("input"); inp.type = "checkbox"; inp.checked = !!v; inp.onchange = () => { p[q.key] = inp.checked; onChange(); }; }
-    else if (q.kind === "code") { inp = el("textarea", "vsf-code"); inp.rows = 6; inp.value = v; inp.onchange = () => { p[q.key] = inp.value; onChange(); }; }
+    else if (q.kind === "code") { inp = el("textarea", "vsf-code"); inp.rows = 6; inp.value = v; codeUndo(inp, null); inp.onchange = () => { p[q.key] = inp.value; onChange(); }; }
     else { inp = el("input"); inp.type = "number"; inp.value = v; if (q.min != null) inp.min = q.min; if (q.max != null) inp.max = q.max; if (q.step != null) inp.step = q.step;
            inp.onchange = () => { const n = parseFloat(inp.value); if (!isNaN(n)) { p[q.key] = q.kind === "int" ? Math.round(n) : n; onChange(); } }; }
     row.append(lab, inp); box.appendChild(row);

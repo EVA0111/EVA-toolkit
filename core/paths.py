@@ -23,3 +23,13 @@ def model(name):
 def tool(*parts):
     """path of a bundled tool in runtime/ (may not exist: then the installed one is used)"""
     return os.path.join(RUNTIME, *parts)
+
+
+# libraries some plugins need (FFTW, Visual C++ runtime): on PATH for this process too (the app's engine gets the same from main.js)
+_LIBS = os.path.join(MY_FILTERS, "plugins", "_libs")
+if os.path.isdir(_LIBS) and _LIBS.lower() not in os.environ.get("PATH", "").lower():
+    os.environ["PATH"] = _LIBS + os.pathsep + os.environ.get("PATH", "")
+    try:
+        os.add_dll_directory(_LIBS)
+    except (AttributeError, OSError):
+        pass

@@ -11,6 +11,7 @@ app/node_modules/
 # build output
 dist/
 *.exe
+!my_filters/plugins/avshost_native.exe
 *.zip
 
 __pycache__/

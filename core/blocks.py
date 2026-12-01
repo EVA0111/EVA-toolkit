@@ -354,9 +354,19 @@ def run_jet(clip, job, p, ctx):
     return _with_adapt(clip, p, call)
 
 
+def is_avisynth(code):
+    """a code box is an AviSynth script when its first line is the comment `# AviSynth ...`"""
+    for line in (code or "").splitlines():
+        if line.strip():
+            return bool(re.match(r"#\s*avisynth\b", line.strip(), re.I))
+    return False
+
+
 def run_code(clip, job, p, ctx):
-    if not p.get("code") and (p.get("args") or {}).get("code"):
-        p = dict(p, code=p["args"]["code"])          # a Custom code filter of a filter group
+    if (p.get("args") or {}).get("code"):
+        p = dict(p, code=p["args"]["code"])          # a Custom code filter of a filter group (params() has filled the default `code` in)
+    if is_avisynth(p.get("code")):
+        return _v().avisynth(clip, job, p["code"])
     ns = {"clip": clip, "core": core, "vs": vs, "job": job, "dr": _v(), "group": (ctx or {}).get("group_in") or clip,
           # a filter added as code: dr.block(..., ctx) lines, and the vs-jetpack defaults that use the picture's size
           "ctx": ctx if ctx is not None else chain_context(job), "Fraction": Fraction,

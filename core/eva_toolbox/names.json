@@ -87,6 +87,16 @@
    "Burn in subtitles, show frame numbers and properties"
   ],
   [
+   "dist",
+   "Distortion, wobble & haze",
+   "Remove warping, turbulence, heat haze and wobble inside the picture"
+  ],
+  [
+   "tile",
+   "Tiling, padding & overlaps",
+   "Split into tiles, pad / crop sizes, temporal windows - helpers around AI models"
+  ],
+  [
    "adv",
    "Advanced & helpers",
    "Expressions, merging, frame properties and building blocks for scripts"
@@ -1248,6 +1258,66 @@
   "vsexprtools.norm_expr": [
    "adv",
    "Pixel expression (normalized)"
+  ],
+  "vs_undistort.vs_undistort": [
+   "dist",
+   "Undistort - wobble / heat haze removal (AI)"
+  ],
+  "vs_tiletools.tile": [
+   "tile",
+   "Tile - split into tiles"
+  ],
+  "vs_tiletools.untile": [
+   "tile",
+   "Untile - put the tiles back together"
+  ],
+  "vs_tiletools.pad": [
+   "tile",
+   "Pad borders"
+  ],
+  "vs_tiletools.mod": [
+   "tile",
+   "Pad to a multiple (mod)"
+  ],
+  "vs_tiletools.crop": [
+   "tile",
+   "Crop padding (undo Pad / Mod)"
+  ],
+  "vs_tiletools.fill": [
+   "tile",
+   "Fill borders inwards"
+  ],
+  "vs_tiletools.autofill": [
+   "geo",
+   "Fill letterbox / pillarbox borders"
+  ],
+  "vs_tiletools.insert_overlaps": [
+   "tile",
+   "Insert overlaps (temporal windows)"
+  ],
+  "vs_tiletools.trim_overlaps": [
+   "tile",
+   "Trim overlaps (undo Insert overlaps)"
+  ],
+  "vs_tiletools.extend": [
+   "frm",
+   "Extend - add frames at start / end"
+  ],
+  "vs_tiletools.trim": [
+   "frm",
+   "Trim - remove what Extend added"
+  ],
+  "my.stabilizers.stab": [
+   "mo",
+   "Stab - remove small jitter and gate weave"
+  ],
+  "my.stabilizers.steady_camera": [
+   "mo",
+   "Steady camera - smooth handheld shake (Depan)"
+  ],
+  "my.stabilizers.jitter_only": [
+   "mo",
+   "Stab, repeated - for heavy jitter"
   ]
  },
  "rules": [
@@ -1343,6 +1413,55 @@
   "vstools": "adv",
   "vsexprtools": "adv",
   "akarin": "adv",
-  "vszip": "adv"
+  "vszip": "adv",
+  "abrz": "mask",
+  "anime4kcpp": "rs",
+  "areafilter": "mask",
+  "artyfox": "col",
+  "atwt": "den",
+  "bifrost": "ana",
+  "bore": "geo",
+  "cambi": "meas",
+  "checkmate": "ana",
+  "chromanr": "den",
+  "chromanrcuda": "den",
+  "cv_ccl": "mask",
+  "cv_hfs": "mask",
+  "cv_inpaint": "adv",
+  "dedot": "ana",
+  "descratch": "dbk",
+  "dotkill": "ana",
+  "edgefixer": "geo",
+  "eedi3": "aa",
+  "eedi3vk": "aa",
+  "ehist": "col",
+  "fel": "col",
+  "fftspectrum_rs": "meas",
+  "fpng": "adv",
+  "gifski": "adv",
+  "grain": "den",
+  "grwrld": "col",
+  "iccc": "col",
+  "imwri": "adv",
+  "julek": "adv",
+  "libp2p": "adv",
+  "manipmv": "mo",
+  "misc": "adv",
+  "mtcm": "mask",
+  "noise": "den",
+  "ocd": "den",
+  "ocr": "txt",
+  "psm": "meas",
+  "recon": "col",
+  "removedirt": "den",
+  "rgvs": "blur",
+  "ssimulacra2": "meas",
+  "timecube": "col",
+  "ttmpsm": "den",
+  "vmaf": "meas",
+  "webp": "adv",
+  "zbilateral": "blur",
+  "zboxblur": "blur",
+  "zscene": "frm"
  }
 }

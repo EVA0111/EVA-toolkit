@@ -63,7 +63,12 @@
   "vsrgtools.reconstruct": "needs regression clips from vsrgtools.regression - use a Custom code block",
   "akarin.DLVFX": "needs NVIDIA's Video Effects SDK (NvVFX), not installed",
   "std.Lut2": "needs a whole lookup table - std.Expr / akarin.Expr do the same with a formula",
-  "vsmasktools.diff_rescale": "a native-resolution check for HD anime (needs float32 descaling) - not for DVDs"
+  "vsmasktools.diff_rescale": "a native-resolution check for HD anime (needs float32 descaling) - not for DVDs",
+  "vs_tiletools.markdups": "needs the Vship plugin (libvship), which is not installed",
+  "vs_tiletools.skipdups": "needs the Vship plugin (libvship), which is not installed",
+  "vs_tiletools.crossfade": "takes two clips - use Custom code",
+  "vs_tiletools.croprandom": "random crops for training models, not for restoring",
+  "vs_tiletools.inpaint": "needs a mask clip - use Custom code (vs_tiletools.inpaint(clip, mask))"
  },
  "defaults": {
   "zsmooth.TTempSmooth": {
@@ -326,6 +331,9 @@
   "descale.Spline64": {
    "width": "@w",
    "height": "@h"
+  },
+  "vs_undistort.vs_undistort": {
+   "backend": "'tensorrt'"
   }
  },
  "needs": {
@@ -341,7 +349,9 @@
   "vsmasktools.diff_creditless": "nc_clip: the creditless opening / ending as a second video - use a Custom code block",
   "vsmasktools.diff_creditless_oped": "ncop / nced: the creditless opening and ending videos - use a Custom code block"
  },
- "adapt": {},
+ "adapt": {
+  "vs_undistort.vs_undistort": "RGBH"
+ },
  "notes": {
   "zsmooth.TTempSmooth": "scthresh 0 = no scene-change detection (that needs the miscfilters plugin); the app's Steady chain uses it the same way.",
   "vsdeinterlace.vinverse": "Before IVTC (on the telecined / interlaced frames) or on frames with leftover combing.",
@@ -358,10 +368,26 @@
   "vszip.AdaptiveBinarize": "clip2 (the local average) is made automatically - a box blur.",
   "std.SelectEvery": "cycle 5 / offsets 0,1,2,3 keeps 4 of every 5 frames (29.97 -> 23.976).",
   "descale.Debicubic": "width / height = the resolution the picture was made at (DVDs: usually their own size - set it lower only for an upscaled source).",
-  "vsdeinterlace.jivtc": "Before IVTC, on the 29.97 telecined frames: put the group above Telecine (or use it for your own IVTC)."
+  "vsdeinterlace.jivtc": "Before IVTC, on the 29.97 telecined frames: put the group above Telecine (or use it for your own IVTC).",
+  "vs_undistort.vs_undistort": "Removes wobble, warping, turbulence and heat haze inside the picture (Turbulence Mitigation Transformer). Not a stabilizer - stabilize first if the whole picture shakes. The first run builds a TensorRT engine for this picture size (a few minutes). Jumps every temp_window frames: raise window_overlap, or put Insert overlaps (vs_tiletools) before and Trim overlaps (fade=True) after.",
+  "vs_tiletools.tile": "Splits every frame into tiles (e.g. for an AI model that needs a fixed size or runs out of VRAM). Put Untile after the model.",
+  "vs_tiletools.untile": "Puts the tiles from Tile back together (also after an upscale). fade=True blends the overlaps instead of cutting them.",
+  "vs_tiletools.pad": "Adds borders (mirror, wrap, repeat, inpaint ...). Remove them later with Crop padding.",
+  "vs_tiletools.mod": "Pads the size to a multiple (e.g. 64 for AI models with size limits). Remove it later with Crop padding.",
+  "vs_tiletools.crop": "Removes what Pad / Mod added (works after a resize too).",
+  "vs_tiletools.insert_overlaps": "Repeats frames at window edges so temporal models (like Undistort) see context. Put Trim overlaps after.",
+  "vs_tiletools.trim_overlaps": "Removes the frames Insert overlaps added; fade=True crossfades across them (hides jumps between windows).",
+  "vs_tiletools.autofill": "Finds black / coloured borders (letterbox, pillarbox) and fills them from the picture. YUV only."
  },
  "prep": {
   "vsmasktools.stabilize_mask": "scene_detect",
   "zsmooth.Cnr4": "scene_detect"
+ },
+ "trust": {
+  "vs_undistort.vs_undistort": "tested on a DVD: TensorRT engine built once (~80 s), then 25 fps at 720x480 on an RTX 5070 Ti",
+  "vs_tiletools.untile": "works only after its partner (it undoes what that one did), so it cannot be tried on its own: Tile before it",
+  "vs_tiletools.crop": "works only after its partner (it undoes what that one did), so it cannot be tried on its own: Pad / Mod before it",
+  "vs_tiletools.trim": "works only after its partner (it undoes what that one did), so it cannot be tried on its own: Extend before it",
+  "vs_tiletools.trim_overlaps": "works only after its partner (it undoes what that one did), so it cannot be tried on its own: Insert overlaps before it"
  }
 }

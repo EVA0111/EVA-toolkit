@@ -1,6 +1,6 @@
 r"""Builds the shareable, portable EVA toolkit: one folder that runs from anywhere, nothing personal in it.
 
-    python tools\build_portable.py [destination] [--full] [--zip]     (default: dist\EVAtoolkit-v0.42-alpha)
+    python tools\build_portable.py [destination] [--full] [--zip]     (default: dist\EVAtoolkit-v0.43-alpha)
 
 Result (about 0.7 GB):
     EVA toolkit.exe        starts the app (tools\launcher.cs)     Self-test.bat    checks this PC can run everything
@@ -24,8 +24,8 @@ SRC = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ARGS = [a for a in sys.argv[1:] if not a.startswith("--")]
 FULL = "--full" in sys.argv
 ZIP = "--zip" in sys.argv
-DEST = ARGS[0] if ARGS else os.path.join(SRC, "dist", "EVAtoolkit-v0.42-alpha")
-VERSION = "0.42.0-alpha"
+DEST = ARGS[0] if ARGS else os.path.join(SRC, "dist", "EVAtoolkit-v0.43-alpha")
+VERSION = "0.43.0-alpha"
 BASE = "0.4"          # the heavy parts (models, plugins, Electron, runtime pins): bump it whenever one of them changes. A copy whose BASE equals the
                        # release's takes the small "-code-b<BASE>.zip" update (app + engine code); otherwise it takes the full zip
 PY = os.path.dirname(sys.executable)                      # the Python this runs with (3.12 with everything installed)
@@ -122,7 +122,7 @@ def python_runtime(dst):
 
 
 def readme(dst):
-    open(os.path.join(dst, "README.md"), "w", encoding="utf-8").write(rf"""# EVA toolkit v0.42 alpha (portable)
+    open(os.path.join(dst, "README.md"), "w", encoding="utf-8").write(rf"""# EVA toolkit v0.43 alpha (portable)
 
 Restores NTSC and PAL DVD video, other video files and still images - anime, cartoons and live action:
 
@@ -260,9 +260,12 @@ def main():
     os.makedirs(os.path.join(DEST, "my_filters", "plugins"), exist_ok=True)
     for n in ("example_filters.py", "stabilizers.py"):
         copy(os.path.join(SRC, "my_filters", n), os.path.join(DEST, "my_filters", n))
+    copytree(os.path.join(SRC, "my_filters", "plugins", "_libs"), os.path.join(DEST, "my_filters", "plugins", "_libs"))   # FFTW + VC runtime the plugins need
     for n in sorted(os.listdir(os.path.join(SRC, "my_filters", "plugins"))):         # the VapourSynth plugins added to the library (vsrepo, chaiNNer)
-        if n.lower().endswith((".dll", ".json")):
+        if n.lower().endswith((".dll", ".json")) or n.lower() == "avshost_native.exe":      # the exe is AvsProxy's AviSynth host
             copy(os.path.join(SRC, "my_filters", "plugins", n), os.path.join(DEST, "my_filters", "plugins", n))
+    os.makedirs(os.path.join(DEST, "my_filters", "avisynth"), exist_ok=True)               # your AviSynth plugins (.dll) and functions (.avsi)
+    copy(os.path.join(SRC, "my_filters", "avisynth", "README.txt"), os.path.join(DEST, "my_filters", "avisynth", "README.txt"))
     log("models/")
     for m in RUNTIME_MODELS + MODEL_CODE:
         s = os.path.join(SRC, "models", m)
@@ -311,6 +314,7 @@ def main():
             for f in os.listdir(os.path.join(DEST, d)):
                 if f.endswith(pat):
                     copy(os.path.join(DEST, d, f), os.path.join(top, d, f))
+        copytree(os.path.join(DEST, "my_filters", "plugins", "_libs"), os.path.join(top, "my_filters", "plugins", "_libs"))   # the small update brings them too
         for f in ("LICENSE", "README.md"):
             copy(os.path.join(DEST, f), os.path.join(top, f))
         shutil.make_archive(os.path.join(os.path.dirname(base), name), "zip", tmp, name)

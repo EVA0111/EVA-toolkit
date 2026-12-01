@@ -9,6 +9,7 @@ const PY_KW = new Set(("False None True and as assert async await break class co
 const SCRIPT_NAMES = ["clip", "job", "core", "vs", "dr", "ctx", "EPISODE", "vstools", "vsdenoise", "vsaa", "vsdehalo", "vsdeinterlace", "vsscale",
                       "vsmasktools", "vsrgtools", "vsdeband", "vskernels", "vsexprtools"];
 const SNIPPETS = [
+  ["AviSynth code", "clip = dr.avisynth(clip, job, \"\"\"\nlast.Blur(0.5)\n\"\"\")   # AviSynth+ 64-bit; `last` = the picture, plugins/.avsi from my_filters\\avisynth"],
   ["Deband", "import vsdeband\nclip = vsdeband.f3k_deband(clip, radius=16, thr=24)                      # smooth banding in flat gradients"],
   ["Denoise (FluxSmooth)", "clip = core.zsmooth.FluxSmoothST(clip, temporal_threshold=7, spatial_threshold=7)   # grain / noise"],
   ["Mask merge", "import vstools, vsmasktools\nstrong = core.zsmooth.FluxSmoothST(clip, temporal_threshold=12, spatial_threshold=12)   # way 1: strong\nmask = vsmasktools.Kirsch.edgemask(vstools.get_y(clip)).std.Maximum()   # the outlines\nclip = core.std.MaskedMerge(strong, clip, mask, first_plane=True)  # strong in flat areas, lines kept"],
@@ -42,6 +43,7 @@ function scedBuild() {
   box.addEventListener("scroll", () => { hl.scrollTop = box.scrollTop; hl.scrollLeft = box.scrollLeft; gut.scrollTop = box.scrollTop; scedAcHide(); });
   box.addEventListener("click", () => { scedPos(); scedAcHide(); });
   box.addEventListener("keyup", (e) => { if (!["ArrowUp", "ArrowDown"].includes(e.key) || !SCE.ac) scedPos(); });
+  codeUndo(box, "script", scedRefresh);
   box.addEventListener("keydown", scedKey, true);
   box.addEventListener("blur", () => setTimeout(scedAcHide, 150));
   scedRefresh();
@@ -120,7 +122,7 @@ function scedKey(e) {
     e.preventDefault(); e.stopImmediatePropagation();
     const a = box.selectionStart, ls = box.value.lastIndexOf("\n", a - 1) + 1, line = box.value.slice(ls, a);
     let ind = (/^\s*/.exec(line) || [""])[0]; if (/:\s*$/.test(line)) ind += "    ";
-    box.setRangeText("\n" + ind, a, box.selectionEnd, "end"); box.dispatchEvent(new Event("input"));
+    box.undoSnap && box.undoSnap(); box.setRangeText("\n" + ind, a, box.selectionEnd, "end"); box.dispatchEvent(new Event("input"));
   }
 }
 // ---------------------------------------------------------------- completion
@@ -201,7 +203,7 @@ function scedAcAccept() {
   const it = SCE.acItems[SCE.acSel]; if (!it) return scedAcHide();
   const box = $("scriptBox"), a = box.selectionStart, w = scedWordAt(), dot = w.lastIndexOf(".");
   const start = a - (dot >= 0 ? w.length - dot - 1 : w.length);
-  box.setRangeText(it.insert, start, a, "end");
+  box.undoSnap && box.undoSnap(); box.setRangeText(it.insert, start, a, "end");
   scedAcHide();
   box.dispatchEvent(new Event("input"));
   if (it.insert.endsWith(".")) setTimeout(() => scedAcShow(false), 0);
@@ -228,7 +230,7 @@ function scedSnippets(anchor) {
     const r = el("div", "ch-mi"); r.append(el("b", null, name), el("small", "mono", code.split("\n")[0].slice(0, 70)));
     r.onclick = () => {
       const box = $("scriptBox"), a = box.selectionStart, ls = box.value.lastIndexOf("\n", a - 1) + 1;
-      box.setRangeText(code + "\n", ls, ls, "end"); box.focus(); box.dispatchEvent(new Event("input")); menu.remove();
+      box.undoSnap && box.undoSnap(); box.setRangeText(code + "\n", ls, ls, "end"); box.focus(); box.dispatchEvent(new Event("input")); menu.remove();
     };
     menu.appendChild(r);
   }

@@ -836,14 +836,14 @@ function vsfFilterRow(g, i) {
   if (f.type !== "ai") body.appendChild(row);
   // ---- what it does (yours: write it, it is shown in the library)
   if (isCode) {
-    const d = el("textarea", "vk-desc edit"); d.value = f.doc || ""; d.rows = 2; d.spellcheck = false;
+    const d = el("textarea", "vk-desc edit"); d.value = f.doc || ""; d.rows = 2; d.spellcheck = false; codeUndo(d, "doc:" + g.id + ":" + i);
     d.placeholder = "What it does (shown in the library when you save it)";
     d.onchange = () => { f.doc = d.value.trim(); vsgChanged(); };
     body.appendChild(d);
   } else if (f.doc && f.type !== "ai") body.appendChild(el("div", "vk-desc", f.doc));
   // ---- the code, or the settings
   if (isCode) {
-    body.appendChild(codeEditor((f.p.args && f.p.args.code) || f.p.code || "clip = clip", (v) => { f.p.args = { ...(f.p.args || {}), code: v }; vsgChanged(); }, true));
+    body.appendChild(codeEditor((f.p.args && f.p.args.code) || f.p.code || "clip = clip", (v) => { f.p.args = { ...(f.p.args || {}), code: v }; vsgChanged(); }, true, "node:" + g.id + ":" + i));
     body.appendChild(el("div", "vk-foot", "`clip` in, `clip` out · Ctrl+Enter or clicking away applies it"));
   } else if (f.eva) body.appendChild(blockForm(f.type, f.p, () => vsgChanged()));
   else if (f.type === "ai") {                        // a model node: strength as a slider, colour fix as a switch (no model path, no engine button)
@@ -1054,7 +1054,7 @@ function vsfAddTo(g, f, onAdd) {
 function vsfAddBlock(g, f) {                       // the library's EVA stages and code templates as a group entry
   if (f.kind === "node") g.filters.push({ type: "code", on: true, label: f.name, node: f.name, doc: f.doc || "", argspec: [{ name: "code", hint: "Python: change `clip`" }],
                                            p: { call: "code", args: { code: f.code } } });
-  else if (f.kind === "tpl") g.filters.push({ type: "code", on: true, label: f.name.split(" (")[0], doc: f.doc, argspec: [{ name: "code", hint: "Python: change `clip`" }],
+  else if (f.kind === "tpl") g.filters.push({ type: "code", on: true, label: f.name.split(" (")[0], doc: f.doc, argspec: [{ name: "code", hint: /^\s*#\s*avisynth/i.test(f.code || "") ? "AviSynth script: `last` is the picture" : "Python: change `clip`" }],
                                           p: { call: "code", args: { code: f.code } } });
   else g.filters.push({ type: f.id, eva: true, on: true, label: f.name, doc: (f.doc || "").slice(0, 300), p: {} });
   vsfOpen[g.id] = g.filters.length - 1;
@@ -2221,6 +2221,7 @@ async function renderPreview() {
       if (r.before) $("imgBefore").src = `data:${mime};base64,` + r.before;
       if (r.after) $("imgAfter").src = `data:${mime};base64,` + r.after;
     }
+    { const st = $("statusText"); if (/^preview: /.test(st.textContent) && st.style.color) status("", ""); }   // a preview error is gone once a preview works
     S.img = { w: r.width, h: r.height };
     S.frame = r.frame; S.total = r.total;
     if (r.src != null && r.src !== S.src) { S.src = r.src; layerUi(); }
@@ -2617,7 +2618,7 @@ function bind() {
   const box = $("scriptBox");
   box.addEventListener("input", () => { S.script = box.value; scriptStateUi(); schedulePreview(500); });
   box.addEventListener("keydown", (e) => {
-    if (e.key === "Tab" && !e.defaultPrevented) { e.preventDefault(); const a = box.selectionStart; box.setRangeText("    ", a, box.selectionEnd, "end"); box.dispatchEvent(new Event("input")); }
+    if (e.key === "Tab" && !e.defaultPrevented) { e.preventDefault(); box.undoSnap && box.undoSnap(); const a = box.selectionStart; box.setRangeText("    ", a, box.selectionEnd, "end"); box.dispatchEvent(new Event("input")); }
   });
   $("btnScriptReset").onclick = () => { S.script = null; S.scriptFile = null; scedClear(); refreshScript(true); schedulePreview(); sync(); };
   $("btnScriptCheck").onclick = checkScript;

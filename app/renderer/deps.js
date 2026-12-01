@@ -21,7 +21,7 @@ function render() {
     el.innerHTML = `<div class="row"><span class="name"></span><span class="size"></span><span class="el"></span><span class="badge"></span></div>
       <div class="what"></div><div class="bar"><div></div></div><div class="detail"></div>`;
     el.querySelector(".name").textContent = c.name;
-    el.querySelector(".size").textContent = c.state === "ok" ? "" : "about " + gb(c.size);
+    el.querySelector(".size").textContent = c.state === "ok" || !c.size ? "" : "about " + gb(c.size);
     el.querySelector(".what").textContent = c.what;
     setBadge(el, !c.required && c.state === "missing" ? "optional" : c.state);
     list.appendChild(el);
@@ -30,12 +30,15 @@ function render() {
   const view = state.list.find((c) => c.id === "vsview");
   $("optView").checked = $("optView").checked || false;
   $("optView").parentElement.style.display = view.state === "ok" ? "none" : "";
-  const total = need.reduce((a, c) => a + c.size, 0) + ($("optView").checked && view.state !== "ok" ? view.size : 0);
+  const avs = state.list.find((c) => c.id === "avisynth");
+  $("optAvs").parentElement.style.display = avs.state === "ok" ? "none" : "";
+  const total = need.reduce((a, c) => a + c.size, 0) + ($("optView").checked && view.state !== "ok" ? view.size : 0) + ($("optAvs").checked && avs.state !== "ok" ? avs.size : 0);
+  const extra = ($("optView").checked && view.state !== "ok") || ($("optAvs").checked && avs.state !== "ok");
   $("where").textContent = "Installed into " + state.folder + " - nothing outside this folder is changed.";
   if (state.ready) {
     $("lead").textContent = FIRST ? "Everything is installed." : "Everything EVA toolkit needs is installed.";
-    $("btnInstall").style.display = view.state === "ok" || !$("optView").checked ? "none" : "";
-    $("btnInstall").textContent = "Install vsview";
+    $("btnInstall").style.display = extra ? "" : "none";
+    $("btnInstall").textContent = "Install selected";
     $("btnStart").style.display = FIRST ? "" : "none";
   } else {
     $("lead").textContent = (FIRST ? "First start: " : "") +
@@ -87,6 +90,7 @@ async function refresh() {
 }
 
 $("optView").addEventListener("change", render);
+$("optAvs").addEventListener("change", render);
 $("btnFolder").addEventListener("click", () => window.api.depsFolder());
 $("btnCancel").addEventListener("click", () => window.api.depsCancel());
 $("btnStart").addEventListener("click", () => window.api.depsStart());
@@ -95,9 +99,9 @@ $("btnInstall").addEventListener("click", async () => {
   $("msg").className = "msg"; $("msg").textContent = "";
   $("btnInstall").disabled = true; $("btnCancel").style.display = "";
   for (const c of state.list) {
-    if (c.state !== "ok" && (c.required || ($("optView").checked && c.id === "vsview"))) setBadge($("c_" + c.id), "waiting");
+    if (c.state !== "ok" && (c.required || ($("optView").checked && c.id === "vsview") || ($("optAvs").checked && c.id === "avisynth"))) setBadge($("c_" + c.id), "waiting");
   }
-  const r = await window.api.depsInstall({ vsview: $("optView").checked });
+  const r = await window.api.depsInstall({ vsview: $("optView").checked, avisynth: $("optAvs").checked });
   busy = false;
   $("btnCancel").style.display = "none";
   if (r.error) {
