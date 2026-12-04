@@ -18,6 +18,8 @@ contextBridge.exposeInMainWorld("api", {
   openRefs: () => ipcRenderer.invoke("open-refs"),
   showItem: (p) => ipcRenderer.invoke("show-item", p),
   showPath: (p) => ipcRenderer.invoke("show-path", p),
+  keepAwake: (on) => ipcRenderer.invoke("keep-awake", !!on),
+  powerAction: (what) => ipcRenderer.invoke("power-action", what),
   openGithub: () => ipcRenderer.invoke("open-github"),
   isDir: (p) => ipcRenderer.invoke("is-dir", p),
   saveText: (name, text, filters) => ipcRenderer.invoke("save-text", name, text, filters),

@@ -208,7 +208,7 @@ def probe(path):
         # pulldown applied - the index is built now instead of at the first preview)
         try:
             import vapoursynth as vs
-            n = vs.core.bs.VideoSource(path, rff=True).num_frames
+            n = __import__("vsgraph").open_bs(path, rff=True).num_frames
             dur = n * den / num
         except Exception as e:                           # noqa: BLE001
             print(f"frame count failed: {e}", file=sys.stderr)
@@ -250,7 +250,7 @@ def picture_scan(path, dur, windows=(0.15, 0.45, 0.75), frames=200):
         r = subprocess.run([TOOLS["ffmpeg"], "-hide_banner", "-nostats", "-threads", "8", "-ss", f"{t:.3f}", "-i", path,
                             "-map", "0:v:0", "-vf", "idet", "-frames:v", str(frames), "-an", "-sn", "-f", "null", "-"],
                            capture_output=True, text=True, encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL,
-                           creationflags=NO_WINDOW)
+                           creationflags=NO_WINDOW, timeout=180)
         m = re.findall(r"Multi frame detection: TFF: *(\d+) BFF: *(\d+) Progressive: *(\d+)", r.stderr or "")
         return tuple(map(int, m[-1])) if m else (0, 0, 0)
     try:

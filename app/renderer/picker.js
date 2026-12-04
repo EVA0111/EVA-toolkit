@@ -1,11 +1,11 @@
-// The library window (Repair › + Add / + VapourSynth filters): categories on the left, search + quick chips + filter
-// cards in the middle, the selected filter on the right with a before / after of the frame shown (server
-// m_filter_preview), its settings and Add. Everything addable: the app's stages that can run as an extra step, code
-// templates, VapourSynth plugins, vs-jetpack, your AI models and your own filters (VSF_LIB).
+// The Add window (Repair > + Add): two tabs, Filters and Models, one search box. Rows with a single + Add button; the details
+// (what it does, its settings, the code it adds) open inside the row. Filters: Suggested for the place they go, Favorites, Recent
+// and 8 task categories. Everything addable: the app's stages that can run as an extra step, code templates, VapourSynth plugins,
+// vs-jetpack, your AI models (modellib.js) and your own filters (VSF_LIB).
 // VSFB (app.js) holds the target group and an optional onAdd callback.
 "use strict";
 
-const PICK = { items: [], cats: [], cat: "all", chip: "all", sel: null, showUntested: false, prev: {}, prevSeq: 0, prevTimer: 0, split: 50,
+const PICK = { items: [], cats: [], cat: "all", chip: "all", sel: null, showUntested: false, added: 0, host: null,
                eng: {}, engOpen: {}, building: null, src: {} };     // eng: model path -> the engine settings chosen in the library (used when the model is added)
 // app stages that make sense as an extra step anywhere (the ones every chain has - source, IVTC, output, the grade,
 // crop / size - stay in their Guided panels)
@@ -25,7 +25,6 @@ const PICK_ICON = { eva: ["◆", "#5b6cf0"], tpl: ["{ }", "#7a6a2c"], ai: ["✦"
   dbk: ["▦", "#6d6a9e"], ana: ["◍", "#a0773a"], dhl: ["◌", "#2f8f86"], shp: ["◆", "#a0773a"], aa: ["⟋", "#3b6b9e"], ivtc: ["≡", "#3b5378"],
   mo: ["↝", "#3b6b9e"], blur: ["◐", "#555e74"], rs: ["⤢", "#555e74"], col: ["◑", "#a05a8a"], geo: ["⛶", "#555e74"], frm: ["⧗", "#555e74"],
   mask: ["◧", "#8a5fbf"], meas: ["▥", "#555e74"], txt: ["T", "#555e74"], adv: ["ƒ", "#555e74"], dist: ["∿", "#b4566a"], tile: ["▦", "#7a6a2c"] };
-const PICK_CHIPS = [["all", "All"], ["gpu", "Runs on the GPU"], ["temporal", "Temporal"], ["fast", "Fast"], ["setup", "Needs setup"], ["fav", "★ Favorites"], ["recent", "Recent"]];
 function pickStore(k, d) { try { return JSON.parse(localStorage.getItem(k) || "null") || d; } catch { return d; } }
 function pickSave(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch { /* no storage */ } }
 function pickId(f) { return f.pickId || `${f.kind}:${f.call || ""}:${f.path || f.id || ""}`; }
@@ -74,115 +73,147 @@ function pickBuild() {
 function pickWords() { return $("vsfDlgSearch").value.toLowerCase().split(/\s+/).filter(Boolean); }
 function pickMatch(f, words) {
   if (!words.length) return true;
-  const c = PICK.cats.find((x) => x.key === f.group);
-  const t = `${pickText(f)} ${c ? c.name + " " + c.desc : ""} ${pickSrc(f)}`.toLowerCase();
-  return words.every((w) => t.includes(w));
+  const ci = vsfCatInfo(f.group), tk = PICK_TASKS.find((x) => x.key === pickTask(f));
+  const tx = `${pickText(f)} ${ci[0]} ${ci[1]} ${tk ? tk.name : ""} ${pickSrc(f)}`.toLowerCase();
+  return words.every((w) => tx.includes(w));
 }
 function pickUsable(f) { return PICK.showUntested || !f.status || f.status === "ok" || f.status === "args" || f.kind === "my"; }
-function pickChipOk(f, fav, recent) {
-  const tr = pickTraits(f);
-  return PICK.chip === "all" || (PICK.chip === "gpu" && tr.gpu) || (PICK.chip === "temporal" && tr.temporal) || (PICK.chip === "fast" && !tr.slow && !tr.gpu)
-    || (PICK.chip === "setup" && tr.setup) || (PICK.chip === "fav" && fav.includes(f.pickId)) || (PICK.chip === "recent" && recent.includes(f.pickId));
+// ---- tasks: the categories people think in (the 20 technical groups of the plugin library fold into 8)
+const PICK_TASKS = [
+  { key: "clean", name: "Clean noise and artifacts", groups: ["den", "deb", "dbk", "ana"] },
+  { key: "halos", name: "Fix halos and edges", groups: ["dhl", "aa"] },
+  { key: "ivtc", name: "Deinterlace, IVTC and frames", groups: ["ivtc", "mo", "frm"] },
+  { key: "sharp", name: "Sharpen and blur", groups: ["shp", "blur"] },
+  { key: "colour", name: "Colour and levels", groups: ["col"] },
+  { key: "size", name: "Size, crop and shape", groups: ["rs", "geo", "dist"] },
+  { key: "tools", name: "Masks and tools", groups: ["mask", "meas", "txt", "tile", "adv"] },
+  { key: "own", name: "Your own", groups: ["my"] },
+];
+const PICK_EVA_TASK = { deblend_ai: "clean", aa: "halos", cleanup: "clean", xtalk: "colour", deblock: "clean", halos: "halos", chroma: "colour", neutral: "colour",
+  stab: "clean", still_lock: "clean", sharpen: "sharp", lines: "sharp", format: "tools", jet_qtgmc: "ivtc", jet_dfttest: "clean", jet_aa: "halos" };
+// where the filter will go (the step it follows) -> the tasks worth suggesting there
+const PICK_SPOT = { "": ["ivtc"], telecine: ["ivtc"], composite: ["clean"], compression: ["clean", "halos"], halos: ["halos", "clean"], colour: ["clean", "halos", "colour"],
+  stab: ["clean"], crop: ["size"], size: ["size", "sharp"], sharpen: ["sharp"] };
+function pickTask(f) {
+  if (f.kind === "eva") return PICK_EVA_TASK[f.id] || "tools";
+  if (f.kind === "tpl") return "tools";
+  const t = PICK_TASKS.find((x) => x.groups.includes(f.group));
+  return t ? t.key : "tools";
+}
+function pickSuggest(items) {
+  const g = VSFB.g, after = g ? vsfAfter(g) : "colour", tasks = PICK_SPOT[after] || ["clean", "halos"], rec = pickStore("pickRecent", []);
+  const rank = (f) => tasks.indexOf(pickTask(f)) * 10 + (f.kind === "eva" ? 0 : f.kind === "jet" ? 3 : 6) + (rec.includes(f.pickId) ? -5 : 0);
+  const fit = (f) => f.kind === "eva" || ["den", "dhl", "dbk", "deb", "aa", "ivtc", "shp", "ana", "mo", "rs"].includes(f.group);   // not the helper functions (planes, bit depth, limiters)
+  return items.filter((f) => f.status === "ok" && f.kind !== "code" && f.kind !== "node" && fit(f) && tasks.includes(pickTask(f)))
+    .sort((a, b) => rank(a) - rank(b) || a.name.localeCompare(b.name)).slice(0, 8);
+}
+function pickChips(f) {                                // one source chip, plus GPU / needs setup
+  const tr = pickTraits(f), out = [];
+  const src = { eva: "EVA", tpl: "Code", my: "Yours", node: "Yours", code: "Code", jet: "vs-jetpack", ai: "AI" }[f.kind] || "Plugin";
+  out.push(["bd src", src, pickSrc(f)]);
+  if (tr.gpu) out.push(["bd gpu", "GPU", "Runs on the graphics card"]);
+  if (tr.setup) out.push(["bd warn", "Needs setup", "You fill in some settings after adding it"]);
+  else if (f.status && f.status !== "ok" && f.kind !== "my") out.push(["bd dim", "untested", "Not checked on this computer"]);
+  return out;
+}
+function pickFoot(n) {
+  const c = $("pickCount"); if (!c) return;
+  c.textContent = PICK.added && !VSFB.replace ? `${PICK.added} added` : `${n} shown`;
+}
+// one row: name + one line, chips, details (▸) and the Add button. Details open inside the row (PICK.host)
+function pickRow(f, fav, kind) {
+  const open = PICK.sel && PICK.sel.pickId === f.pickId;
+  const wrap = el("div", "pk-item" + (open ? " open" : ""));
+  const r = el("div", "pk-row" + (kind === "my" ? " pk-special" : "")); r._f = f; r.dataset.id = f.pickId;
+  const star = el("button", "pk-star" + (fav.includes(f.pickId) ? " on" : ""), fav.includes(f.pickId) ? "★" : "☆"); star.title = "Favorite";
+  star.onclick = (e) => { e.stopPropagation(); const v = pickStore("pickFav", []); pickSave("pickFav", v.includes(f.pickId) ? v.filter((x) => x !== f.pickId) : [...v, f.pickId]); pickRender(); };
+  const t = el("div", "pk-t"), d = pickDesc(f);
+  t.append(el("b", null, f.name || f.call), el("span", "pk-d", kind === "my" ? "A few lines of your own VapourSynth or AviSynth code" : d || " "));
+  if (d) t.title = d;
+  const chips = el("div", "pk-chips"); for (const [c, tx, tip] of pickChips(f)) { const s = el("span", c, tx); s.title = tip; chips.appendChild(s); }
+  const more = el("button", "pk-more", open ? "▾" : "▸"); more.title = "Details and settings";
+  const add = el("button", "pk-add", kind === "my" ? "Open editor" : VSFB.replace ? "Use this" : "+ Add");
+  add.onclick = (e) => { e.stopPropagation(); pickAddRow(f, add); };
+  if (kind === "my") { r.append(t, add); r.onclick = () => add.click(); }          // the "write my own" row: one click opens the editor
+  else { r.append(star, t, chips, more, add); r.onclick = () => pickToggle(f, wrap, more); }
+  wrap.appendChild(r);
+  if (open) { const h = el("div", "pk-x"); wrap.appendChild(h); PICK.host = h; }
+  return wrap;
+}
+function pickAddRow(f, btn) {                          // + Add: adds, and the window stays open for the next one
+  pickAdd(f);
+  if (f.kind === "code" && btn.textContent === "Open editor") return;
+  if (!VSFB.replace) { PICK.added++; pickFoot(0); const c = $("pickCount"); if (c) c.textContent = `${PICK.added} added`; }
+  const old = btn.textContent; btn.textContent = "Added ✓"; btn.classList.add("done");
+  setTimeout(() => { btn.textContent = old; btn.classList.remove("done"); }, 1300);
+}
+function pickToggle(f, wrap, more) {                   // open / close the details of one row without redrawing the list
+  const was = PICK.sel && PICK.sel.pickId === f.pickId;
+  for (const o of $$("#vsfDlgRows .pk-item.open")) { o.classList.remove("open"); const x = o.querySelector(".pk-x"); if (x) x.remove(); const m = o.querySelector(".pk-more"); if (m) m.textContent = "▸"; }
+  PICK.host = null; PICK.sel = null; VSFB.sel = null;
+  if (!was) {
+    PICK.sel = f; VSFB.sel = f; wrap.classList.add("open"); more.textContent = "▾";
+    const h = el("div", "pk-x"); wrap.appendChild(h); PICK.host = h; pickSide();
+  }
 }
 function pickRender() {
-  if (PICK.only === "ai") return mlRender();          // + Add a model: the model library (modellib.js)
+  if (PICK.only === "ai") return mlRender();
+  VSFB.cat = PICK.cat === "own" ? "my" : PICK.cat;
   const words = pickWords(), fav = pickStore("pickFav", []), recent = pickStore("pickRecent", []);
-  const pool = PICK.items.filter((f) => pickMatch(f, words) && pickChipOk(f, fav, recent));
-  const usable = pool.filter(pickUsable), hiddenN = pool.length - usable.length;
-  // categories
-  const nav = $("vsfDlgCats"), ai = PICK.only === "ai";
-  PICK.nodes = PICK.nodes || {};                        // chips and the model-folder bar move into the left column for models: keep them while it is rebuilt
-  for (const id of ["pickChips", "vsfAiBar"]) { const n = $(id); if (n) PICK.nodes[id] = n; }
-  nav.textContent = "";
-  const counts = {}; for (const f of usable) counts[f.group] = (counts[f.group] || 0) + 1;
-  const catBtn = (key, name, n, tip, icon) => {
-    const b = el("button", "pick-cat" + (PICK.cat === key ? " on" : "") + (n ? "" : " empty"));
-    const ic = el("i", null, icon ? icon[0] : ""); if (icon) ic.style.background = icon[1];
-    b.append(ic, el("span", null, name), el("small", null, String(n))); b.title = tip || "";
-    b.onclick = () => { PICK.cat = key; VSFB.cat = key; pickRender(); $("vsfDlgSearch").focus(); };
+  const nav = $("vsfDlgCats"), list = $("vsfDlgRows"), keep = list.scrollTop;
+  nav.textContent = ""; list.textContent = ""; PICK.host = null;
+  if (!VSF_LIB) { list.appendChild(el("div", "pick-empty", "Loading the filter list… (the first time after plugins changed, every filter is tested once: up to a minute)")); pickFoot(0); return; }
+  const usable = PICK.items.filter(pickUsable), hiddenN = PICK.items.length - usable.length;
+  const counts = {}; for (const f of usable) counts[pickTask(f)] = (counts[pickTask(f)] || 0) + 1;
+  const favItems = usable.filter((f) => fav.includes(f.pickId)), recItems = recent.map((id) => usable.find((f) => f.pickId === id)).filter(Boolean);
+  const catBtn = (key, name, n, tip) => {
+    const b = el("button", "pick-cat" + (PICK.cat === key && !words.length ? " on" : "") + (n === 0 ? " empty" : ""));
+    b.append(el("span", null, name)); if (n !== "") b.append(el("small", null, String(n))); b.title = tip || "";
+    b.onclick = () => { PICK.cat = key; PICK.sel = null; $("vsfDlgSearch").value = ""; pickRender(); $("vsfDlgRows").scrollTop = 0; };
     nav.appendChild(b);
   };
-  if (!PICK.only) catBtn("all", "All", usable.length, "Everything you can add here", ["∗", "#3a4152"]);
-  let sec = null;
-  for (const c of PICK.cats) {
-    if (c.sec !== sec) { sec = c.sec; nav.appendChild(el("div", "pick-sec", sec)); }
-    catBtn(c.key, c.name, counts[c.key] || 0, c.desc, PICK_ICON[c.key] || ["•", "#555e74"]);
-  }
-  if (ai) aiGroupNav(nav);
-  // chips (for models they sit in the left column, with the model folders under them)
-  const chips = PICK.nodes.pickChips, main = $("vsfDlg").querySelector(".pick-main"), aiBar = PICK.nodes.vsfAiBar;
-  chips.textContent = ""; chips.classList.remove("hidden");
-  if (ai) { nav.append(el("div", "pick-sec", "Show"), chips, el("div", "pick-sec", "Model folders"), aiBar); }
-  else { main.insertBefore(chips, main.firstChild); main.insertBefore(aiBar, $("vsfMyBar")); }
-  for (const [k, t] of PICK_CHIPS.filter(([k]) => !ai || !["gpu", "fast", "setup"].includes(k))) {
-    const b = el("button", PICK.chip === k ? "on" : "", t);
-    b.onclick = () => { PICK.chip = PICK.chip === k && k !== "all" ? "all" : k; pickRender(); };
-    chips.appendChild(b);
-  }
-  // cards
-  const list = $("vsfDlgRows"); list.textContent = "";
-  if (!VSF_LIB) { list.appendChild(el("div", "pick-empty", "Loading the filter list… (the first time after plugins changed, every filter is tested once: up to a minute)")); pickFoot(0); pickSide(); return; }
-  const shown = usable.filter((f) => (PICK.cat === "all" || f.group === PICK.cat) && (!ai || !PICK.grp || aiInGroup(PICK.grp, f)));
-  const order = PICK.cats.map((c) => c.key);
-  shown.sort((a, b) => (order.indexOf(a.group) - order.indexOf(b.group)) || a.name.localeCompare(b.name));
-  if (PICK.cat === "all" && !words.length && PICK.chip === "all") {
-    const code = PICK.items.find((f) => f.kind === "code");
-    if (code) { const nb = el("button", "pick-new"); nb.innerHTML = "<b>+</b> Custom / new filter <span>a few lines of your own VapourSynth code</span>"; nb.onclick = () => pickAdd(code); list.appendChild(nb); }
-  }
-  let last = null, grid = null;
-  for (const f of shown) {
-    if (f.group !== last) {
-      last = f.group;
-      const c = PICK.cats.find((x) => x.key === f.group);
-      if (PICK.cat === "all") { const h = el("div", "pick-head", c ? c.name : f.group); if (c && c.desc) h.appendChild(el("span", null, " · " + c.desc)); list.appendChild(h); }
-      grid = el("div", "pick-grid"); list.appendChild(grid);
-    }
-    grid.appendChild(pickCard(f, fav));
-  }
-  if (!shown.length && PICK.only === "ai" && !words.length && PICK.chip === "all")
-    list.appendChild(el("div", "pick-empty", "No models yet. Use + Add model folder (the folder that holds your .onnx files) or + Add model file on the left."));
-  else if (!shown.length) list.appendChild(el("div", "pick-empty", PICK.chip === "fav" ? "No favorites yet: ☆ on a filter stars it." : "Nothing found - try other words, another chip or All."));
-  if (hiddenN) {
-    const t = el("button", "link pick-more", PICK.showUntested ? "Hide the untested filters" : `Show ${hiddenN} untested filter${hiddenN > 1 ? "s" : ""} (not checked on this computer: may need settings or not work)`);
-    t.onclick = () => { PICK.showUntested = !PICK.showUntested; pickRender(); };
-    list.appendChild(t);
+  catBtn("suggest", "Suggested", "", "What fits at the place this filter goes");
+  catBtn("fav", "Favorites", favItems.length); catBtn("recent", "Recent", recItems.length);
+  nav.appendChild(el("div", "pick-sep"));
+  for (const t of PICK_TASKS) catBtn(t.key, t.name, counts[t.key] || 0);
+  const adv = el("label", "pick-adv"), cb = el("input"); cb.type = "checkbox"; cb.checked = PICK.showUntested;
+  adv.title = "Also list the filters that are not tested on this computer: they may need settings or not work";
+  cb.onchange = () => { PICK.showUntested = cb.checked; pickRender(); };
+  adv.append(cb, el("span", null, hiddenN || PICK.showUntested ? `Show untested filters${hiddenN ? " (" + hiddenN + ")" : ""}` : "Show untested filters"));
+  nav.appendChild(adv);
+  // the list
+  const code = PICK.items.find((f) => f.kind === "code");
+  const section = (title) => list.appendChild(el("div", "pk-sec", title));
+  const rows = (items, k) => { for (const f of items) list.appendChild(pickRow(f, fav, k)); };
+  if (code && !words.length) rows([code], "my");
+  let shown = 0;
+  if (words.length) {
+    const hit = usable.filter((f) => pickMatch(f, words));
+    const w0 = words[0];
+    hit.sort((a, b) => (b.name.toLowerCase().includes(w0) - a.name.toLowerCase().includes(w0)) || a.name.localeCompare(b.name));
+    section(`${hit.length} match${hit.length === 1 ? "" : "es"}`); rows(hit); shown = hit.length;
+    if (!hit.length) list.appendChild(el("div", "pick-empty", "Nothing found. Try other words, like a plugin name or what the filter does."));
+    const hidHit = hiddenN ? PICK.items.filter((f) => !pickUsable(f) && pickMatch(f, words)).length : 0;
+    if (hidHit) { const b = el("button", "link pick-more", `${hidHit} untested match${hidHit > 1 ? "es are" : " is"} hidden - show them`); b.onclick = () => { PICK.showUntested = true; pickRender(); }; list.appendChild(b); }
+  } else if (PICK.cat === "suggest") {
+    const sg = pickSuggest(usable);
+    section(`Suggested ${VSFB.g ? vsfWhere(VSFB.g) : "here"}`); rows(sg); shown = sg.length;
+    if (favItems.length) { section("Your favorites"); rows(favItems.slice(0, 5)); shown += Math.min(5, favItems.length); }
+    if (recItems.length) { section("Recent"); rows(recItems.slice(0, 5)); shown += Math.min(5, recItems.length); }
+    if (!sg.length && !favItems.length && !recItems.length) list.appendChild(el("div", "pick-empty", "Pick a category on the left, or search."));
+  } else {
+    const pool = PICK.cat === "fav" ? favItems : PICK.cat === "recent" ? recItems : usable.filter((f) => pickTask(f) === PICK.cat && f.kind !== "code");
+    if (PICK.cat !== "recent") pool.sort((a, b) => ((a.kind === "eva" ? 0 : 1) - (b.kind === "eva" ? 0 : 1)) || a.name.localeCompare(b.name));
+    rows(pool); shown = pool.length;
+    if (!pool.length) list.appendChild(el("div", "pick-empty", PICK.cat === "fav" ? "No favorites yet: ☆ on a filter stars it." : PICK.cat === "recent" ? "Nothing added yet." : "Nothing here."));
   }
   vsfAiBar(); vsfMyBar();
-  pickFoot(shown.length, fav.length);
-  if (PICK.sel && !shown.some((f) => f.pickId === PICK.sel.pickId)) PICK.sel = null;
+  pickFoot(shown);
+  if (PICK.sel && !PICK.host) PICK.sel = null;
   pickSide();
-  const s = list.querySelector(".pick-card.sel"); if (s) s.scrollIntoView({ block: "nearest" });
+  list.scrollTop = keep;
+  const s = list.querySelector(".pk-item.open"); if (s && !keep) s.scrollIntoView({ block: "nearest" });
 }
-function pickFoot(n, favN = pickStore("pickFav", []).length) { $("pickCount").textContent = `${n} shown · ${favN} favorite${favN === 1 ? "" : "s"}`; }
-function pickCard(f, fav) {
-  const sel = PICK.sel && PICK.sel.pickId === f.pickId;
-  const card = el("div", "pick-card" + (sel ? " sel" : ""));
-  card.dataset.id = f.pickId;
-  const [g, col] = PICK_ICON[f.kind === "ai" ? "ai" : f.group] || ["•", "#555e74"];
-  const ic = el("div", "pick-ico", g); ic.style.background = col;
-  const name = el("b", null, f.name || f.call);
-  const star = el("button", "pick-star" + (fav.includes(f.pickId) ? " on" : ""), fav.includes(f.pickId) ? "★" : "☆");
-  star.title = "Favorite"; star.onclick = (e) => { e.stopPropagation(); const v = pickStore("pickFav", []); pickSave("pickFav", v.includes(f.pickId) ? v.filter((x) => x !== f.pickId) : [...v, f.pickId]); pickRender(); };
-  const top = el("div", "pick-ctop"); top.append(name, star);
-  if (f.kind === "ai") {                           // ✕: take the model out of the library (the file stays)
-    const x = el("button", "pick-star pick-x", "✕"); x.title = "Remove from the library (the file stays on the disk)";
-    x.onclick = (e) => { e.stopPropagation(); aiHide(f); };
-    top.append(x);
-  }
-  const tr = pickTraits(f), badges = el("div", "pick-badges");
-  badges.appendChild(el("span", "bd src", pickSrc(f)));
-  if (f.kind === "ai") for (const g of aiGroupsOf(f).slice(0, 2)) badges.appendChild(el("span", "bd grp", g.name));
-  if (tr.gpu) badges.appendChild(el("span", "bd gpu", "GPU"));
-  if (tr.temporal) badges.appendChild(el("span", "bd tmp", "Temporal"));
-  if (tr.slow) badges.appendChild(el("span", "bd slow", "Slow"));
-  if (tr.setup) badges.appendChild(el("span", "bd warn", "Needs setup"));
-  else if (f.status && f.status !== "ok" && f.kind !== "my") badges.appendChild(el("span", "bd dim", "untested"));
-  card.append(ic, top, el("p", null, pickDesc(f) || " "), badges);
-  card.onclick = () => { PICK.sel = f; VSFB.sel = f; for (const c of $$("#vsfDlgRows .pick-card")) c.classList.toggle("sel", c === card); pickSide(); };
-  card.ondblclick = () => pickAdd(f);
-  return card;
-}
-// ---- the right side: before / after of the frame shown, what it does, its settings, Add
 function pickPreviewSpec(f) {
   if (f.kind === "eva") return { type: f.id, p: {} };
   if (f.kind === "tpl" || f.kind === "node") return { type: "code", p: { code: f.code } };
@@ -190,43 +221,21 @@ function pickPreviewSpec(f) {
   for (const k of ["formats", "adapt", "prep"]) if (f[k] !== undefined) p[k] = f[k];
   return { type: f.kind, p };
 }
+// ---- the details inside an open row: what it does, its settings, the code it adds
 function pickSide() {
   if (PICK.only === "ai") return mlSide();
-  const side = $("pickSide"); side.textContent = ""; side.className = "pick-side";
-  const f = PICK.sel;
-  if (!f) {
-    side.appendChild(el("div", "pick-side-empty", "Pick a filter to see what it does to the frame shown, its settings, and add it. Double-click a card adds it straight away."));
-    return;
-  }
-  const tr = pickTraits(f);
-  if (f.kind !== "ai") {                                // a model: no before / after here (it is a GPU job; its engines are what matters)
-  const pv = el("div", "pick-prev"); side.appendChild(pv);
-    const heavy = tr.gpu || tr.slow || f.status === "args" || f.kind === "my" && false;
-    if (!S.info) pv.appendChild(el("div", "pick-prev-msg", "Open a source to see a before / after here."));
-    else if (heavy && !PICK.prev[f.pickId]) {
-      const b = el("button", null, f.status === "args" ? "Needs settings first - no preview" : "Show the before / after");
-      b.disabled = f.status === "args";
-      b.title = "This one runs on the GPU or is slow (an AI model builds its TensorRT engine the first time: up to a few minutes)";
-      b.onclick = () => pickPreview(f, true); pv.appendChild(el("div", "pick-prev-msg", tr.gpu ? "Runs on the GPU - the first preview can take a while." : "A slow filter.")); pv.appendChild(b);
-    } else pickPreview(f, false);
-  }
-  const h = el("div", "pick-dhead");
-  const [g, col] = PICK_ICON[f.kind === "ai" ? "ai" : f.group] || ["•", "#555e74"];
-  const ic = el("div", "pick-ico", g); ic.style.background = col;
-  const t = el("div"); t.append(el("h3", null, f.name || f.call), el("div", "mono dim", f.kind === "eva" ? "an EVA toolkit stage" : (f.kind === "tpl" || f.kind === "node") ? "Python code" + (f.kind === "node" ? " · your custom filter" : "") : (f.call || "") + (f.plugin ? " · " + f.plugin : "")));
-  h.append(ic, t); side.appendChild(h);
-  const d = f.kind === "ai" ? "" : pickDesc(f); if (d) side.appendChild(el("div", "pick-ddesc", d));    // a model: its facts are in the engine section
+  const side = PICK.host; if (!side) return;
+  side.textContent = ""; side.className = "pk-x";
+  const f = PICK.sel; if (!f) return;
+  const t0 = el("div", "mono dim small", f.kind === "eva" ? "an EVA toolkit stage" : (f.kind === "tpl" || f.kind === "node") ? "Python code" + (f.kind === "node" ? " · your custom filter" : "") : (f.call || "") + (f.plugin ? " · " + f.plugin : ""));
+  side.appendChild(t0);
+  const d = pickDesc(f); if (d) side.appendChild(el("div", "pick-ddesc", d));
   if (f.note && f.note !== d) side.appendChild(el("div", "pick-ddesc dim", f.note));
-  if (f.kind === "ai") {
-    if ((f.variants || []).length > 1) side.appendChild(aiSourceSection(f));
-    side.appendChild(aiGroupSection(f));
-    const host = el("div", "pick-eng"); side.appendChild(host); pickEngines(aiResolve(f), host);
-  }
   if (f.kind === "tpl" || f.kind === "node") { const pre = el("pre", "flt-code full tpl"); pre.innerHTML = pyHighlight(f.code); side.appendChild(pre); }
   else if (f.kind === "eva") {
     const ps = (f.block.params || []).filter((q) => !q.show);
     if (ps.length) { const t2 = el("div", "pick-args"); for (const q of ps) t2.append(el("span", null, q.label), el("span", "dim", q.kind === "choice" ? ((q.options || []).find((o) => o[0] === q.default) || [0, q.default])[1] : String(q.default))); side.appendChild(t2); }
-  } else if ((f.args || []).length && f.kind !== "ai") {
+  } else if ((f.args || []).length) {
     const t2 = el("div", "pick-args");
     for (const a of f.args) {
       const clipArg = f.kind === "vs" ? (a.type || "").startsWith("vnode") : /VideoNode/.test(a.type || "");
@@ -238,31 +247,27 @@ function pickSide() {
     side.appendChild(t2);
   }
   if (f.status === "args") side.appendChild(el("div", "vsf-warn", "You fill in: " + (f.needs || vsfRequired(f).join(", ")) + " - after adding it, in its settings."));
-  const spec = pickPreviewSpec(f);                     // what it adds: the code you get to edit (plugins / vs-jetpack / yours)
+  const spec = pickPreviewSpec(f);
   if (["vs", "jet", "my"].includes(f.kind)) {
     side.appendChild(el("div", "pick-code-h", "Added as this code - edit its values after adding"));
     const pre = el("pre", "flt-code full tpl"); pre.innerHTML = pyHighlight(filterTemplate(f)); side.appendChild(pre);
-  } else if (f.kind !== "tpl" && f.kind !== "node" && f.kind !== "ai") {   // code ones: their code is shown above; a model: its engines
+  } else if (f.kind !== "tpl" && f.kind !== "node") {
     side.appendChild(el("div", "pick-code-h", "In the script (click to copy)"));
-    side.appendChild(filterCodeEl(spec.type, spec.p, f.kind === "eva" || f.kind === "ai" ? f.name : "", true));
+    side.appendChild(filterCodeEl(spec.type, spec.p, f.kind === "eva" ? f.name : "", true));
   }
   if (f.formats && f.formats.length) side.appendChild(el("div", "dim small", "Works on " + f.formats.slice(0, 6).join(", ") + (f.formats.length > 6 ? " …" : "") + " (other formats are converted for it)."));
-  const acts = el("div", "pick-dacts");
-  const add = el("button", "primary", VSFB.replace ? "Use this instead" : VSFB.onAdd ? "Add to the chain" : "Add"); add.onclick = () => pickAdd(f);
-  acts.append(add);
   if (f.kind === "node") {                             // your custom filter: delete it from the library
-    const del = el("button", "ghost", "Delete"); del.title = "Delete this custom filter from the library (filters already added stay)";
+    const del = el("button", "ghost", "Delete from my filters"); del.title = "Delete this custom filter from the library (filters already added stay)";
     del.onclick = async () => { if (!confirm(`Delete "${f.name}" from your filters?`)) return; const r = await rpc("my_node_delete", { name: f.name }); PICK.sel = null; vsfNodesSet(r.nodes); };
-    acts.append(del);
+    side.appendChild(del);
   }
-  side.appendChild(acts);
 }
 // ---- the engines of an AI model: Automatic (builds the first time) or a built one; details, build a new one, delete
 const engShape = (e) => e.dynamic ? `dynamic ${e.dynamic.min[2]}×${e.dynamic.min[3]} – ${e.dynamic.max[2]}×${e.dynamic.max[3]}` : `static ${e.shape ? e.shape.join("×") : "?"}`;
 function engSettingsText(r) {
   const s = r.settings || {};
   const shape = r.profile ? `dynamic ${r.profile[0][2]}×${r.profile[0][3]} – ${r.profile[2][2]}×${r.profile[2][3]}` : "static: one engine per picture size";
-  return `${s.precision} · ${shape} · level ${s.opt_level} · ${(s.workspace / 1024).toFixed(s.workspace % 1024 ? 1 : 0)} GB workspace`;
+  return `${s.precision} · ${shape} · level ${s.opt_level} · ${s.workspace ? (s.workspace / 1024).toFixed(s.workspace % 1024 ? 1 : 0) + " GB" : "auto"} workspace`;
 }
 async function pickEngines(f, host) {              // redraws the engine section without making the pane jump (height and scroll kept meanwhile)
   let sc = host.parentElement;
@@ -301,7 +306,18 @@ async function pickEnginesDraw(f, host) {
     bx.append(top, bar, txt); host.appendChild(bx);
     pickEngineProgressUi();
   }
-  const radio = el("span", "pe-r");
+  if (!(B && B.path === f.path) && !(S.backend && S.backend !== "tensorrt")) {      // the one thing most people come here for
+    const fit = eng.find((e) => e.usable && e.fits), bar2 = el("div", "pe-now");
+    if (fit) {
+      bar2.append(el("span", "bd ok", "✓ Engine ready for this video"), el("span", "dim small", `${fit.precision.toUpperCase()} · ${engShape(fit)} · ${fit.mb} MB`));
+    } else {
+      const go = el("button", "primary", `⚒ Build the engine for this video${r.input ? " (" + (mi.fixed ? r.input[3] + "×" + r.input[2] : r.input[3] - 32 + "×" + (r.input[2] - 32)) + ")" : ""}`);
+      go.title = "Builds it now with the build settings below, so nothing waits when you export or play (once, up to a few minutes; Stop is on the bar)";
+      go.onclick = () => pickEngineChosen(f, PICK.eng[f.path] || { ...r.settings, profile: undefined }, true, refresh, true);
+      bar2.append(go, el("span", "dim small", "or pick one that is built, below"));
+    }
+    host.appendChild(bar2);
+  }
   // Automatic
   const auto = el("div", "pe-opt" + (anyCurrent ? "" : " sel"));
   auto.append(el("span", "pe-r"));
@@ -471,30 +487,6 @@ function pickEngineProgressUi() {
   fill.style.width = Math.round(100 * (B.frac || 0)) + "%";
   txt.textContent = `${Math.round(100 * (B.frac || 0))} %  ·  ${B.phase}  ·  ${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, "0")}` + (B.n > 1 ? `  ·  engine ${B.n} (the model is also checked against another precision)` : "");
 }
-function pickPreview(f, force) {
-  const pv = $("pickSide").querySelector(".pick-prev");
-  const key = `${f.pickId}#${S.current}#${S.frame}`;
-  const show = (r) => {
-    pv.textContent = "";
-    if (r.error) { pv.appendChild(el("div", "pick-prev-msg err", "No preview: " + r.error)); return; }
-    const a = el("img"), b = el("img"); a.src = "data:image/jpeg;base64," + r.before; b.src = "data:image/jpeg;base64," + r.after;
-    b.className = "after"; b.style.clipPath = `inset(0 0 0 ${PICK.split}%)`;
-    const line = el("i", "pick-prev-line"); line.style.left = PICK.split + "%";
-    pv.append(a, b, line, el("span", "pick-tag l", "before"), el("span", "pick-tag r", `after · frame ${r.frame}${r.size ? ` · ${r.size[0]}×${r.size[1]}` : ""}`));
-    pv.onpointermove = (e) => { const rc = pv.getBoundingClientRect(); PICK.split = Math.max(0, Math.min(100, 100 * (e.clientX - rc.left) / rc.width)); b.style.clipPath = `inset(0 0 0 ${PICK.split}%)`; line.style.left = PICK.split + "%"; };
-  };
-  if (PICK.prev[key]) { show(PICK.prev[key]); return; }
-  pv.textContent = ""; pv.appendChild(el("div", "pick-prev-msg", "Rendering the before / after…"));
-  clearTimeout(PICK.prevTimer);
-  const seq = ++PICK.prevSeq;
-  PICK.prevTimer = setTimeout(async () => {
-    try {
-      const r = await rpc("filter_preview", { state: backendState([S.current]), episode: S.current, frame: S.frame || 0, ...pickPreviewSpec(f) });
-      PICK.prev[key] = r; PICK.prev[f.pickId] = true;
-      if (seq === PICK.prevSeq && PICK.sel && PICK.sel.pickId === f.pickId) show(r);
-    } catch (e) { if (seq === PICK.prevSeq) { pv.textContent = ""; pv.appendChild(el("div", "pick-prev-msg err", "No preview")); } }
-  }, force ? 0 : 350);
-}
 function pickAdd(f) {
   if (f.kind === "ai" && typeof mlTouch === "function") mlTouch(f.name);
   pickSave("pickRecent", [f.pickId, ...pickStore("pickRecent", []).filter((x) => x !== f.pickId)].slice(0, 12));
@@ -505,6 +497,10 @@ function pickAdd(f) {
   if (VSFB.replace) { vsfReplaceDo(VSFB.replace, f); return; }
   let g = VSFB.g && S.vs_groups.find((x) => x.id === VSFB.g.id);           // the live group (adding replaces S.vs_groups with copies)
   if (!g) { g = vsfNewGroup("colour"); S.vs_groups.push(g); VSFB.g = g; const dl = $("vsfDlgFor"); if (dl) dl.textContent = "→ " + vsfWhere(g); }
+  if (VSFB.newEach && g.filters.length) {               // opened by "+ Add a filter": every filter is a step of its own (one node each), in the order added
+    const ng = vsfNewGroup(g.after, []); ng.own_ivtc = g.own_ivtc;
+    S.vs_groups.push(ng); vsgChanged(); g = S.vs_groups.find((x) => x.id === ng.id) || ng;
+  }
   VSFB.g = g;
   if (f.kind === "eva" || f.kind === "tpl" || f.kind === "node") vsfAddBlock(g, f); else vsfAddTo(g, f);
   status(`${f.name} added.`, "ok");
@@ -660,13 +656,13 @@ function codeUndo(ta, key, afterChange) {
   return ta;
 }
 // a small code editor: coloured Python behind a transparent text area
-function codeEditor(value, onChange, numbers, undoKey) {     // numbers: line numbers on the left
+function codeEditor(value, onChange, numbers, undoKey, maxH) {     // numbers: line numbers on the left
   const box = el("div", "cedit" + (numbers ? " nums" : "")), pre = el("pre", "cedit-hl"), ta = el("textarea", "cedit-ta");
   const gut = el("div", "cedit-gut"), area = el("div", "cedit-area");
   ta.spellcheck = false; ta.wrap = "off"; ta.value = value;
   const paint = () => {
     pre.innerHTML = pyHighlight(ta.value) + "\n";
-    const n = ta.value.split("\n").length; ta.style.height = Math.min(560, Math.max(80, n * 19 + 20)) + "px";   // tall enough for the whole template
+    const n = ta.value.split("\n").length; ta.style.height = Math.min(maxH || 560, Math.max(maxH ? 58 : 80, n * 19 + 16)) + "px";   // tall enough for the whole template
     pre.style.height = ta.style.height;
     if (numbers) { gut.textContent = Array.from({ length: n }, (_, k) => k + 1).join("\n"); gut.style.height = ta.style.height; gut.scrollTop = ta.scrollTop; }
   };
@@ -712,7 +708,7 @@ function blockForm(type, p, onChange) {           // the settings of an app stag
 }
 function vsfBrowserClose() {
   if (POP.w && !POP.w.closed) { const w = POP.w; POP.w = null; const dl = w.document.getElementById("vsfDlg"); if (dl) { document.body.appendChild(dl); dl.classList.remove("popped"); } try { w.close(); } catch { /* gone */ } const pb = $("vsfDlgPop"); if (pb) { pb.textContent = "⧉"; } }
-  $("vsfDlg").classList.add("hidden"); VSFB.onAdd = null; PICK.only = null; VSFB.replace = null;
+  $("vsfDlg").classList.add("hidden"); VSFB.onAdd = null; PICK.only = null; VSFB.replace = null; PICK.host = null;
   const fresh = VSFB.fresh; VSFB.fresh = null;             // a group made just for this and nothing added: gone again
   if (fresh) {
     const g = S.vs_groups.find((x) => x.id === fresh);
@@ -722,45 +718,79 @@ function vsfBrowserClose() {
 async function vsfBrowser(g, onAdd, opts = {}) {
   const pf = VSFB.fresh && S.vs_groups.find((x) => x.id === VSFB.fresh);           // a fresh group of an earlier opening that got nothing: gone
   if (pf && !pf.filters.length && !(g && g.id === pf.id)) { S.vs_groups = S.vs_groups.filter((x) => x !== pf); vsgChanged(); }
-  VSFB.g = g; VSFB.sel = null; VSFB.onAdd = onAdd || null; VSFB.fresh = opts.fresh && g ? g.id : null; VSFB.replace = opts.replace || null;
-  PICK.only = opts.only || null;
+  VSFB.g = g; VSFB.sel = null; VSFB.onAdd = onAdd || null; VSFB.fresh = opts.fresh && g ? g.id : null; VSFB.replace = opts.replace || null; VSFB.newEach = !!opts.fresh;
+  PICK.only = opts.only || null; PICK.added = 0; PICK.host = null;
   if (typeof ML !== "undefined") { ML.view = "all"; ML.checked.clear(); ML.tab = "overview"; ML.newGroup = false; ML.statusKey = ""; }
-  PICK.sel = null; PICK.grp = null; PICK.newGroup = false; PICK.newGroupFor = null; PICK.cat = PICK.only || opts.cat || "all"; PICK.chip = "all"; VSFB.cat = PICK.cat;
-  $("pickTitle").textContent = PICK.only === "ai" ? "Add a model" : "Add a filter";
-  $("vsfDlgSearch").placeholder = PICK.only === "ai" ? "Search your models by name…" : "Search by name, category or what it does: denoise, dehalo, deband, IVTC, sharpen, mask…";
+  PICK.sel = null; PICK.grp = null; PICK.newGroup = false; PICK.newGroupFor = null; PICK.cat = PICK.only || opts.cat || "suggest"; VSFB.cat = PICK.cat;
   $("vsfDlgFor").textContent = opts.where || (g ? "→ " + vsfWhere(g) : "");
+  pickTabsUi();
   $("vsfDlg").classList.remove("hidden");
   if (!$("vsfDlg").classList.contains("popped")) libApplyGeom();
   $("vsfDlgSearch").value = ""; $("vsfDlgSearch").focus();
   pickBuild(); pickRender();
   try {
+    if (PICK.only === "ai" && !VSF_LIB) { await vsfAiFirst(); pickBuild(); pickRender(); }     // the models show first
     await Promise.all([vsfLibrary(), chainLibrary()]); pickBuild();
     if (VSFB.replace) {                                                            // open on the item being replaced
       const gg = S.vs_groups.find((x) => x.id === VSFB.replace.gid), cur = gg && gg.filters[VSFB.replace.i], m = cur && vsfReplaceMatch(cur);
-      if (m) { PICK.sel = m; VSFB.sel = m; PICK.cat = PICK.only || m.group || "all"; VSFB.cat = PICK.cat; }
+      if (m) { PICK.sel = m; VSFB.sel = m; PICK.cat = PICK.only || pickTask(m); VSFB.cat = PICK.cat; }
     }
     pickRender();
-    const sc = $("vsfDlgRows").querySelector(".sel"); if (sc) sc.scrollIntoView({ block: "center" });
+    const sc = $("vsfDlgRows").querySelector(".pk-item.open"); if (sc) sc.scrollIntoView({ block: "center" });
   }
   catch { $("vsfDlgRows").textContent = "The filter list could not be loaded (see the log)."; }
 }
 function vsfBrowserRender() { pickBuild(); pickRender(); }        // the AI / your-filters bars call this after changes
 function pickMove(d) {
-  const cards = [...$$(PICK.only === "ai" ? "#vsfDlgRows .ml-row:not(.ml-head)" : "#vsfDlgRows .pick-card")];
-  if (!cards.length) return;
-  let i = cards.findIndex((c) => c.classList.contains("sel"));
-  i = Math.max(0, Math.min(cards.length - 1, i < 0 ? 0 : i + d));
-  cards[i].click(); cards[i].scrollIntoView({ block: "nearest" });
+  const rows = $$("#vsfDlgRows .pk-row");
+  if (!rows.length) return;
+  let i = rows.findIndex((r) => r.classList.contains("hi"));
+  i = Math.max(0, Math.min(rows.length - 1, i < 0 ? (d > 0 ? 0 : rows.length - 1) : i + d));
+  rows.forEach((r, k) => r.classList.toggle("hi", k === i)); rows[i].scrollIntoView({ block: "nearest" });
+}
+function pickEnter() {                                  // Enter: adds the highlighted row (or the top match of a search)
+  const hi = $("vsfDlgRows").querySelector(".pk-row.hi") || (pickWords().length ? $("vsfDlgRows").querySelector(".pk-row:not(.pk-special)") : null);
+  const b = hi && hi.querySelector(".pk-add"); if (b) b.click();
+}
+// the tabs: Filters | Models (the model tab is the model library of modellib.js)
+function pickTabsUi() {
+  const ai = PICK.only === "ai", rep = !!VSFB.replace;
+  for (const b of $$("#pickTabs button")) b.classList.toggle("on", (b.dataset.tab === "models") === ai);
+  $("pickTabs").classList.toggle("hidden", rep); $("pickTitle").classList.toggle("hidden", !rep);
+  $("pickTitle").textContent = ai ? "Replace with another model" : "Replace with another filter";
+  $("pickManage").classList.toggle("hidden", !ai);
+  $("vsfDlgSearch").placeholder = ai ? "Search your models by name, scale or group…" : "Search: denoise, dehalo, deband, IVTC, sharpen, mask…";
+}
+async function pickTab(only) {
+  if ((PICK.only || null) === only) return;
+  PICK.only = only; PICK.sel = null; PICK.host = null; PICK.grp = null; PICK.cat = only ? "ai" : "suggest";
+  $("vsfDlgSearch").value = ""; $("vsfDlgRows").scrollTop = 0;
+  pickTabsUi(); pickBuild(); pickRender(); $("vsfDlgSearch").focus();
+  if (!only && (!VSF_LIB || VSF_PARTIAL)) { await Promise.all([vsfLibrary(), chainLibrary()]); pickBuild(); pickRender(); }
+}
+function pickManageMenu(anchor) {                       // where the models come from: folders and files
+  const short = (p) => p.split(/[\\/]/).filter(Boolean).slice(-2).join("/");
+  const items = [
+    ["Add a model folder…", async () => { const d = await window.api.openFolder("Folder with your ONNX models (.onnx)"); if (d && !S.ai_dirs.includes(d)) { S.ai_dirs = [...S.ai_dirs, d]; vsfAiReload(); } }],
+    ["Add model files…", async () => { const fs = await window.api.openModel(); const add = (fs || []).filter((f) => !S.ai_files.includes(f)); if (add.length) { S.ai_files = [...S.ai_files, ...add]; vsfAiReload(); } }],
+  ];
+  if ((S.ai_hidden || []).length) items.push([`Show ${S.ai_hidden.length} removed model${S.ai_hidden.length > 1 ? "s" : ""} again`, () => { S.ai_hidden = []; vsfAiReload(); }]);
+  for (const p of S.ai_dirs || []) items.push([`Stop using folder ${short(p)}`, () => { S.ai_dirs = S.ai_dirs.filter((q) => q !== p); vsfAiReload(); }, true]);
+  for (const p of S.ai_files || []) items.push([`Stop using file ${short(p)}`, () => { S.ai_files = S.ai_files.filter((q) => q !== p); vsfAiReload(); }, true]);
+  vkMenu(anchor, items);
 }
 document.addEventListener("DOMContentLoaded", () => {
-  $("vsfDlgClose").onclick = vsfBrowserClose;
+  $("vsfDlgClose").onclick = vsfBrowserClose; $("pickDone").onclick = vsfBrowserClose;
+  for (const b of $$("#pickTabs button")) b.onclick = () => pickTab(b.dataset.tab === "models" ? "ai" : null);
+  $("pickManage").onclick = () => pickManageMenu($("pickManage"));
   libInit();
-  $("vsfDlgSearch").oninput = () => { pickRender(); };
+  $("vsfDlgSearch").oninput = () => { PICK.sel = null; pickRender(); };
   $("vsfDlgSearch").onkeydown = (e) => {
-    if (e.key === "ArrowDown" || e.key === "ArrowRight") { e.preventDefault(); pickMove(1); }
-    else if (e.key === "ArrowUp" || e.key === "ArrowLeft") { e.preventDefault(); pickMove(-1); }
-    else if (e.key === "Enter" && PICK.sel) { e.preventDefault(); pickAdd(PICK.sel); }
+    if (e.key === "ArrowDown") { e.preventDefault(); pickMove(1); }
+    else if (e.key === "ArrowUp") { e.preventDefault(); pickMove(-1); }
+    else if (e.key === "Enter") { e.preventDefault(); pickEnter(); }
   };
+  $("vsfDlg").addEventListener("keydown", (e) => { if (e.key === "Escape" && !e.defaultPrevented) vsfBrowserClose(); });
   window.addEventListener("beforeunload", () => { if (POP.w && !POP.w.closed) POP.w.close(); });
   window.addEventListener("resize", () => { if (!$("vsfDlg").classList.contains("hidden") && !$("vsfDlg").classList.contains("popped")) libApplyGeom(true); });
 });
@@ -772,7 +802,7 @@ function libApplyGeom(keep) {
   let g = (keep && d._g) || libGeom() || { w: Math.min(1360, W * 0.96), h: H * 0.86, x: 0, y: 0, auto: true };
   g = { ...g, w: Math.max(760, Math.min(g.w, W)), h: Math.max(420, Math.min(g.h, H)) };
   if (g.auto) { g.x = (W - g.w) / 2; g.y = Math.max(8, (H - g.h) / 2); }
-  g.x = Math.max(-g.w + 120, Math.min(g.x, W - 120)); g.y = Math.max(0, Math.min(g.y, H - 40));
+  g.x = Math.max(0, Math.min(g.x, W - g.w)); g.y = Math.max(0, Math.min(g.y, H - g.h));          // always fully inside the app window (a half-hidden panel lost its title bar and the search box)
   d._g = g; d.style.left = g.x + "px"; d.style.top = g.y + "px"; d.style.width = g.w + "px"; d.style.height = g.h + "px"; d.style.maxHeight = "none";
 }
 function libSaveGeom() { const d = $("vsfDlg").querySelector(".pick-dlg"); if (d._g) pickSave("libGeom", { ...d._g, auto: false }); }
@@ -784,6 +814,10 @@ function libInit() {
     const mv = (ev) => { d._g = { ...g0, x: g0.x + ev.clientX - sx, y: g0.y + ev.clientY - sy, auto: false }; libApplyGeom(true); };
     const up = () => { bar.removeEventListener("pointermove", mv); bar.removeEventListener("pointerup", up); libSaveGeom(); };
     bar.addEventListener("pointermove", mv); bar.addEventListener("pointerup", up);
+  });
+  bar.addEventListener("dblclick", (e) => {                       // double-click the title bar: back to the centred default size
+    if (e.target.closest("button, input") || dlg.classList.contains("popped")) return;
+    pickSave("libGeom", null); d._g = null; libApplyGeom();
   });
   for (const side of ["n", "s", "e", "w", "ne", "nw", "se", "sw"]) {             // resize from any edge or corner
     const h = el("div", "lib-handle " + side); d.appendChild(h);

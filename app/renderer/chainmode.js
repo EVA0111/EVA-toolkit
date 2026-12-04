@@ -1,71 +1,20 @@
-// Repair modes: Guided (the step panels) | Chain (your own order of blocks) | Script (a VapourSynth script).
-// Chain = S.chain: [{uid, type, on, p, label, doc, argspec}] run by blocks.build_chain in that order. Every repair stage
-// of the app, every VapourSynth plugin / vs-jetpack function, your AI models and filters, and Python code are blocks.
-// "View" on a block previews the picture after it (S.chainView -> job["chain_view"], preview only).
+// Repair panel: the step list (names, on / off, what Analyze found), Analyze all, and which script lines belong to which step.
+// (The old Chain mode, with its own list of blocks, is gone: filters are placed with "+ Add a filter" and the Timeline.)
 "use strict";
 
-const CHM = { lib: null, open: null, drag: null, addAt: null };
-const CHAIN_COL = { Source: "#555e74", Telecine: "#3b5378", Cleanup: "#2f8f86", Temporal: "#a0773a", "Crop & size": "#6d6a9e", Colour: "#a05a8a",
-                    Utility: "#7a6a2c", "JET tools": "#7a6a2c", Output: "#555e74", VapourSynth: "#7a6a2c", AI: "#b4566a", Yours: "#b4566a" };
-const CHAIN_TEMPLATES = [
-  { name: "Mask merge (two ways, mixed through a mask)", desc: "Denoise strongly, but keep the outlines from before: a typical branch + mask.",
-    code: "# two ways from the same picture, mixed through a mask (white = the first, black = the second)\nstrong = core.zsmooth.FluxSmoothST(clip, temporal_threshold=12, spatial_threshold=12)   # way 1: strong denoise\nmask = vsmasktools.Kirsch.edgemask(vstools.get_y(clip)).std.Maximum()   # the outlines\nclip = core.std.MaskedMerge(strong, clip, mask, first_plane=True)" },
-  { name: "Only some frames (a frame range)", desc: "A filter on frames A to B only (source frame numbers, as on the Timeline).",
-    code: "# a filter on some frames only: the picture from frame A to B (source frames) comes from `alt`\nalt = core.std.BoxBlur(clip, hradius=2, vradius=2)            # your filter here\nclip = dr.splice_src(clip, alt, [(1000, 1500)])" },
-  { name: "Deband", desc: "Smooth banding in flat gradients (vs-jetpack).", code: "clip = vsdeband.f3k_deband(clip, radius=16, thr=24)" },
-];
-function chainUid() { return "b" + Date.now().toString(36) + Math.random().toString(36).slice(2, 6); }
+const CHM = { lib: null, sel: null };
 async function chainLibrary() {
-  if (!CHM.lib) { const r = await rpc("block_library", {}); CHM.lib = r; }
+  if (!CHM.lib) {                                    // one request however many callers ask at once
+    CHM.pending = CHM.pending || rpc("block_library", {}).then((r) => { CHM.lib = r; return r; }).finally(() => { CHM.pending = null; });
+    await CHM.pending;
+  }
   return CHM.lib;
 }
-function chainSchema(type) { return CHM.lib && (CHM.lib.blocks || []).find((b) => b.id === type); }
-function chainName(b) {
-  if (b.label) return b.label;
-  const T = chainSchema(b.type);
-  if (b.type === "code") return "Custom code";
-  return T ? T.name : (b.p && b.p.call) || b.type;
-}
-function chainCat(b) { const T = chainSchema(b.type); return T ? T.cat : b.type === "ai" ? "AI" : b.type === "my" ? "Yours" : "VapourSynth"; }
-function chainSummary(b) {
-  const T = chainSchema(b.type), p = b.p || {};
-  if (b.type === "code") return (p.code || (p.args && p.args.code) || "").split("\n").find((l) => l.trim() && !l.trim().startsWith("#")) || "Python";
-  if (!T || !T.params.length) return (p.call || "") + (p.args ? " " + Object.entries(p.args).filter(([, v]) => v !== "" && v != null).map(([k, v]) => `${k}=${v}`).slice(0, 3).join(" ") : "");
-  return T.params.filter((q) => chainShown(q, b)).slice(0, 4).map((q) => {
-    const v = p[q.key] ?? q.default;
-    if (q.kind === "choice") { const o = (q.options || []).find((x) => x[0] === v); return o ? o[1] : String(v); }
-    if (q.kind === "bool") return v ? q.label : null;
-    return `${q.label} ${v}`;
-  }).filter(Boolean).join(" · ");
-}
-function chainShown(q, b) {
-  if (!q.show) return true;
-  const m = /^(\w+)([=!])(.*)$/.exec(q.show);
-  if (!m) return true;
-  const T = chainSchema(b.type), dq = T && T.params.find((x) => x.key === m[1]);
-  const v = String((b.p || {})[m[1]] ?? (dq ? dq.default : ""));
-  const hit = v === m[3] || m[3].split("|").includes(v);
-  return m[2] === "=" ? hit : !hit;
-}
-function chainChanged(preview = true) {
-  S.chain = S.chain.map((b) => b);                 // a new array: undo / history see a change
-  CHM.lastChain = S.chain;
-  changed("chain", S.chain);
-  if (!preview) return;
-  chainRender();
-}
-
 // ---------------------------------------------------------------- the Repair panel: Guided + the script
 // The Guided panels as they were, with the script of their settings beside them when you want it ("</> Script").
 // "Edit" in the script turns it into a text you type (Script mode); "Back to the panels" leaves it.
-function repairMode() { return S.script ? "script" : "guided"; }     // "script" = you typed / loaded your own script
-async function setRepairMode(m) { scriptWinShow(m === "script"); }     // the script is a window (scriptmode.js), not a mode of the panel
 function rmodeUi() {                                  // the panels are always shown; the old side pane and Script mode are gone
-  document.body.classList.remove("rmode-chain", "rmode-script", "live-side");
-  document.body.classList.add("live-off");
-  $("chainPanel").classList.add("hidden");
   $("scriptPanel").classList.add("hidden");
-  $("liveScript").classList.add("hidden");
   guidedBindSelect();
   setTimeout(layoutImage, 0);
 }
@@ -81,7 +30,6 @@ function guidedBindSelect() {                         // clicking a panel shows 
     }, true);
   }
 }
-function liveShown() { scriptWinShow(!scriptWinOpen()); }
 function initRepairModes() {
   S.rmode = "guided";
   $("btnScriptSide").onclick = () => scriptWinShow(!scriptWinOpen());
@@ -207,86 +155,10 @@ async function analyzeAll() {
   simpleDecorate();
 }
 
-// ---------------------------------------------------------------- Chain: the Guided panel as a chain
+// which script lines belong to which step (the script window lights them up when you click a panel)
 const CHAIN_LINES = {                                  // which script lines belong to which block
   source: /dr\.source\(/, telecine: /ivtc_|ntsc_bob|pal_process|deblend|anti_alias|vs_filters\(clip, job, "(ivtc|after_ivtc)"\)/,
   composite: /xtalk|composite|cleanup|stablenet|uninet|ai_clean|vs_filters\(clip, job, "after_composite"\)/, compression: /deblock/,
   halos: /halo|ghost/, colour: /colour_fix|chroma_fix|repair_colour|neutral/, crop: /dr\.crop\(/, stab: /stabil|still_lock/,
   size: /resize_output|upscale|dr\.size/, sharpen: /sharpen|line_dark/, output: /set_output|output_format/,
 };
-const CHAIN_BAR = { telecine: "#3b5378", composite: "#a0773a", compression: "#6d6a9e", halos: "#2f8f86", colour: "#2f8f86", crop: "#555e74",
-                    stab: "#a0773a", size: "#555e74", sharpen: "#a0773a" };
-function chainDecorate() {
-  const panel = document.querySelector('.insp [data-panel="adjust"]');
-  if (!panel) return;
-  for (const x of panel.querySelectorAll(":scope > .chain-add")) x.remove();
-  const blocks = [...panel.querySelectorAll(":scope > .group, :scope > .chain-pin")].filter((g) => !g.classList.contains("hidden") && g.offsetParent !== null);
-  let n = 0;
-  for (const g of blocks) {
-    g.dataset.n = ++n;
-    const num = g.querySelector(":scope > .chain-n");     // no numbers in the list any more
-    if (num) num.remove();
-    const gid = g.dataset.gid || g.dataset.pin || "";
-    g.style.setProperty("--bar", g.classList.contains("vsf-group") ? "#7a6a2c" : CHAIN_BAR[gid] || "#555e74");
-    g.classList.toggle("chain-sel", CHM.sel === g);
-    if (!g._chainBound) {
-      g._chainBound = true;
-      g.addEventListener("pointerdown", () => { if (repairMode() === "chain") { CHM.sel = g; for (const x of blocks) x.classList.toggle("chain-sel", x === g); liveScriptRender(); } }, true);
-    }
-  }
-  // "+" between blocks: a filter group placed right there, then the library to fill it
-  for (let i = 0; i + 1 < blocks.length; i++) {
-    const before = blocks[i], next = blocks[i + 1];
-    if (before.dataset.pin === "source" && next.dataset.gid === "telecine") continue;
-    const add = el("div", "chain-add"), b = el("button", null, "+");
-    b.title = "Add a filter or an app stage here";
-    b.onclick = () => chainAddAfter(before);
-    add.appendChild(b);
-    next.parentNode.insertBefore(add, next);
-  }
-}
-function chainAnchor(g) {                              // the Guided group a new filter group goes after
-  if (g.dataset.pin === "source") return "";
-  if (g.classList.contains("vsf-group")) { const vg = S.vs_groups.find((x) => x.id === g.dataset.gid); return vg ? vsfAfter(vg) : "colour"; }
-  return g.dataset.gid || "colour";
-}
-function chainAddAfter(g) {
-  vsfMigrate();
-  const ng = vsfNewGroup(chainAnchor(g));
-  S.vs_groups.push(ng); vsgChanged();
-  const target = S.vs_groups.find((x) => x.id === ng.id) || ng;
-  vsfBrowser(target, null, { fresh: true, where: "→ the chain, after " + ((g.querySelector("h3") || {}).textContent || "this block") });
-}
-// ---- the live script beside the chain
-const LIVESCR = { text: "" };
-function liveScriptRender(text) {
-  if (text != null) LIVESCR.text = text;
-  const box = $("liveLines");
-  if (!box || repairMode() !== "guided" || document.body.classList.contains("live-off")) return;
-  const sel = CHM.sel, key = sel ? (sel.classList.contains("vsf-group") ? "vsf:" + sel.dataset.gid : sel.dataset.gid || sel.dataset.pin) : null;
-  let re = key && CHAIN_LINES[key];
-  if (key && key.startsWith("vsf:")) { const vg = S.vs_groups.find((x) => "vsf:" + x.id === key); re = vg ? new RegExp(`vs_filters\\(clip, job, "${vsfPoint(vg)}"\\)`) : null; }
-  const lines = (LIVESCR.text || "").split("\n");
-  let first = -1, html = "";
-  lines.forEach((l, i) => {
-    const hit = re && re.test(l) && /^\s*\w+\s*=\s*(dr|core|vs[a-z_]*)\.|^\s*clip\.set_output/.test(l);   // code lines, not the job settings
-    if (hit && first < 0) first = i;
-    html += `<div class="ln${hit ? " hl" : ""}" data-l="${i}"><span>${i + 1}</span><span>${pyHighlight(l) || " "}</span></div>`;
-  });
-  box.innerHTML = html;
-  $("liveCount").textContent = `${lines.length} lines`;
-  if (first >= 0) box.children[first].scrollIntoView({ block: "center" });
-  for (const d of box.children) d.onclick = () => liveLineClick(lines[+d.dataset.l]);
-}
-function liveLineClick(line) {                         // a line -> its block (opened, scrolled to)
-  const panel = document.querySelector('.insp [data-panel="adjust"]');
-  let g = null;
-  const m = /vs_filters\(clip, job, "(\w+)"\)/.exec(line);
-  if (m) { const vg = S.vs_groups.find((x) => vsfPoint(x) === m[1]); if (vg) g = panel.querySelector(`.vsf-group[data-gid="${vg.id}"]`); }
-  if (!g) for (const [gid, re] of Object.entries(CHAIN_LINES)) if (re.test(line)) { g = panel.querySelector(`:scope > .group[data-gid="${gid}"], :scope > .chain-pin[data-pin="${gid}"]`); if (g) break; }
-  if (!g) return;
-  CHM.sel = g; chainDecorate(); liveScriptRender();
-  g.scrollIntoView({ block: "nearest", behavior: "smooth" });
-  if (!g.classList.contains("open")) { const h = g.querySelector(".group-head"); if (h) h.click(); }
-}
-

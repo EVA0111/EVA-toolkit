@@ -1,4 +1,4 @@
-# EVA toolkit v0.43 alpha
+# EVA toolkit v0.44 alpha
 
 Restores NTSC and PAL DVD video, other video files and still images: anime, cartoons and live action.
 A Windows desktop app (Electron front-end, Python + VapourSynth engine, PyTorch / TensorRT networks).
@@ -9,7 +9,7 @@ A Windows desktop app (Electron front-end, Python + VapourSynth engine, PyTorch 
 
 ## Download and run
 
-1. Download **`EVAtoolkit-v0.43.zip`** from [Releases](../../releases) (about 0.5 GB).
+1. Download **`EVAtoolkit-v0.44-alpha.zip`** from [Releases](../../releases) (about 0.5 GB).
 2. Unpack it anywhere: another drive or a USB disk is fine.
 3. Start **`EVA toolkit.exe`**.
 4. **First start:** the *Dependencies* window installs what the engine needs with one click, into `runtime\` next to
@@ -45,6 +45,17 @@ Optional: `Self-test.bat` checks every stage on test footage it makes itself.
   sound **and picture** sync check, and cuts joined exactly. Stills are saved as 16-bit PNG.
 * Opens `.iso` images, `VIDEO_TS` folders and Blu-ray `BDMV` folders directly. Damaged discs: undecodable frames are
   found in seconds and replaced.
+
+## New in v0.44 alpha
+
+* **The Add window is rebuilt.** Two tabs, **Filters** and **Models**, one search box. Rows with a single *+ Add*; the details (what it does, settings, code) open inside the row. Filters: *Suggested* for the place they go, *Favorites*, *Recent* and eight task groups. Models: library, groups and scale in the left column, the engine state on every row. It stays inside the app window and double-clicking its title bar puts it back at the default size. Every filter you add from *+ Add a filter* becomes a step of its own.
+* **One TensorRT engine builder for every model** (`core/trtbuild.py`). A timing cache per model, GPU and TensorRT version (`engines\timing\`) makes the second build, a retry or another picture size faster. A failed build now says why (for example a layer that needs more scratch memory than the workspace) instead of "engine build failed". **Stop** is a cancel: no retry with another precision. A damaged engine file is deleted and built again. The workspace default is now *auto* (TensorRT's own limit, up to what the GPU has): a fixed 4 GB was too little for big models. New in the engine command: `--sparsity=enable`, `--tilingOptimizationLevel=N`, `--memPoolSize=workspace:0M`.
+* **Fix: fp16 engines of some ONNX models could not be built** (a Float input next to a Half weight in attention layers, as in the DUAL models: TensorRT refused the whole file and the app fell back to fp32). The conversion now repairs those. When the fp32 reference for the accuracy check does not fit in the GPU's memory, the fp16 engine is used and the log says that it was not checked.
+* **DUAL models** (`.safetensors` checkpoints and `dual-convert` engines): recognised, built per picture size and run through TensorRT (DUAL routing in the engine dialog). EVA does not ship the converter: it uses your own installed `dual-convert`. A DUAL ONNX model also builds through the normal engine path; its output matches the PyTorch model (0.77 % relative difference at 1440x1080, fp16).
+* **Filtering list.** Each filter step is one compact card: name with a subtitle, kind badge, on/off, **Duplicate**, **Delete**, and a ⋯ menu (rename, description, save, export). Any number of steps can be open at once. *Applies to* is laid out in two aligned columns. A code step shows its last line of code as the subtitle and an *Apply* chip only while there is something to apply.
+* **Fix: a Repair step set to *Ranges* changed the picture outside its ranges** (the Colour step always re-sites the chroma, so skipping it was not the same as "off"; Before moved with it). *+ Range* with no video open now says so instead of doing nothing.
+* **Removed: Stain fill** (it did not work properly).
+* **Large files and downloads** ([#2](../../issues/2)): the PyTorch download retries and resumes on a slow connection (the installer shows the manual `.whl` way if it still fails); the first index of a very large video reports progress, and its frame times come from one pass over the packets.
 
 ## New in v0.43 alpha
 
@@ -132,7 +143,7 @@ large binaries): drop your own `.dll` plugins into `my_filters\plugins`.
 ### Build the release
 
 ```powershell
-python tools\build_portable.py dist\EVAtoolkit-v0.43-alpha --zip
+python tools\build_portable.py dist\EVAtoolkit-v0.44-alpha --zip
 ```
 
 ## Credits

@@ -92,7 +92,7 @@ def _note(key, msg):
 _wrapped = {}
 
 
-def wrap(name, net, weights, level=3, workspace=4096):
+def wrap(name, net, weights, level=3, workspace=0):
     """net: the PyTorch module, already on its device and in its precision. Returns something callable
     like the module: the module itself (PyTorch) or a TensorRT runner. Cheap to call for every frame."""
     if _backend != "tensorrt":
@@ -123,6 +123,10 @@ BUILD_HOOK = [None]
 _BUILD_NO = [0]
 
 
+class BuildCancelled(Exception):
+    """the user pressed Stop during an engine build: not a failed build (no precision fallback, no .nobuild mark)"""
+
+
 def progress_monitor(trt, label):
     """a TensorRT IProgressMonitor that reports to BUILD_HOOK (None when nobody asked: then no monitor at all)"""
     hook = BUILD_HOOK[0]
@@ -136,6 +140,7 @@ def progress_monitor(trt, label):
         def __init__(self):
             super().__init__()
             self.t0, self.last, self.best = _t.time(), 0.0, 0.0
+            self.cancelled = False
             self.ph = {}                                  # name -> [parent, steps, completed]
 
         def _frac(self, name):
@@ -155,8 +160,11 @@ def progress_monitor(trt, label):
                 return True
             self.last = now
             self.best = max(self.best, self._frac(name))      # never backwards (the phases restart)
-            return bool(hook({"event": "engine_build", "model": label, "build": no, "frac": round(self.best, 4), "phase": name,
+            keep = bool(hook({"event": "engine_build", "model": label, "build": no, "frac": round(self.best, 4), "phase": name,
                               "elapsed": round(now - self.t0, 1)}))
+            if not keep:
+                self.cancelled = True
+            return keep
 
         def phase_start(self, phase_name, parent_phase, num_steps):
             self.ph[phase_name] = [parent_phase, int(num_steps), 0]
@@ -178,7 +186,7 @@ def progress_monitor(trt, label):
 class TRTNet:
     """Callable like the module. One engine + execution context per input shape set."""
 
-    def __init__(self, name, net, weights, level=3, workspace=4096):
+    def __init__(self, name, net, weights, level=3, workspace=0):
         self.name, self.net, self.weights = name, net, weights
         self.level, self.workspace = level, workspace
         self.tag = _weights_tag(weights)
@@ -208,23 +216,9 @@ class TRTNet:
               f"(once per frame size, up to a few minutes)...", file=sys.stderr, flush=True)
         torch.onnx.export(self.net, tuple(args), onnx_path, opset_version=18, dynamo=False,
                           input_names=[f"in{i}" for i in range(n_in)], output_names=[f"out{i}" for i in range(n_out)])
-        logger = trt_logger(trt)
-        builder = trt.Builder(logger)
-        network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
-        parser = trt.OnnxParser(network, logger)
-        if not parser.parse_from_file(onnx_path):
-            errs = "; ".join(str(parser.get_error(i)) for i in range(parser.num_errors))
-            raise RuntimeError("ONNX parse failed: " + errs)
-        config = builder.create_builder_config()
-        config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, int(self.workspace) << 20)
-        config.builder_optimization_level = int(self.level)
-        _mon = progress_monitor(trt, self.name)
-        if _mon is not None:
-            config.progress_monitor = _mon
+        import trtbuild
         _t0 = __import__("time").time()
-        blob = builder.build_serialized_network(network, config)
-        if blob is None:
-            raise RuntimeError("engine build failed")
+        blob = trtbuild.build(onnx_path, label=self.name, workspace_mb=self.workspace, opt_level=self.level, cache_key=f"{self.name}_{self.tag}")
         save_engine(path, blob)
         try:                                              # how long it took (the model library lists it)
             import engines
@@ -297,6 +291,23 @@ class TRTNet:
 
 
 _TRT_LOGGER = None
+_CAPTURES = []
+
+
+class capture_trt:
+    """with capture_trt() as msgs: the (severity, text) pairs TensorRT logged at WARNING or worse while the block ran (any thread)"""
+
+    def __enter__(self):
+        self.msgs = []
+        _CAPTURES.append(self.msgs)
+        return self.msgs
+
+    def __exit__(self, *a):
+        try:
+            _CAPTURES.remove(self.msgs)
+        except ValueError:
+            pass
+        return False
 
 
 def trt_logger(trt=None):
@@ -314,6 +325,9 @@ def trt_logger(trt=None):
                 trt.ILogger.__init__(self)
 
             def log(self, severity, msg):
+                if _CAPTURES and severity <= trt.ILogger.Severity.WARNING:
+                    for c in _CAPTURES:                   # a build in progress keeps what TensorRT said (trtbuild: why it failed)
+                        c.append((int(severity), str(msg)))
                 if severity <= trt.ILogger.Severity.ERROR:
                     # one short line: a failed build (with a fallback after it) dumped whole tensor listings
                     line = str(msg).strip().splitlines()[0] if str(msg).strip() else ""

@@ -1,7 +1,7 @@
 // EVA toolkit - Electron main process.
 // Starts the Python backend (../core/server.py), relays JSON-line RPC between it and the window,
 // and provides native dialogs.
-const { app, BrowserWindow, ipcMain, dialog, shell, screen } = require("electron");
+const { app, BrowserWindow, ipcMain, dialog, shell, screen, powerSaveBlocker } = require("electron");
 const { spawn, execFile } = require("child_process");
 const os = require("os");
 const path = require("path");
@@ -193,6 +193,26 @@ ipcMain.handle("open-text", async (_e, filters) => {
   return { path: r.filePaths[0], text: fs.readFileSync(r.filePaths[0], "utf-8") };
 });
 ipcMain.handle("show-path", (_e, p) => shell.openPath(p));
+// While the queue runs the PC must not fall asleep on its own; when it is finished: sleep / hibernate / shut down (the window asks first, with a countdown)
+let awakeId = null;
+ipcMain.handle("keep-awake", (_e, on) => {
+  if (on && awakeId === null) awakeId = powerSaveBlocker.start("prevent-app-suspension");
+  else if (!on && awakeId !== null) { powerSaveBlocker.stop(awakeId); awakeId = null; }
+  return awakeId !== null;
+});
+ipcMain.handle("power-action", (_e, what) => {
+  const cmds = {
+    sleep: ["powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", "Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.Application]::SetSuspendState('Suspend', $false, $false)"]],
+    hibernate: ["shutdown.exe", ["/h"]],
+    shutdown: ["shutdown.exe", ["/s", "/t", "0"]],
+  };
+  if (!cmds[what]) return false;
+  if (process.env.EVA_POWER_DRYRUN) { fs.appendFileSync(path.join(os.tmpdir(), "eva_power_dryrun.txt"), what + "\n"); return true; }   // for tests
+  if (process.platform !== "win32") return false;
+  if (awakeId !== null) { powerSaveBlocker.stop(awakeId); awakeId = null; }
+  spawn(cmds[what][0], cmds[what][1], { windowsHide: true, detached: true, stdio: "ignore" }).unref();
+  return true;
+});
 // CPU / RAM / GPU / VRAM meters (status bar): CPU from the time every core spent busy since the last call, the GPU from
 // nvidia-smi (NVIDIA driver; ~80 ms) - no NVIDIA card or driver: the GPU part is left out
 let cpuLast = null, gpuOk = true;
@@ -228,7 +248,7 @@ function createWindow() {
   win = new BrowserWindow({
     width: Math.min(1600, wa.width), height: Math.min(960, wa.height),
     minWidth: Math.min(1100, wa.width), minHeight: Math.min(680, wa.height),
-    backgroundColor: "#15171c", icon: ICON, title: "EVA toolkit v0.43 alpha", autoHideMenuBar: true,
+    backgroundColor: "#15171c", icon: ICON, title: "EVA toolkit v0.44 alpha", autoHideMenuBar: true,
     // no Windows title bar: the app's own top bar is the title bar (drag it to move the window), Windows draws its
     // minimise / maximise / close buttons on it in the app's colours
     titleBarStyle: "hidden", titleBarOverlay: { color: "#12151b", symbolColor: "#c9ced8", height: 42 },
@@ -289,7 +309,7 @@ function openDeps(firstRun) {
   if (depsWin) { depsWin.focus(); return; }
   depsWin = new BrowserWindow({
     width: 760, height: 640, minWidth: 620, minHeight: 520, parent: firstRun ? undefined : (win || undefined),
-    backgroundColor: "#15171c", icon: ICON, title: "EVA toolkit v0.43 alpha - Dependencies", autoHideMenuBar: true,
+    backgroundColor: "#15171c", icon: ICON, title: "EVA toolkit v0.44 alpha - Dependencies", autoHideMenuBar: true,
     webPreferences: { preload: path.join(__dirname, "preload.js"), contextIsolation: true, nodeIntegration: false },
   });
   depsWin.loadFile(path.join(__dirname, "renderer", "deps.html"), { query: { first: firstRun ? "1" : "0" } });

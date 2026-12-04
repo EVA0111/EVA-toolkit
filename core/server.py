@@ -199,7 +199,7 @@ def make_job(st, k):
         "ghost": "auto" if st.get("ghost") == "auto" else "off",
         "ghost_taps": st.get("ghost_taps") or [], "halo_rx": (st.get("halo_rx") or 2.0) if st.get("ghost") == "auto" else 0,
         "ghost_strength": float(st.get("ghost_strength", 1.0)), "halo_method": st.get("halo_method", "ai"), "repairnet": st.get("repairnet", "on"), "vs_filters": [f for f in (st.get("vs_filters") or []) if isinstance(f, dict) and f.get("on", True)], "vs_filters_pos": st.get("vs_filters_pos") or "repairs", "vs_groups": [g for g in (st.get("vs_groups") or []) if isinstance(g, dict)],
-        "deblock": st.get("deblock", "off"), "rainbow_fill": "on" if st.get("rainbow_fill") else "off",
+        "deblock": st.get("deblock", "off"), "rainbow_fill": "off",
         "ivtc_repair": st.get("ivtc_repair", "ai"), "chroma_unmix": st.get("chroma_unmix", "off"), "deblend": st.get("deblend", "off"), "aa": st.get("aa", "off"),
         "grade": dict(st.get("grade") or {}),
         "colour_ref": [str(x) for x in st.get("colour_ref") or []],      # Colour step: reference of the same show
@@ -223,7 +223,7 @@ def make_job(st, k):
         "enc_depth": int(st.get("enc_depth") or 10), "enc_chroma": str(st.get("enc_chroma") or "420"),
         "enc_keyint": int(st.get("enc_keyint") or 0), "enc_extra": st.get("enc_extra", ""),
         "audio_codec": st.get("audio_codec", "copy"), "audio_bitrate": int(st.get("audio_bitrate") or 192),
-        "backend": st.get("backend", "pytorch"),
+        "backend": st.get("backend", "tensorrt"),
         "sharp": dict(st.get("sharp") or {}),
         "stage_order": [s for s in (st.get("stage_order") or ["colour", "size"]) if s != "upscale"],
         "work": str(work_root(st, src) / f".work_{name}"), "output": str(out_dir / (f"{name}.png" if info.get("image") else f"{name}.mkv")),
@@ -623,7 +623,7 @@ def _decoder_frames(job, a, b, total):
         if key not in _DEC:
             import vsgraph
             import vapoursynth as vs
-            n = vs.core.bs.VideoSource(key, rff=True).num_frames
+            n = vsgraph.open_bs(key, rff=True).num_frames
             _DEC[key] = (n, vsgraph.timeline_holds(key, n, job["fps_num"] / job["fps_den"]))
         n, holds = _DEC[key]
     except Exception:                                    # noqa: BLE001
@@ -1108,7 +1108,7 @@ def _track_ends(path):
     """{track: end time (last packet + its duration)} of a part file (track 0 = the picture)"""
     pr = subprocess.run([runner.TOOLS["ffprobe"], "-v", "error", "-show_entries", "packet=stream_index,pts_time,duration_time",
                          "-of", "csv=p=0", str(path)], capture_output=True, text=True, encoding="utf-8", errors="replace",
-                        stdin=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                        stdin=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), timeout=1800)
     out = {}
     for line in (pr.stdout or "").splitlines():
         q = line.split(",")
@@ -1178,7 +1178,7 @@ def m_media_tracks(p, rid):
             ff, fp = runner.TOOLS["ffmpeg"], runner.TOOLS["ffprobe"]
             kw = dict(stdin=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
             pr = subprocess.run([fp, "-v", "error", "-show_entries", "stream=index,codec_type,start_time:stream_tags=language",
-                                 "-of", "json", path], capture_output=True, text=True, encoding="utf-8", errors="replace", **kw)
+                                 "-of", "json", path], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300, **kw)
             streams = json.loads(pr.stdout or "{}").get("streams", [])
             num = lambda x: float(x) if x not in (None, "N/A", "") else None
             vst = next((num(q.get("start_time")) for q in streams if q.get("codec_type") == "video"), 0.0) or 0.0
@@ -1191,7 +1191,7 @@ def m_media_tracks(p, rid):
                 # async: holes in the sound (a VOB clock jump) become silence, so sample i is at start + i / rate
                 pr2 = subprocess.run([ff, "-v", "error", "-i", path, "-map", f"0:{aud['index']}", "-vn", "-sn",
                                       "-af", "aresample=async=1", "-ac", "1", "-ar", "4000", "-f", "s16le", "-"],
-                                     capture_output=True, **kw)
+                                     capture_output=True, timeout=3600, **kw)
                 a = np.frombuffer(pr2.stdout[: len(pr2.stdout) // 2 * 2], np.int16).astype(np.float32)
                 n = len(a) // 80
                 if n:
@@ -1202,7 +1202,7 @@ def m_media_tracks(p, rid):
             for q in [q for q in streams if q.get("codec_type") == "subtitle"][:4]:
                 pr3 = subprocess.run([fp, "-v", "error", "-select_streams", str(q["index"]), "-show_entries",
                                       "packet=pts_time,duration_time,size", "-of", "csv=p=0", path],
-                                     capture_output=True, text=True, encoding="utf-8", errors="replace", **kw)
+                                     capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=1800, **kw)
                 ev = []
                 for line in (pr3.stdout or "").splitlines():
                     c = line.split(",")
@@ -1499,10 +1499,15 @@ def m_build_ai_engine(p, rid):
     TASKS.start(rid, fn)
 
 
+_LIB_LOCK = threading.Lock()
+
+
 def m_block_library(p):
     """Chain step: the EVA toolbox (the app's blocks, your recipes, vs-jetpack, VapourSynth plugins). After plugins or
     vs-jetpack changed (other versions than the last scan) the compatibility scan runs again first, by itself."""
-    if not _LIBRARY:
+    with _LIB_LOCK:
+        if _LIBRARY:
+            return _LIBRARY
         import blocks
         import blocks_scan
         try:
@@ -1514,7 +1519,7 @@ def m_block_library(p):
             log("EVA toolbox: plugins / vs-jetpack changed since the last check - testing every filter again (~10 s)...")
             log("EVA toolbox: " + _scan_toolbox())
         _LIBRARY.update(blocks.library(OPTIONS))
-    return _LIBRARY
+        return _LIBRARY
 
 
 def m_toolbox_info(p):
@@ -1768,6 +1773,27 @@ ASYNC = {"build_ai_engine": m_build_ai_engine, "import": m_import, "analyze": m_
          "toolbox_rescan": m_toolbox_rescan}
 
 
+# Requests that only read (the filter / model libraries, probing a file, engine status) run on their own threads: they used to be
+# answered one at a time on the reading loop, so the library waited behind a probe of a big file or an engine scan.
+THREADED = {"block_library", "ai_models", "my_nodes", "ai_engine_status", "ai_engines", "model_info", "toolbox_info", "script_api",
+            "lut_info", "temp_info", "probe", "dvd_titles", "env", "presets", "preset_get"}
+_POOL = None
+
+
+def _pool_submit(rid, method, params):
+    global _POOL
+    import concurrent.futures as cf
+    if _POOL is None:
+        _POOL = cf.ThreadPoolExecutor(6, thread_name_prefix="rpc")
+
+    def run():
+        try:
+            emit({"id": rid, "result": SYNC[method](params)})
+        except Exception as e:                         # noqa: BLE001
+            fail(rid, "", e)
+    _POOL.submit(run)
+
+
 def main():
     global PREVIEW
     try:
@@ -1777,6 +1803,13 @@ def main():
         pass
     PREVIEW = Preview()
     threading.Thread(target=_memory_keeper, daemon=True).start()
+    def _hook_notes():                                   # slow first-time work (the BestSource index of a big file) reports to the window
+        try:
+            import vsgraph
+            vsgraph.NOTE = log
+        except Exception:                                # noqa: BLE001
+            pass
+    threading.Thread(target=_hook_notes, daemon=True).start()
     try:                                                 # CUDA + TensorRT started here, on the main thread
         import nnbackend
         nnbackend.warmup()
@@ -1794,7 +1827,9 @@ def main():
         rid, method, params = req.get("id"), req.get("method"), req.get("params") or {}
         LAST_USE[0] = time.time()
         try:
-            if method in SYNC:
+            if method in THREADED:
+                _pool_submit(rid, method, params)
+            elif method in SYNC:
                 emit({"id": rid, "result": SYNC[method](params)})
             elif method in ASYNC:
                 ASYNC[method](params, rid)

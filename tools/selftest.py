@@ -124,10 +124,25 @@ def main():
     check("VapourSynth filters: MVTools + clip settings", build(vs_filters_pos="repairs", vs_filters=[
         vsf("mv.Degrain2"), vsf("mvu.Degrain3"), vsf("vsrgtools.contrasharpening", src="group"),
         vsf("vszip.LimitFilter", src="@group"), vsf("std.MaskedMerge", clipb="@prev"),
-        # the size tokens: descale where it is installed (an optional plugin, not in the app's own runtime), else the
-        # built-in resizer - the portable copy's self-test failed here
-        vsf("descale.Debicubic", width="@w", height="@h") if hasattr(core, "descale") else vsf("resize.Spline36", width="@w", height="@h")]))
+        # the size tokens, on the built-in resizer (an installed descale plugin wants float input and is not what is tested)
+        vsf("resize.Spline36", width="@w", height="@h")]))
     check("resize to 1080 lines, EWA (GPU)", build(size="1080", kernel="ewa_lanczossharp"))
+
+    def dual_detect():                                  # DUAL checkpoints are recognised from the weight names alone
+        import numpy as np
+        from safetensors.numpy import save_file
+        import dualmodel
+        z = lambda *sh: np.zeros(sh, np.float32)
+        good, other = os.path.join(work, "dual_fake.safetensors"), os.path.join(work, "plain_fake.safetensors")
+        tail = {f"tail.{i}.weight": z(8, 8, 3, 3) for i in range(5)}
+        layers = {f"groups.{g}.layers.{i}.w": z(1) for g, n in enumerate((4, 3, 3, 6)) for i in range(n)}
+        save_file({"stem.weight": z(128, 12, 3, 3), **layers, **tail}, good)
+        save_file({"conv.weight": z(8, 3, 3, 3)}, other)
+        sp = dualmodel.spec(good)
+        if not (dualmodel.is_dual(good) and not dualmodel.is_dual(other) and sp["preset"] == "light" and sp["scale"] == 1):
+            raise RuntimeError(f"not recognised: {sp}")
+        return f"DUAL {sp['preset']} x{sp['scale']}"
+    check("DUAL model detection", dual_detect)
 
     print("5. Export")
 

@@ -17,6 +17,7 @@ import os
 import re
 import shutil
 import sys
+import time
 from pathlib import Path
 
 # The app starts this file with python -I (isolated), which leaves the script folder off sys.path;
@@ -43,7 +44,7 @@ FPS_NUM, FPS_DEN = 30000, 1001
 # Tunable defaults (the GUI's Advanced dialog can override every one of these per job)
 DEFAULTS = {
     "temporal_guard": "off", # experimental (temporal_guard): measured no gain - crawl and MPEG corrections must change per frame
-    "backend": "pytorch",  # where the neural models run: pytorch / tensorrt (nnbackend.py; engines cached in ./engines)
+    "backend": "tensorrt",  # where the neural models run: pytorch / tensorrt (nnbackend.py; engines cached in ./engines)
     "order": "tff",        # field order: tff / bff
     "vfr_video": "on",     # VFR: sections without a telecine field pattern stay 30p (video_sections) - off: TDecimate alone
     "cthresh": 9,          # TFM: per-pixel comb threshold (lower = more sensitive)
@@ -834,6 +835,25 @@ def _packet_times(path, sel):
     return sorted(t)
 
 
+def _packet_times_va(path):
+    """picture and sound packet times of the first video / audio stream in ONE pass over the file (two passes read a
+    22 GB episode twice: minutes on a hard disk at the first open)"""
+    import runner
+    r = runner._run([runner.TOOLS["ffprobe"], "-v", "error", "-show_entries", "packet=codec_type,stream_index,pts_time",
+                     "-of", "csv=p=0", path])
+    by = {}
+    for x in (r.stdout or "").split():
+        q = x.split(",")
+        if len(q) < 3 or q[0] not in ("video", "audio"):
+            continue
+        try:
+            by.setdefault((q[0], int(q[1])), []).append(float(q[2]))
+        except ValueError:
+            pass
+    pick = lambda kind: sorted(by[min(k for k in by if k[0] == kind)]) if any(k[0] == kind for k in by) else []   # noqa: E731
+    return pick("video"), pick("audio")
+
+
 def _timeline_gaps(path):
     """jumps in a file's clock (MPEG-PS / VOB cell boundaries: VTS_02_1 jumps at 47.3 s, picture, sound and subtitles
     alike): {"t0", "t_last", "gaps": [[last picture time before, picture gap, clock jump]]}. The clock jump is measured
@@ -848,11 +868,10 @@ def _timeline_gaps(path):
             return json.load(fh)
     except Exception:                                    # noqa: BLE001
         pass
-    v = _packet_times(path, "v:0")
     try:
-        au = _packet_times(path, "a:0")
+        v, au = _packet_times_va(path)
     except Exception:                                    # noqa: BLE001
-        au = []
+        v, au = _packet_times(path, "v:0"), []
     adur = sorted(b - a for a, b in zip(au, au[1:]))[len(au) // 2] if len(au) > 10 else 0.032
     gaps = []
     for a, b in zip(v, v[1:]):
@@ -942,6 +961,39 @@ def _skip_bad(src, bad):
 
 
 _BS = {}
+NOTE = None            # set by the server: NOTE(text) shows a line in the window's log / status
+
+
+def open_bs(path, **kw):
+    """core.bs.VideoSource with a heartbeat. The first open of a file builds BestSource's index by decoding the whole
+    file (a 22 GB lossless FFV1 episode: minutes; later opens take 0.0 s). Without a word the window looked frozen,
+    so after 4 s a line with the time so far is shown every 10 s, and the finished index is announced."""
+    import threading
+    t0, done = time.time(), threading.Event()
+    name = os.path.basename(str(path))
+
+    def beat():
+        if done.wait(4):
+            return
+        while True:
+            if NOTE:
+                try:
+                    NOTE(f"Indexing {name} - first open of this file, it is remembered afterwards ({int(time.time() - t0)} s so far)")
+                except Exception:                           # noqa: BLE001
+                    pass
+            if done.wait(10):
+                return
+    th = threading.Thread(target=beat, daemon=True)
+    th.start()
+    try:
+        return core.bs.VideoSource(str(path), **kw)
+    finally:
+        done.set()
+        if NOTE and time.time() - t0 > 4:
+            try:
+                NOTE(f"Indexed {name} in {int(time.time() - t0)} s")
+            except Exception:                               # noqa: BLE001
+                pass
 
 
 def shared_source(path, w=None, h=None):
@@ -953,14 +1005,14 @@ def shared_source(path, w=None, h=None):
     try:
         key = (os.path.normcase(os.path.abspath(path)), os.path.getmtime(path))
     except OSError:
-        return core.bs.VideoSource(path, rff=True)
+        return open_bs(path, rff=True)
     s = _BS.get(key)
     if s is None:
         env = os.environ.get("DVDRESTORE_BS_THREADS")
         threads = int(env) if env else (4 if (w or 0) and (w or 0) <= 1024 and (h or 0) <= 600 else 0)
         for k in [k for k in _BS if k[0] == key[0]]:
             del _BS[k]                                  # the file changed on disk: the old one goes
-        s = _BS[key] = core.bs.VideoSource(path, rff=True, **({"threads": threads} if threads else {}))
+        s = _BS[key] = open_bs(path, rff=True, **({"threads": threads} if threads else {}))
     return s
 
 
@@ -1477,7 +1529,7 @@ def _scan_source(path, progress=True):
     info = _bad_info(path)
     if info["scanned"]:
         return info["bad"]
-    src = core.bs.VideoSource(path, rff=True)
+    src = open_bs(path, rff=True)
     n, bad, t0 = src.num_frames, set(info["bad"]), time.time()
     if progress:
         print("Checking the source for damaged frames (once per file)...", file=sys.stderr, flush=True)
@@ -1522,7 +1574,7 @@ def vfr_pass1(job):
 def _scan_bad_run(path, n, reach=600):
     """a damaged GOP usually loses a run of frames (Zenki 01: 7532-7552): list the whole run now, so the pass
     restarts once instead of once per frame. Stops at the first frame that decodes."""
-    src = core.bs.VideoSource(path, rff=True)
+    src = open_bs(path, rff=True)
     for k in range(n + 1, min(src.num_frames, n + reach)):
         try:
             src.get_frame(k)
@@ -3043,7 +3095,7 @@ def match_reference(src, own, ref, paths):
 
 
 def _ref_clip(p):
-    c = core.bs.VideoSource(p)
+    c = open_bs(p)
     if c.format.color_family == vs.RGB:
         c = core.resize.Bicubic(c, format=vs.YUV444P8, matrix=6, range=0, dither_type="error_diffusion")
     elif c.format.id not in (vs.YUV420P8, vs.YUV444P8):
@@ -3911,7 +3963,13 @@ def build(job, ivtc=True, chroma=True, clean=True):
         rs = [r for r in ranges if r.get("step") == step]
         if not rs and not only.get(step):
             return run_step(step, c, job)
-        out = c if only.get(step) else run_step(step, c, job)
+        if only.get(step) and step == "colour":
+            # the step runs only on its ranges: elsewhere it is "off" - which is NOT the untouched 4:2:0 picture: the colour step
+            # always re-sites the chroma (MPEG-2 siting, 4:4:4), so "off" has to do that too or every frame outside the ranges
+            # would differ from the same video with the step switched off (about 1.2 levels, and Before would move with it)
+            out = run_step(step, c, dict(job, chroma=dict(job.get("chroma") or {}, method="off", shift_x=0.0, shift_y=0.0, warp=0, neutral=False)))
+        else:
+            out = c if only.get(step) else run_step(step, c, job)
         for r in rs:
             alt = run_step(step, c, dict(job, **(r.get("set") or {})))
             out = splice_src(out, alt, [(r.get("start", 0), r.get("end", 0))])

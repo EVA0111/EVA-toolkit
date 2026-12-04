@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'">
-<title>EVA toolkit v0.43 alpha</title>
+<title>EVA toolkit v0.44 alpha</title>
 <link rel="stylesheet" href="styles.css">
 <link rel="stylesheet" href="workspace.css">
 </head>
@@ -11,7 +11,7 @@
 <!-- Workspace: top bar | Media + Presets | viewer | Inspector (Filtering / Colour / Deliver) | dock (Timeline, Queue, Script, Log) -->
 <div class="app ws" id="app">
   <header class="topbar">
-    <div class="brand"><span class="logo"></span><b>EVA toolkit</b><i class="ver">v0.43 alpha</i></div>
+    <div class="brand"><span class="logo"></span><b>EVA toolkit</b><i class="ver">v0.44 alpha</i></div>
     <nav class="menus" id="menus">
       <div class="menu"><button class="mbtn">File</button><div class="mlist">
         <button data-click="btnOpenFile">Open file…<kbd>Ctrl+O</kbd></button>
@@ -26,7 +26,7 @@
         <button data-cmd="snapshot">Take a snapshot (for A / B)</button><button data-cmd="bookmark">Bookmark this frame<kbd>M</kbd></button></div></div>
       <div class="menu"><button class="mbtn">View</button><div class="mlist">
         <button data-cmd="script-win">Script window<kbd>Ctrl+Shift+S</kbd></button><hr><button data-cmd="toggle-left">Media panel</button><button data-cmd="toggle-right">Inspector</button><button data-cmd="toggle-dock">Bottom dock</button>
-        <hr><button data-cmd="fullscreen">Viewer only<kbd>F</kbd></button><button data-click="btnVsview">Preview in vsview</button>
+        <hr><button data-cmd="fullscreen">Viewer only<kbd>F</kbd></button><button data-click="btnVsview">Open in vsview</button>
         <hr><button data-cmd="layout-reset">Reset panel sizes</button>
         <hr><button data-cmd="reload">Reload window<kbd>Ctrl+R</kbd></button><button data-cmd="autosave">Auto-save settings<kbd id="autosaveMark">on</kbd></button>
         <button data-cmd="autosave-clear">Forget the saved settings of this source</button><button data-cmd="engine-restart">Restart the engine</button></div></div>
@@ -146,7 +146,7 @@
     <span class="push"></span>
     <button id="btnVfrPrev" class="hidden" title="Preview and Play run at 24 fps until the VFR analysis has run for this episode. Then they show the export's own frames and frame rates (30 fps video parts such as scrolling captions play smoothly). The export reuses the analysis.">VFR preview</button>
     <span id="scriptFlag" class="chip edited hidden" title="The preview's After view runs your edited script">edited script</span>
-    <button id="btnVsview" class="primary" title="Open in vsview (its own window): Source, Before, FINAL and comparison tabs. It reloads by itself when you change a setting, keeping its tab and frame.">Preview in vsview</button>
+    <button id="btnVsview" class="ghost" title="Open in vsview (its own window): Source, Before, FINAL and comparison tabs. It reloads by itself when you change a setting, keeping its tab and frame.">Open in vsview</button>
   </div>
       <div class="stage-row">
         <aside id="gradeSide" class="grade-side">
@@ -168,22 +168,14 @@
     <aside class="insp pbox" id="inspector">
       <div class="ptabs"><span class="insp-title" id="inspTitle">Filtering</span><span class="push"></span>
         <button class="ghost icon" data-cmd="toggle-right" title="Hide (View menu shows it again)">⟩</button></div>
-      <div class="isearch"><input id="findSetting" type="search" spellcheck="false" placeholder="Find a setting… (halo, crop, 60p, sharpen)" aria-label="Find a setting"></div>
+      <div class="isearch"><input id="findSetting" type="search" spellcheck="false" placeholder="Find a setting…" title="Find a setting: halo, crop, 60p, sharpen…" aria-label="Find a setting"><span class="itools"><span class="add-wrap"><button id="btnAddMenu" class="ghost" title="Add a filter, an AI model or your own code" aria-haspopup="true">+ Add ▾</button><div class="add-pop hidden"><button id="btnAddFilterTop" class="ghost" title="Add a filter: any plugin, vs-jetpack function, AI model, your own filter or code (then drag its group by ⠿ to where it should run)">+ Add a filter</button><button id="btnAddModelTop" class="ghost" title="Your AI models (.onnx): upscalers and restorers, run on the GPU">+ Add a model</button></div></span><button id="btnScriptSide" class="ghost" title="Open the script of these steps: read it, edit it, or load your own .vpy">&lt;/&gt; Script</button><button id="btnTipHelp" class="ghost" title="How Auto works, and how to run a step on part of the picture only" aria-label="Help">?</button></span></div>
       <div class="pscroll" id="inspScroll">
         <section class="panel" data-panel="adjust">
       <div class="repair-top">
         <button id="btnAnalyzeAll" class="primary" title="Checks the episode and sets every step: telecine, dots & rainbows, MPEG blocks, halos, colour, crop, stabilizer. Each step then says what was found.">Analyze everything</button>
-        <button id="btnAddModelTop" class="ghost" title="Your AI models (.onnx): upscalers and restorers, run on the GPU">+ Add a model</button>
-        <button id="btnAddFilterTop" class="ghost" title="Add a filter: any plugin, vs-jetpack function, AI model, your own filter or code (then drag its group by ⠿ to where it should run)">+ Add a filter</button>
-        <button id="btnScriptSide" class="ghost" title="Open the script of these steps: read it, edit it, or load your own .vpy">&lt;/&gt; Script</button>
         <button id="btnBackList" class="ghost" title="Back to the Filtering panels">← Back to the panels</button>
         <div id="analyzeBar" class="analyze-bar hidden"><i></i></div>
       </div>
-      <div class="rmode hidden"><div class="seg" id="rmodeSeg"><button data-v="guided" title="The step panels: Telecine, Composite, Compression, …">Guided</button><button data-v="chain" title="Your own chain of blocks: any repair stage, plugin, vs-jetpack function, AI model or code, in any order">Chain</button><button data-v="script" title="Write your own VapourSynth script (made from your settings, then yours to edit)">Script</button></div>
-        <span id="rmodeNote" class="muted"></span>
-        <button id="btnLiveShow" class="live-show" data-live="show" title="Show the script beside the chain">‹ Show script</button></div>
-      <div id="chainPanel" class="chain-panel hidden"></div>
-      <div class="chain-pin" data-pin="source"><div class="group-head"><div><h3>Source</h3><div class="gsum">the file, as decoded · damaged frames replaced</div></div></div></div>
       <div id="scriptPanel" class="script-panel hidden"></div>
       <div class="note warn-note">Auto values are <b>suggestions</b>, measured on a sample of the episode, so they can be wrong.
         Check the result in the preview (Split, Play) and adjust anything that looks off.<br>
@@ -215,8 +207,6 @@
         <div class="field" data-key="crawl" data-show="ai_model!field&ai_model!uni"><label>Dot crawl</label><select data-bind="crawl" data-opts="levels"></select></div>
         <div class="field" data-key="rainbow" data-show="ai_model!field&ai_model!uni"><label>Rainbows</label><select data-bind="rainbow" data-opts="levels"></select></div>
         <div class="field" data-key="composite" data-show="ai_model!field&ai_model!uni"><label>Composite decode</label><select data-bind="composite" data-opts="composite"></select></div>
-        <div class="field" data-show="rainbow!off&ai_model!field&ai_model!uni|ai_model=uni&uni_rainbow!0|ai_model=field&uni_rainbow!0"><label title="Where a rainbow was very strong (fine pencil shading, fabric texture) a grey-green blotch can remain after cleaning. This repaints such blotches with the colour of the surface around them. Check the preview: on some discs it also repaints fine coloured texture.">Stain fill</label>
-          <label class="switch"><input type="checkbox" data-bind="rainbow_fill"><span></span><em>discoloured blotches after rainbow removal</em></label></div>
         <div class="field"><label>AI cleanup</label><select data-bind="ai_model" data-opts="ai_model"></select></div>
         <div class="field" data-show="ai_model=field|ai_model=uni"><label title="1 = remove dot crawl fully, 0 = leave it">Dot crawl</label>
           <div class="slider" data-bind="uni_crawl" data-min="0" data-max="1" data-step="0.05" data-def="1"></div></div>
@@ -298,7 +288,7 @@
           <label class="switch"><input type="checkbox" data-bind="custom_lock"><span></span><em>width follows the aspect ratio</em></label></div>
         <div class="field" data-show="size=custom&custom_lock=false"><label>Width</label>
           <div class="stepper" data-bind="custom_w" data-step="2" data-min="64" data-max="7680" data-unit="px"></div></div>
-        <div class="field" data-show="size!keep"><label>Resizer</label><select data-bind="kernel" data-opts="kernels"></select></div>
+        <div class="field"><label title="The resampling filter used whenever the picture is scaled (any size other than Keep)">Resizer</label><select data-bind="kernel" data-opts="kernels"></select></div>
         <div class="field" data-show="size!keep&kernel=bicubic"><label title="b: blur (0 = sharp, 1 = soft, B-spline). Mitchell = 1/3">Bicubic b</label>
           <div class="stepper" data-bind="kernel_b" data-step="0.01" data-min="-1" data-max="2"></div></div>
         <div class="field" data-show="size!keep&kernel=bicubic"><label title="c: ringing / sharpness (0 = none, 0.5 = Catmull-Rom, 1 = sharp). Mitchell = 1/3">Bicubic c</label>
@@ -321,8 +311,6 @@
           <div class="stepper" data-bind="sharp.lines" data-step="0.05" data-min="0" data-max="1"></div></div>
         <div id="sharpNote" class="note"></div>
       </div>
-      <div class="chain-pin" data-pin="colour"><div class="group-head"><div><h3>Colour correction</h3><div class="gsum">the Colour page's grade and adjustment layers</div></div><button class="ghost" data-goto="colour">Open Colour ›</button></div></div>
-      <div class="chain-pin" data-pin="output"><div class="group-head"><div><h3>Output</h3><div class="gsum">encoder format and colour tags (Deliver)</div></div></div></div>
       <div class="repair-next"><button id="btnRepairNext" class="primary">Next: Colour →</button></div>
       <div class="vsf-new"><button class="ghost" id="vsfNewGroup" title="Add a filter: any plugin, vs-jetpack function, AI model, your own filter or code (drag it by ⠿ to where it should run)">+ Add a filter</button>
         <button class="ghost" id="stepsDeleteAll" title="Delete every built-in step above, then build your own with + Add a filter">Delete all steps</button>
@@ -348,7 +336,7 @@
         </div>
         <div class="ref-row">
           <button id="btnRefAdd" title="Images or video of the SAME show that look right: a better release or remaster (screenshots are fine), or a well-transferred episode. With it, auto colour also matches saturation, contrast, midtones, shadow lift, shadow colour and hue to it - things a source alone cannot tell from the show's own look.">Reference…</button>
-          <span id="refName" class="ref-name">no reference - saturation, tone and hue are only corrected when clearly wrong</span>
+          <span id="refName" class="ref-name">No reference</span>
           <button id="btnRefClear" class="link hidden" title="Remove the reference">✕</button>
         </div>
         <div id="autoFindings" class="findings"></div>
@@ -442,7 +430,7 @@
           <div class="stepper" data-bind="enc_bitrate" data-step="500" data-min="500" data-max="100000" data-unit="kbit/s"></div></div>
         <div class="field" id="encDepthRow"><label>Bit depth</label><div class="seg" id="encDepth"></div></div>
         <div class="field" id="encChromaRow"><label title="4:2:0 = what a DVD has. 4:2:2 / 4:4:4 keep more colour resolution (after AI upscaling or for editing)">Chroma</label><div class="seg" id="encChroma"></div></div>
-        <div class="field" id="encKeyRow"><label title="Frames between keyframes. 0 = the encoder's default. Lower = faster seeking, bigger file.">Keyframe interval</label>
+        <div class="field" id="encKeyRow"><label title="Frames between keyframes. 0 = the encoder's default. Lower = faster seeking, bigger file.">Keyframes (0 = auto)</label>
           <div class="stepper" data-bind="enc_keyint" data-step="12" data-min="0" data-max="1200" data-unit="frames"></div></div>
         <div class="field"><label title="Added to the ffmpeg command as typed, e.g. -x264-params aq-strength=0.8:psy-rd=1.0">Extra arguments</label><input type="text" data-bind="enc_extra" placeholder="e.g. -x264-params aq-strength=0.8"></div>
         <div id="encNote" class="note"></div>
@@ -460,14 +448,6 @@
           <div class="actions"><button id="btnExport" class="go big">Add to queue</button></div>
         </section>
       </div>
-      <aside id="liveScript" class="live-script hidden">
-        <div class="live-h"><b>Script</b><span>written from your settings, live</span><span id="liveCount" class="push-r"></span>
-          <button class="ghost" data-live="edit" title="Edit it as text (Script mode)">Edit</button>
-          <button class="ghost" data-live="save" title="Save the script as a .vpy file">Save .vpy…</button>
-          <button class="live-hide" data-live="hide" title="Hide the script (Show script brings it back)">⟩</button></div>
-        <div id="liveLines" class="live-lines"></div>
-        <div class="live-f">Click a panel: its lines light up. Click a line: its panel opens. Every change rewrites the script at once.</div>
-      </aside>
     </aside>
   </div>
 
@@ -620,22 +600,23 @@
 <div id="vsfDlg" class="modal hidden">
   <div class="dialog pick-dlg">
     <header class="pick-top-bar">
-      <svg viewBox="0 0 16 16" class="pick-ico"><path d="M2 3h12l-4.5 5.5V13l-3 1.5V8.5z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/></svg>
-      <h2 id="pickTitle">Add a filter</h2><span id="vsfDlgFor" class="pick-for"></span>
+      <h2 id="pickTitle" class="hidden">Add a filter</h2>
+      <div class="pick-tabs" id="pickTabs"><button data-tab="filters" class="on">Filters</button><button data-tab="models">Models</button></div>
+      <span id="vsfDlgFor" class="pick-for"></span>
+      <span class="push"></span>
+      <button id="pickManage" class="hidden" title="Where your models come from: folders and files">Manage models ▾</button>
       <button id="vsfDlgPop" class="link pop" title="Pop out into a window of its own (drag it anywhere, also outside the app)">⧉</button><button id="vsfDlgClose" class="link close" title="Close">✕</button></header>
     <div class="pick-search"><svg viewBox="0 0 16 16"><circle cx="7" cy="7" r="4.5" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M10.5 10.5L14 14" stroke="currentColor" stroke-width="1.5"/></svg>
-      <input type="text" id="vsfDlgSearch" spellcheck="false" placeholder="Search by name, category or what it does: denoise, dehalo, deband, IVTC, sharpen, mask…"></div>
+      <input type="text" id="vsfDlgSearch" spellcheck="false" placeholder="Search: denoise, dehalo, deband, IVTC, sharpen, mask…"></div>
     <div class="pick-body">
       <nav id="vsfDlgCats" class="pick-cats"></nav>
       <div class="pick-main">
-        <div id="pickChips" class="pick-chips"></div>
         <div id="vsfAiBar" class="vsf-ai-bar hidden"></div>
         <div id="vsfMyBar" class="vsf-ai-bar hidden"></div>
         <div id="vsfDlgRows" class="pick-list"></div>
       </div>
-      <aside id="pickSide" class="pick-side"></aside>
     </div>
-    <footer class="pick-foot"><span id="pickCount"></span><span class="push"></span><span class="dim">arrows choose · Enter or double-click adds · the ✕ closes it</span></footer>
+    <footer class="pick-foot"><span id="pickCount"></span><span class="push"></span><span class="dim">↑ ↓ move · Enter adds · Esc closes</span><button id="pickDone">Done</button></footer>
   </div>
 </div>
 
@@ -675,6 +656,8 @@
             <div class="eng-btns" id="engShape"><button data-v="dynamic">Dynamic</button><button data-v="static">Static</button></div></div>
           <div><div class="eng-cap">PRECISION</div><div id="engPrecTxt" class="eng-val"></div>
             <div class="eng-btns" id="engPrecision"><button data-v="fp16">FP16</button><button data-v="bf16">BF16</button><button data-v="fp32">FP32</button></div></div>
+          <div id="engDual" class="hidden"><div class="eng-cap">DUAL ROUTING</div><div id="engDualTxt" class="eng-val"></div>
+            <div class="eng-btns" id="engRouting"><button data-v="standard">Standard</button><button data-v="routing-na">Per position</button></div></div>
         </div>
       </div>
     </section>
@@ -703,7 +686,7 @@
       <div class="group-head"><h3>Neural models</h3></div>
       <div class="field"><label>Run on</label>
         <div class="seg" data-bind="backend"><button data-v="pytorch">PyTorch</button><button data-v="tensorrt">TensorRT</button></div></div>
-      <div class="field"><label title="AI halo removal and AI colour bleed fix: RepairNet does both in one pass (about twice as fast, keeps ink lines and small whites); off = the separate HaloNet and ChromaNet">Halos + bleed</label>
+      <div class="field"><label title="AI halo removal and AI colour bleed fix: RepairNet does both in one pass (about twice as fast, keeps ink lines and small whites); off = the separate HaloNet and ChromaNet">Halo and bleed cleaner</label>
         <div class="seg" data-bind="repairnet"><button data-v="on">RepairNet (one pass)</button><button data-v="off">HaloNet + ChromaNet</button></div></div>
       <div id="backendNote" class="note"></div>
       <div id="envInfo" class="env"></div>

@@ -22,6 +22,7 @@ import numpy as np
 import vapoursynth as vs
 
 import nnbackend
+import trtbuild
 
 core = vs.core
 ENGINE_DIR = nnbackend.ENGINE_DIR
@@ -33,21 +34,25 @@ ENGINE = {
     "precision": "fp16",      # fp16 (fast, like VapourKit's default engines) / bf16 (as fast, fp32's range: no
                               # overflow, a little less fine) / fp32 (exact, slower)
     "opt_level": 3,           # TensorRT builder optimisation level 0-5: higher = longer build, sometimes faster engine
-    "workspace": 4096,        # MB of GPU memory TensorRT may use while choosing kernels
+    "workspace": 0,           # MB of GPU memory TensorRT may use while choosing kernels (0 = TensorRT's default: up to all the GPU has;
+                              # a fixed 4 GB was too little for big models: DUAL at 1080 lines needs more)
+    "sparse": False,          # allow sparse-weight kernels (only models pruned 2:4 profit)
+    "tiling": "none",         # TensorRT tiling optimisation: none / fast / moderate / full (a longer build, sometimes less memory traffic)
     "tf32": True,             # fp32 only: allow TF32 tensor cores (faster, ~fp16-like rounding inside convolutions)
     "type": "image",          # image (one frame in) / vsr (video model: several frames in, the middle one out)
     "shape": "dynamic",       # dynamic (one engine for a range of sizes) / static (one engine per picture size)
     "frames": 0,              # vsr: frames the model takes (0 = from the model / the command)
     "fixed_input": None,      # (W, H) typed in the command as --shapes=input:1x3xHxW with numbers: the engine's exact input size,
                               # the picture is resized to it first (like a fixed-size ONNX model); None = follows the picture
+    "dual_routing": "standard",   # DUAL models (dualmodel.py): standard, or routing-na for a model trained with routing_na: true
     "args": "",               # TensorRT build parameters in trtexec syntax (the dialog writes them; they win)
 }
 PRESETS = {
-    "balanced": {"precision": "fp16", "opt_level": 3, "workspace": 4096, "tf32": True},
-    "max_speed": {"precision": "fp16", "opt_level": 5, "workspace": 8192, "tf32": True},
-    "quick_build": {"precision": "fp16", "opt_level": 1, "workspace": 2048, "tf32": True},
-    "safe_speed": {"precision": "bf16", "opt_level": 3, "workspace": 4096, "tf32": True},
-    "exact": {"precision": "fp32", "opt_level": 3, "workspace": 4096, "tf32": False},
+    "balanced": {"precision": "fp16", "opt_level": 3, "workspace": 0, "tf32": True},
+    "max_speed": {"precision": "fp16", "opt_level": 5, "workspace": 0, "tf32": True},
+    "quick_build": {"precision": "fp16", "opt_level": 1, "workspace": 0, "tf32": True},
+    "safe_speed": {"precision": "bf16", "opt_level": 3, "workspace": 0, "tf32": True},
+    "exact": {"precision": "fp32", "opt_level": 3, "workspace": 0, "tf32": False},
 }
 
 
@@ -77,6 +82,10 @@ def parse_args(args):
             out["workspace"] = int(float(n[:-1]) * (1024 if n.endswith("G") else 1)) if n[-1] in "MG" else int(n) >> 20
         elif k == "--noTF32":
             out["tf32"] = False
+        elif k == "--sparsity":
+            out["sparse"] = v.lower() == "enable"
+        elif k == "--tilingOptimizationLevel":
+            out["tiling"] = {"0": "none", "1": "fast", "2": "moderate", "3": "full"}.get(v, v.lower() if v.lower() in ("none", "fast", "moderate", "full") else "none")
         elif k in ("--saveEngine", "--onnx"):
             pass
         elif tok:
@@ -98,7 +107,7 @@ def engine_settings(m):
     e["profile"] = None
     if e.get("args"):
         p = parse_args(e["args"])
-        for k in ("precision", "opt_level", "workspace", "tf32", "shape"):
+        for k in ("precision", "opt_level", "workspace", "tf32", "shape", "sparse", "tiling"):
             if k in p:
                 e[k] = p[k]
         e["fixed_input"] = p.get("fixed_input")
@@ -113,7 +122,9 @@ def engine_settings(m):
             if len(s) == 5 and s[1]:
                 e["frames"] = s[1]
     e["opt_level"] = int(max(0, min(5, int(e["opt_level"]))))
-    e["workspace"] = int(max(512, min(16384, int(e["workspace"]))))
+    e["workspace"] = 0 if int(e["workspace"]) <= 0 else int(max(512, min(65536, int(e["workspace"]))))
+    e["tiling"] = e["tiling"] if e.get("tiling") in ("none", "fast", "moderate", "full") else "none"
+    e["sparse"] = bool(e.get("sparse"))
     return e
 
 
@@ -128,6 +139,12 @@ def _sha(path):
 def info(path):
     """What the model is: kind, scale (when known), fixed input size, precision. For the GUI."""
     ext = os.path.splitext(path)[1].lower()
+    import dualmodel
+    if dualmodel.is_dual(path):                         # a DUAL checkpoint / engine (dualmodel.py)
+        d = dualmodel.spec(path)
+        return {"kind": "dual", "arch": "DUAL " + str(d.get("preset") or "?").capitalize(), "scale": d.get("scale"),
+                "fixed": d.get("fixed"), "precision": "fp32", "channels": 3, "input_name": "input_aligned_4", "layout": "image",
+                "frames": None, "vsr": False, "engine_file": d.get("engine"), "routing": d.get("routing")}
     if ext == ".onnx":
         import onnx
         m = onnx.load(path, load_external_data=False)
@@ -188,6 +205,57 @@ def _to_bf16(m):
                 a.i = TensorProto.BFLOAT16
             if a.name == "value" and a.t.data_type == TensorProto.FLOAT16:
                 a.t.CopyFrom(bf16_tensor(numpy_helper.to_array(a.t), a.t.name))
+    return m
+
+
+def _fix_mixed_types(m):
+    """After the fp16 conversion: an element-wise op or MatMul with one float and one half input ("must have same input
+    types", the DUAL models' attention: the model's own Cast(to=float32) next to a converted weight) made TensorRT refuse
+    the whole file. The float input gets a cast to half (fp16 here, bf16 after _to_bf16); repeated until none is left,
+    because a cast changes what the next node sees."""
+    import onnx
+    from onnx import TensorProto, helper
+    ops = {"Add", "Sub", "Mul", "Div", "Pow", "Max", "Min", "Where", "Equal", "Less", "Greater", "LessOrEqual", "GreaterOrEqual",
+           "MatMul", "Gemm", "Concat", "Sum", "Conv", "ConvTranspose"}
+    for _ in range(12):
+        try:
+            inf = onnx.shape_inference.infer_shapes(m, check_type=False, strict_mode=False, data_prop=False)
+        except Exception:                                # noqa: BLE001
+            return m
+        ty = {}
+        for v in list(inf.graph.input) + list(inf.graph.output) + list(inf.graph.value_info):
+            ty[v.name] = v.type.tensor_type.elem_type
+        for i in inf.graph.initializer:
+            ty[i.name] = i.data_type
+        for n in inf.graph.node:                          # outputs the inference left out: Constants, Casts
+            if n.op_type == "Cast" and n.output[0] not in ty:
+                for a in n.attribute:
+                    if a.name == "to":
+                        ty[n.output[0]] = a.i
+        new_nodes, fixed = [], 0
+        for n in m.graph.node:
+            if n.op_type in ("LayerNormalization", "InstanceNormalization", "GroupNormalization", "BatchNormalization") and n.input                     and ty.get(n.input[0]) == TensorProto.FLOAT:        # a norm kept in fp32: its scale / bias follow the data
+                for k, x in enumerate(n.input[1:], 1):
+                    if x and ty.get(x) == TensorProto.FLOAT16:
+                        c = f"{x}__f{fixed}"
+                        new_nodes.append(helper.make_node("Cast", [x], [c], name=f"fixf_{n.name}_{k}", to=TensorProto.FLOAT))
+                        n.input[k] = c
+                        fixed += 1
+            if n.op_type in ops:
+                ins = [x for x in (n.input[1:] if n.op_type == "Where" else n.input) if x]
+                kinds = {ty.get(x) for x in ins}
+                if TensorProto.FLOAT in kinds and TensorProto.FLOAT16 in kinds:
+                    for k, x in enumerate(n.input):
+                        if x and ty.get(x) == TensorProto.FLOAT and not (n.op_type == "Where" and k == 0):
+                            c = f"{x}__h{fixed}"
+                            new_nodes.append(helper.make_node("Cast", [x], [c], name=f"fixh_{n.name}_{k}", to=TensorProto.FLOAT16))
+                            n.input[k] = c
+                            fixed += 1
+            new_nodes.append(n)
+        if not fixed:
+            break
+        del m.graph.node[:]
+        m.graph.node.extend(new_nodes)
     return m
 
 
@@ -284,7 +352,7 @@ def _prepared_onnx(path, fp16=True):
     n16 = sum(1 for i in m.graph.initializer if i.data_type == TensorProto.FLOAT16)
     if prec == "fp16" and not has_bf16 and n16 > sum(1 for i in m.graph.initializer if i.data_type == TensorProto.FLOAT):
         return path                                      # already an fp16 model (VapourKit's _fp16 exports): as it is
-    out = os.path.join(ENGINE_DIR, f"user_{os.path.splitext(os.path.basename(path))[0][:40]}_{_sha(path)}_{ {'fp16': 'fp16c3', 'bf16': 'bf16c5', 'fp32': 'fp32'}[prec]}.onnx")
+    out = os.path.join(ENGINE_DIR, f"user_{os.path.splitext(os.path.basename(path))[0][:40]}_{_sha(path)}_{ {'fp16': 'fp16c4', 'bf16': 'bf16c6', 'fp32': 'fp32'}[prec]}.onnx")
     if os.path.isfile(out):
         return out
     os.makedirs(ENGINE_DIR, exist_ok=True)
@@ -310,6 +378,7 @@ def _prepared_onnx(path, fp16=True):
         # layer stays fp32; bf16 keeps fp32's range, so attention models stay accurate (fp16 was 7.4 levels off)
         m = float16.convert_float_to_float16(m, keep_io_types=True, disable_shape_infer=True, op_block_list=FP32_OPS)
         m = _fix_clip_types(m)
+        m = _fix_mixed_types(m)
         if prec == "bf16":
             m = _to_bf16(m)
     onnx.save(m, out + ".part.onnx")
@@ -328,7 +397,7 @@ class _TRTOnnx:
         self.path = _prepared_onnx(path, prec)
         # CONV_VERSION in the tag: engines and fp16 verdicts are cached by it, so a changed conversion is used (and
         # re-checked) instead of an engine built from the old one
-        self.tag = _sha(path) + {"fp16": "hc", "bf16": "bc", "fp32": "f"}[prec] + (f"{CONV_VERSION}" if fp16 else "") +             f"o{self.eng['opt_level']}" + ("" if fp16 or self.eng["tf32"] else "n")
+        self.tag = _sha(path) + {"fp16": "hc", "bf16": "bc", "fp32": "f"}[prec] + (f"{CONV_VERSION}" if fp16 else "") +             f"o{self.eng['opt_level']}" + ("" if fp16 or self.eng["tf32"] else "n") + ("s" if self.eng.get("sparse") else "") + {"fast": "t1", "moderate": "t2", "full": "t3"}.get(self.eng.get("tiling"), "")
         self.profile = self.eng.get("profile") if self.eng.get("shape") == "dynamic" else None
         try:
             if info(path)["fixed"]:                       # fixed-size model: one size only, no range
@@ -363,54 +432,47 @@ class _TRTOnnx:
             print(f"{os.path.basename(self.orig)}: {'x'.join(map(str, shape))} is outside the engine's size range "
                   f"({'x'.join(map(str, p[0]))} - {'x'.join(map(str, p[2]))}) - building a static engine for it",
                   file=sys.stderr, flush=True)
-        logger = __import__('nnbackend').trt_logger(trt)
-        if not (os.path.isfile(ep) and os.path.getsize(ep) > 512):
-            what = (f"sizes {p[0][-1]}x{p[0][-2]} to {p[2][-1]}x{p[2][-2]}" if dyn else f"{shape[-1]}x{shape[-2]}")
-            print(f"TensorRT: building an engine for {os.path.basename(self.path)}, {what} "
-                  f"(once, up to a few minutes)...", file=sys.stderr, flush=True)
-            os.makedirs(ENGINE_DIR, exist_ok=True)
-            b = trt.Builder(logger)
-            net = b.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
-            parser = trt.OnnxParser(net, logger)
-            if not parser.parse_from_file(self.path):
-                raise RuntimeError("TensorRT cannot read this ONNX file: " +
-                                   "; ".join(str(parser.get_error(i)) for i in range(parser.num_errors)))
-            cfg = b.create_builder_config()
-            cfg.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, int(self.eng["workspace"]) << 20)
-            cfg.builder_optimization_level = int(self.eng["opt_level"])
-            _mon = nnbackend.progress_monitor(trt, os.path.basename(self.orig))
-            if _mon is not None:
-                cfg.progress_monitor = _mon
-            if not self.eng["tf32"]:
-                cfg.clear_flag(trt.BuilderFlag.TF32)
-            prof = b.create_optimization_profile()
-            nm = net.get_input(0).name
-            if dyn:
-                prof.set_shape(nm, p[0], p[1], p[2])
-            else:
-                prof.set_shape(nm, key, key, key)
-            cfg.add_optimization_profile(prof)
-            _t_build = time.time()
-            blob = b.build_serialized_network(net, cfg)
-            if blob is None and dyn:
-                # a size range the model cannot be built for (memory of attention layers at the largest size,
-                # layers without a kernel for some sizes): one engine per picture size instead
-                print(f"{os.path.basename(self.orig)}: TensorRT cannot build one engine for sizes "
-                      f"{p[0][-1]}x{p[0][-2]} to {p[2][-1]}x{p[2][-2]} - using a static engine per picture size "
-                      f"(a smaller --maxShapes may work)", file=sys.stderr, flush=True)
-                self.profile = None
-                return self._engine(shape, dtype)
-            if blob is None:
-                raise RuntimeError("TensorRT engine build failed")
-            nnbackend.save_engine(ep, blob)
-            try:                                          # how long it took and with what (the model library lists it)
-                import engines
-                engines.write_meta(ep, time.time() - _t_build, self.eng, p if dyn else None)
-            except Exception:                            # noqa: BLE001
+        for attempt in (1, 2):
+            if not (os.path.isfile(ep) and os.path.getsize(ep) > 512):
+                what = (f"sizes {p[0][-1]}x{p[0][-2]} to {p[2][-1]}x{p[2][-2]}" if dyn else f"{shape[-1]}x{shape[-2]}")
+                print(f"TensorRT: building an engine for {os.path.basename(self.path)}, {what} "
+                      f"(once, up to a few minutes)...", file=sys.stderr, flush=True)
+                os.makedirs(ENGINE_DIR, exist_ok=True)
+                try:
+                    blob = trtbuild.build(self.path, label=os.path.basename(self.orig), workspace_mb=int(self.eng["workspace"]),
+                                          opt_level=int(self.eng["opt_level"]), tf32=bool(self.eng["tf32"]),
+                                          sparse=bool(self.eng.get("sparse")), tiling=self.eng.get("tiling") or "none",
+                                          profile=(p[0], p[1], p[2]) if dyn else None, fixed_shape=None if dyn else key,
+                                          cache_key=_sha(self.orig))
+                except trtbuild.BuildFailed as e:
+                    if dyn and not e.structural:
+                        # a size range the model cannot be built for (memory of attention layers at the largest size,
+                        # layers without a kernel for some sizes): one engine per picture size instead
+                        print(f"{os.path.basename(self.orig)}: TensorRT cannot build one engine for sizes "
+                              f"{p[0][-1]}x{p[0][-2]} to {p[2][-1]}x{p[2][-2]} - using a static engine per picture size "
+                              f"({str(e)[:200]})", file=sys.stderr, flush=True)
+                        self.profile = None
+                        return self._engine(shape, dtype)
+                    raise
+                nnbackend.save_engine(ep, blob)
+                try:                                          # how long it took and with what (the model library lists it)
+                    import engines
+                    engines.write_meta(ep, trtbuild.build.last_seconds, self.eng, p if dyn else None)
+                except Exception:                            # noqa: BLE001
+                    pass
+            rt = nnbackend.runtime()                          # process-wide, outlives the engines (see nnbackend)
+            with open(ep, "rb") as f:
+                eng = rt.deserialize_cuda_engine(f.read())
+            if eng is not None:
+                break
+            # a damaged file, or one from another TensorRT / driver: removed and built again (once)
+            print(f"{os.path.basename(ep)}: the engine file cannot be loaded - building it again", file=sys.stderr, flush=True)
+            try:
+                os.remove(ep)
+            except OSError:
                 pass
-        rt = nnbackend.runtime()                          # process-wide, outlives the engines (see nnbackend)
-        with open(ep, "rb") as f:
-            eng = rt.deserialize_cuda_engine(f.read())
+        if eng is None:
+            raise trtbuild.BuildFailed("TensorRT cannot load the engine it just built (driver or TensorRT problem)")
         self._engines = getattr(self, "_engines", []) + [eng]
         ctx = eng.create_execution_context()
         names = [eng.get_tensor_name(i) for i in range(eng.num_io_tensors)]
@@ -448,6 +510,8 @@ class _TRTOnnx:
             try:
                 self._check(x)
             except RuntimeError as e:                    # e.g. a layer TensorRT has no bf16 version of
+                if getattr(e, "structural", False):      # the file itself cannot be built: another precision will not help
+                    raise
                 print(f"{os.path.basename(self.orig)}: {self.eng['precision']} engine cannot be built ({str(e)[:120]}) - "
                       f"using {nxt}", file=sys.stderr, flush=True)
                 try:
@@ -481,14 +545,24 @@ def _fp16_check(self, x):
         v = json.load(open(key))
     except Exception:                                    # noqa: BLE001
         ref = _TRTOnnx(self.orig, dict(self.eng, precision="fp32", tf32=False))
-        with torch.no_grad():
-            a = ref(x).clamp(0, 1)
-            b = self(x).clamp(0, 1)
-        d = float((a - b).abs().mean()) * 255
-        v = {"mean_diff": round(d, 3), "ok": d <= FP16_MAX_DIFF}
+        try:
+            with torch.no_grad():
+                a = ref(x).clamp(0, 1)
+                b = self(x).clamp(0, 1)
+            d = float((a - b).abs().mean()) * 255
+            v = {"mean_diff": round(d, 3), "ok": d <= FP16_MAX_DIFF}
+        except trtbuild.BuildFailed as e:
+            if e.structural:
+                raise
+            # no fp32 engine to compare with (this size needs more GPU memory in fp32 than there is: the DUAL models at
+            # 1080 lines need 16 GB): fp32 is no way out for this model either, so fp16 stays - said, not hidden
+            print(f"{os.path.basename(self.orig)}: the fp32 reference engine cannot be built ({str(e)[:160]}) - the fp16 engine is used "
+                  f"without the accuracy check", file=sys.stderr, flush=True)
+            ref = None
+            v = {"mean_diff": None, "ok": True, "unchecked": True}
         json.dump(v, open(key, "w"))
     self.fp16_check = v
-    if not v["ok"]:
+    if not v["ok"] and v.get("mean_diff") is not None:
         print(f"{os.path.basename(self.orig)}: {self.eng['precision']} changes the picture by {v['mean_diff']:.1f} levels on average - "
               f"using fp32 for this model", file=sys.stderr, flush=True)
         self.fallback = ref or _TRTOnnx(self.orig, dict(self.eng, precision="fp32", tf32=False))
@@ -556,7 +630,10 @@ def _runner(path, eng=None):
     key = (path, nnbackend.backend(), tuple(sorted(eng.items())))
     if key not in _CACHE:
         ext = os.path.splitext(path)[1].lower()
-        if ext != ".onnx":
+        import dualmodel
+        if dualmodel.is_dual(path):
+            _CACHE[key] = dualmodel.DualRunner(path, eng)
+        elif ext != ".onnx":
             _CACHE[key] = _Torch(path, eng)
         elif nnbackend.tensorrt_available():
             # onnxruntime's CUDA provider needs CUDA 12 libraries that a CUDA 13 PyTorch setup does not

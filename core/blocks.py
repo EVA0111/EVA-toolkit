@@ -80,7 +80,7 @@ def run_aa(clip, job, p, ctx):
 
 
 def run_cleanup(clip, job, p, ctx):
-    j = dict(job, ai_model=p["model"], crawl=p["crawl"], rainbow=p["rainbow"], rainbow_fill="on" if p["rainbow_fill"] else "off",
+    j = dict(job, ai_model=p["model"], crawl=p["crawl"], rainbow=p["rainbow"], rainbow_fill="off",
              **{k: float(p[k]) for k in ("uni_crawl", "uni_rainbow", "uni_mpeg", "uni_halo", "uni_chroma", "uni_grain")})
     return _v().xtalk_stage_b(clip, j)
 
@@ -476,7 +476,6 @@ _def("cleanup", "AI cleanup", "Cleanup", run_cleanup, [
     P("uni_grain", "Grain keep", "float", 0.0, min=0, max=1, step=0.05, show="model=uni"),
     P("crawl", "Dot crawl", "choice", "normal", options=LEVELS, show="model!uni"),
     P("rainbow", "Rainbows", "choice", "normal", options=LEVELS, show="model!uni"),
-    P("rainbow_fill", "Stain fill (blotches after rainbow removal)", "bool", False),
 ], desc="Neural dots + rainbows cleanup; UniNet also does MPEG, halos and colour bleed (dials: 1 = remove fully).", auto="cleanup")
 _def("xtalk", "Dot crawl / rainbow filter (classic)", "Cleanup", run_xtalk_classic, [
     P("crawl", "Dot crawl", "choice", "normal", options=LEVELS), P("rainbow", "Rainbows", "choice", "normal", options=LEVELS)],
@@ -555,8 +554,8 @@ _def("output", "Output", "Output", run_output, [],
 _def("vs", "VapourSynth filter", "VapourSynth", run_vs, [], desc="A plugin function.")
 
 
-AI_EXT = (".onnx",)                                   # what the model library lists
-AI_EXT_ALL = (".onnx", ".pth", ".safetensors")           # what a saved workflow may still run
+AI_EXT = (".onnx",)                                   # what the model library lists (+ DUAL .safetensors / .engine, see ai_models)
+AI_EXT_ALL = (".onnx", ".pth", ".safetensors", ".engine")           # what a saved workflow may still run
 
 
 def _ai_preset(path, preset):
@@ -593,7 +592,10 @@ def build_ai_engine(path, engine, w, h, backend="tensorrt"):
     if used != res["precision"]:
         res["note"] = (f"{str(res['precision']).upper()} could not be built for {os.path.basename(path)}: an {used.upper()} engine is used instead"
                        + (" (an FP32 engine was built next to it to check the FP16 one)." if used == "fp16" else "."))
-    if (backend or "tensorrt") == "tensorrt":            # did TensorRT really make an engine? (a failed build falls back to PyTorch without a word)
+    import dualmodel
+    if dualmodel.is_dual(path):                           # its engine was built by dual-convert (an error would have stopped above)
+        res["built"] = True
+    elif (backend or "tensorrt") == "tensorrt":          # did TensorRT really make an engine? (a failed build falls back to PyTorch without a word)
         import engines
         stem = "user_" + os.path.splitext(os.path.basename(path))[0][:40]
         try:
@@ -618,7 +620,7 @@ def run_ai(clip, job, p, ctx):
     if not path or not os.path.isfile(path):
         raise FileNotFoundError(f"AI model not found: {path or '(no model chosen)'}")
     if os.path.splitext(path)[1].lower() not in AI_EXT_ALL:
-        raise ValueError("AI model: .onnx, .pth or .safetensors")
+        raise ValueError("AI model: .onnx, .pth, .safetensors or a DUAL .engine")
     nnbackend.set_backend(_v().opt(job, "backend"))
     if isinstance(p.get("engine"), dict):              # the engine dialog (VapourKit-style): switches + trtexec command
         eng = aiupscale.engine_settings({"engine": p["engine"]})
@@ -641,8 +643,12 @@ def ai_models(dirs=(), files=()):
     seen, out = set(), []
     def add(path, src):
         k = os.path.normcase(os.path.abspath(path))
-        if k in seen or not os.path.isfile(path) or not path.lower().endswith(AI_EXT):
+        if k in seen or not os.path.isfile(path):
             return
+        if not path.lower().endswith(AI_EXT):             # DUAL checkpoints and the engines of dual-convert (dualmodel.py) are models too
+            import dualmodel
+            if not dualmodel.is_dual(path):
+                return
         seen.add(k)
         name = os.path.basename(path)
         m = re.match(r"(\d+)x", name.lower())
@@ -651,7 +657,7 @@ def ai_models(dirs=(), files=()):
     for d in dirs or ():
         try:
             for n in sorted(os.listdir(d), key=str.lower):
-                if n.lower().endswith(AI_EXT):
+                if n.lower().endswith(AI_EXT + (".safetensors", ".engine")):
                     add(os.path.join(d, n), d)
         except OSError:
             pass
@@ -1173,7 +1179,7 @@ def chain_from_job(job):
     if not pal or uni:
         if stab_on or ai_cl:
             model = o("ai_model") if o("ai_model") in ("uni", "stable", "temporal", "precise") else "uni"
-            B("cleanup", model=model, crawl=cr, rainbow=rb, rainbow_fill=o("rainbow_fill") != "off",
+            B("cleanup", model=model, crawl=cr, rainbow=rb, rainbow_fill=False,
               **{f"uni_{k}": ud.get(kk, d) for k, kk, d in (("crawl", "crawl", 1.0), ("rainbow", "rainbow", 1.0), ("mpeg", "mpeg", 1.0),
                                                              ("halo", "halo", 1.0), ("chroma", "chroma", 1.0), ("grain", "grain_keep", 0.0))})
         elif cr != "off" or rb != "off":

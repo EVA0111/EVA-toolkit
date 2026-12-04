@@ -16,7 +16,7 @@ import aiupscale
 import nnbackend
 
 ENGINE_DIR = nnbackend.ENGINE_DIR
-NEW = re.compile(r"^user_(?P<stem>.+)_(?P<sha>[0-9a-f]{10})(?P<code>hc|bc|f)(?P<conv>\d*)o(?P<opt>\d)(?P<n>n?)_(?P<shp>dyn_[\dx\-]+|[\dx]+)"
+NEW = re.compile(r"^user_(?P<stem>.+)_(?P<sha>[0-9a-f]{10})(?P<code>hc|bc|f)(?P<conv>\d*)o(?P<opt>\d)(?P<n>n?)(?P<sp>s?)(?P<til>t[123])?_(?P<shp>dyn_[\dx\-]+|[\dx]+)"
                  r"_trt(?P<trt>[\d.]+)_(?P<gpu>.+)\.engine$")
 OLD = re.compile(r"^user_(?P<stem>.+)_(?P<prec>fp16|bf16|fp32)_o(?P<opt>\d)_(?P<sha>[0-9a-f]{10})_(?P<shp>[\dx]+?)(?P<dt>float16|bfloat16|float32)?"
                  r"_trt(?P<trt>[\d.]+)_(?P<gpu>.+)\.engine$")
@@ -73,7 +73,8 @@ def parse(name):
         if shp.startswith("dyn_"):
             a, b, c = (_dims(x) for x in shp[4:].split("-"))
             dyn = {"min": a, "opt": b, "max": c}
-        return {"stem": d["stem"], "sha": d["sha"], "precision": CODE[d["code"]], "opt_level": int(d["opt"]), "tf32": d["n"] != "n",
+        return {"stem": d["stem"], "sha": d["sha"], "precision": CODE[d["code"]], "opt_level": int(d["opt"]), "tf32": d["n"] != "n", "sparse": d["sp"] == "s",
+                "tiling": {"t1": "fast", "t2": "moderate", "t3": "full"}.get(d["til"], "none"),
                 "shape": None if dyn else _dims(shp), "dynamic": dyn, "trt": d["trt"], "gpu": d["gpu"], "family": "onnx"}
     m = OLD.match(name)
     if m:
@@ -91,6 +92,10 @@ def _args_for(parts, input_name="input"):
         d = parts["dynamic"]
         s = " ".join(f"--{k}Shapes={nm}:{'x'.join(map(str, d[k]))}" for k in ("min", "opt", "max"))
     s += f" --saveEngine=OUTPUT_PATH --builderOptimizationLevel={parts['opt_level']}"
+    if parts.get("sparse"):
+        s += " --sparsity=enable"
+    if parts.get("tiling") in ("fast", "moderate", "full"):
+        s += f" --tilingOptimizationLevel={ {'fast': 1, 'moderate': 2, 'full': 3}[parts['tiling']] }"
     if parts["precision"] == "fp16":
         s += " --fp16"
     elif parts["precision"] == "bf16":
@@ -101,10 +106,11 @@ def _args_for(parts, input_name="input"):
 def settings_of(parts, path):
     """node settings (f.p.engine) that make the node's engine file exactly this one"""
     inf = _info(path)
-    e = {"type": "image", "precision": parts["precision"], "opt_level": parts["opt_level"], "workspace": 4096,
+    e = {"type": "image", "precision": parts["precision"], "opt_level": parts["opt_level"], "workspace": 0,
          "shape": "dynamic" if parts["dynamic"] else "static", "frames": 0}
     if parts["precision"] == "fp32":
         e["tf32"] = parts["tf32"]
+    e["sparse"], e["tiling"] = bool(parts.get("sparse")), parts.get("tiling") or "none"
     e["args"] = _args_for(parts, inf.get("input_name") or "input") if parts["dynamic"] else ""
     if parts["family"] == "torch":                       # a PyTorch model: one engine per input size, no size range
         e["shape"], e["args"] = "static", ""
@@ -133,7 +139,7 @@ def expected(path, eng, key):
     prec = eng["precision"] if eng["precision"] in ("fp16", "bf16", "fp32") else "fp16"
     fp16 = prec != "fp32"
     tag = aiupscale._sha(path) + {"fp16": "hc", "bf16": "bc", "fp32": "f"}[prec] + (f"{aiupscale.CONV_VERSION}" if fp16 else "") + \
-        f"o{eng['opt_level']}" + ("" if fp16 or eng["tf32"] else "n")
+        f"o{eng['opt_level']}" + ("" if fp16 or eng["tf32"] else "n") + ("s" if eng.get("sparse") else "") +         {"fast": "t1", "moderate": "t2", "full": "t3"}.get(eng.get("tiling"), "")
     prof = eng.get("profile") if eng.get("shape") == "dynamic" else None
     if _info(path).get("fixed"):
         prof = None
@@ -157,6 +163,7 @@ def write_meta(engine_path, seconds, eng, dyn_profile):
         with open(engine_path + ".json", "w", encoding="utf-8") as f:
             json.dump({"built": time.strftime("%Y-%m-%d %H:%M:%S"), "seconds": round(seconds, 1), "precision": eng.get("precision"),
                        "opt_level": eng.get("opt_level"), "workspace": eng.get("workspace"), "tf32": eng.get("tf32"),
+                       "sparse": bool(eng.get("sparse")), "tiling": eng.get("tiling") or "none",
                        "dynamic": [list(s) for s in dyn_profile] if dyn_profile else None, "trt": trt, "gpu": gpu}, f)
     except Exception:                                    # noqa: BLE001
         pass

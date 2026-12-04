@@ -1,6 +1,6 @@
-// EVA toolkit - the model library (+ Add a model): a navigation column (library, groups, scale, folders), a table of your models with the
-// engine status of each, and a details pane with tabs (Overview, Files, Engines, Groups) and an always-visible Add button.
-// It runs inside the library window of picker.js (PICK.only === "ai": pickRender / pickSide hand over to mlRender / mlSide) and reuses
+// EVA toolkit - the model library (the Models tab of the Add window): a left column (library, groups, scale), rows with the model,
+// whether its engine is ready and a + Add button; the details (Overview, Files, Engines, Groups) open inside the row.
+// It runs inside the window of picker.js (PICK.only === "ai": pickRender / pickSide hand over to mlRender / mlSide) and reuses
 // the model pieces there: aiSourceSection, aiGroupSection, pickEngines (the engine pane), aiResolve / aiAuto (which file a model uses).
 const ML = { view: "all", sort: "name", ready: false, scales: new Set(), checked: new Set(), tab: "overview", status: {}, statusKey: "", newGroup: false, hint: "" };
 const mlRecent = () => pickStore("mlRecent", []);
@@ -24,16 +24,25 @@ async function mlLoadStatus(items) {
 function mlBadgeEl(f) {
   const s = ML.status[aiResolve(f).path], b = el("span", "ml-eng");
   if (S.backend && S.backend !== "tensorrt") { b.textContent = "PyTorch"; b.classList.add("none"); b.title = "Engines are used with the TensorRT backend (Settings)."; return b; }
-  if (!s) { b.textContent = "…"; b.classList.add("none"); return b; }
-  if (s.n && s.fits) { b.textContent = `${(s.precision || "").toUpperCase()}${s.shape ? " · " + s.shape[3] + "×" + s.shape[2] : s.dynamic ? " · any size" : ""}`; b.classList.add("ok"); b.title = "An engine is built for this video: no waiting"; }
+  if (!s) { b.textContent = ""; b.classList.add("none"); return b; }
+  if (s.n && s.fits) { b.textContent = "✓ ready"; b.classList.add("ok"); b.title = `An engine is built for this video: no waiting (${(s.precision || "").toUpperCase()}${s.shape ? " · " + s.shape[3] + "×" + s.shape[2] : s.dynamic ? " · any size" : ""})`; }
   else if (s.n) { b.textContent = "other size"; b.classList.add("part"); b.title = `${s.n} engine${s.n > 1 ? "s" : ""} built for other picture sizes: this video builds its own the first time`; }
-  else { b.textContent = "not built"; b.classList.add("none"); b.title = "Built the first time the model is used (once, up to a few minutes)"; }
+  else { b.textContent = ""; b.classList.add("none"); }              // not built: nothing shown (it is built the first time the model runs; ▸ Engines builds it now)
+  return b;
+}
+function mlBadgeGo(b) {                              // the label is a button: opens the row's Engines tab (choose / build)
+  b.classList.add("clk");
+  b.onclick = (e) => {
+    e.stopPropagation(); ML.tab = "engines";
+    const item = b.closest(".pk-item"); if (!item) return;
+    if (item.classList.contains("open")) mlSide(); else item.querySelector(".pk-row").click();
+  };
   return b;
 }
 function mlBadges() {                                // only the badges (the rows stay as they are, so nothing jumps)
-  for (const row of $$("#vsfDlgRows .ml-row")) {
+  for (const row of $$("#vsfDlgRows .pk-row")) {
     const f = PICK.items.find((x) => x.pickId === row.dataset.id), old = row.querySelector(".ml-eng");
-    if (f && old) old.replaceWith(mlBadgeEl(f));
+    if (f && old) old.replaceWith(mlBadgeGo(mlBadgeEl(f)));
   }
 }
 
@@ -107,31 +116,12 @@ function mlNav(nav) {
     }
     nav.appendChild(chips);
   }
-  sec("Model folders");
-  nav.appendChild(PICK.nodes.vsfAiBar);
 }
 
-// ---- the table
+// ---- the list
 function mlToolbar(list) {
   const bar = el("div", "ml-bar");
-  if (ML.checked.size) {
-    const names = [...ML.checked], box = el("div", "ml-bulk");
-    box.append(el("b", null, `${names.length} selected`));
-    const sel = el("select"); sel.append(new Option("Add to group…", ""));
-    for (const g of aiGroups()) sel.append(new Option(g.name, g.id));
-    sel.append(new Option("+ New group…", "new"));
-    sel.onchange = () => {
-      if (sel.value === "new") { ML.newGroup = true; ML.pendingAdd = names; pickRender(); return; }
-      const g = aiGroups().find((x) => x.id === sel.value); if (!g) return;
-      for (const m of names) if (!g.models.includes(m)) g.models.push(m);
-      saveSettings(); status(`${names.length} model${names.length === 1 ? "" : "s"} added to "${g.name}".`, "ok"); ML.checked.clear(); pickRender();
-    };
-    const rm = el("button", null, "Remove from library"); rm.title = "Hide them in the library (the files stay on the disk)";
-    rm.onclick = () => { const its = mlItems().filter((f) => ML.checked.has(f.name)); aiHideMany(its); };
-    const clr = el("button", "link", "Clear"); clr.onclick = () => { ML.checked.clear(); pickRender(); };
-    box.append(sel, rm, clr); bar.appendChild(box); return bar;
-  }
-  const sort = el("select"); sort.title = "Sort the table";
+  const sort = el("select"); sort.title = "Sort the list";
   for (const [k, t] of [["name", "Sort: name"], ["scale", "Sort: scale"], ["recent", "Sort: recently used"], ["engine", "Sort: engine ready first"]]) sort.append(new Option(t, k));
   sort.value = ML.sort; sort.onchange = () => { ML.sort = sort.value; pickRender(); };
   const rd = el("button", "ml-chip" + (ML.ready ? " on" : ""), "Engine ready"); rd.title = "Only the models that have an engine for this video";
@@ -140,55 +130,48 @@ function mlToolbar(list) {
   return bar;
 }
 function mlRow(f, fav) {
-  const sel = PICK.sel && PICK.sel.pickId === f.pickId;
-  const r = el("div", "ml-row" + (sel ? " sel" : "")); r.dataset.id = f.pickId; r.draggable = true;
-  const cb = document.createElement("input"); cb.type = "checkbox"; cb.checked = ML.checked.has(f.name); cb.title = "Tick one model (hold Ctrl to tick several, to put them in a group together)";
-  cb.onclick = (e) => {
-    e.stopPropagation();
-    if (cb.checked) { if (!e.ctrlKey) ML.checked.clear(); ML.checked.add(f.name); } else ML.checked.delete(f.name);   // one tick at a time; Ctrl keeps the others
-    pickRender();
-  };
-  const star = el("button", "ml-star" + (fav.includes(f.pickId) ? " on" : ""), fav.includes(f.pickId) ? "★" : "☆"); star.title = "Favorite";
+  const open = PICK.sel && PICK.sel.pickId === f.pickId;
+  const wrap = el("div", "pk-item" + (open ? " open" : ""));
+  const r = el("div", "pk-row ml"); r._f = f; r.dataset.id = f.pickId; r.draggable = true;
+  const star = el("button", "pk-star" + (fav.includes(f.pickId) ? " on" : ""), fav.includes(f.pickId) ? "★" : "☆"); star.title = "Favorite";
   star.onclick = (e) => { e.stopPropagation(); const v = pickStore("pickFav", []); pickSave("pickFav", v.includes(f.pickId) ? v.filter((x) => x !== f.pickId) : [...v, f.pickId]); pickRender(); };
-  const nm = el("div", "ml-name"), gs = aiGroupsOf(f).map((g) => g.name);
-  nm.append(el("b", null, f.name), el("span", "ml-sub", [...gs, `${(f.variants || []).length} file${(f.variants || []).length === 1 ? "" : "s"}`].join(" · ")));
+  const t = el("div", "pk-t"), nf = (f.variants || []).length, gs = aiGroupsOf(f).map((g) => g.name);
+  t.append(el("b", null, f.name), el("span", "pk-d", [f.scale ? `×${f.scale}` : "", ...gs, `${nf} file${nf === 1 ? "" : "s"}`].filter(Boolean).join(" · ")));
   const x = el("button", "ml-x", "✕"); x.title = "Remove from the library (the file stays on the disk)"; x.onclick = (e) => { e.stopPropagation(); aiHide(f); };
-  r.append(cb, star, nm, el("span", "ml-sc", f.scale ? `${f.scale}x` : "–"), el("span", "ml-fm", f.fmts || ""), mlBadgeEl(f), x);
-  r.onclick = () => { PICK.sel = f; VSFB.sel = f; for (const c of $$("#vsfDlgRows .ml-row")) c.classList.toggle("sel", c === r); mlSide(); };
-  r.ondblclick = () => pickAdd(f);
-  r.ondragstart = (e) => { const names = ML.checked.has(f.name) ? [...ML.checked] : [f.name]; e.dataTransfer.setData("text/plain", "ml:" + names.join("|")); e.dataTransfer.effectAllowed = "copy"; };
-  return r;
+  const more = el("button", "pk-more", open ? "▾" : "▸"); more.title = "Files, engines and groups";
+  const add = el("button", "pk-add", VSFB.replace ? "Use this" : "+ Add"); add.title = "Adds the model. Without a built engine, TensorRT builds one the first time it runs (once, a few minutes); ▸ Engines builds it now."; add.onclick = (e) => { e.stopPropagation(); pickAddRow(f, add); };
+  r.append(star, t, mlBadgeGo(mlBadgeEl(f)), x, more, add);
+  r.onclick = () => pickToggle(f, wrap, more);
+  r.ondragstart = (e) => { e.dataTransfer.setData("text/plain", "ml:" + f.name); e.dataTransfer.effectAllowed = "copy"; };
+  wrap.appendChild(r);
+  if (open) { const h = el("div", "pk-x ml-side"); wrap.appendChild(h); PICK.host = h; }
+  return wrap;
 }
 function mlRender() {
-  PICK.nodes = PICK.nodes || {};
-  for (const id of ["pickChips", "vsfAiBar"]) { const n = $(id); if (n) PICK.nodes[id] = n; }
-  const nav = $("vsfDlgCats"), main = $("vsfDlg").querySelector(".pick-main");
-  nav.textContent = "";
-  main.insertBefore(PICK.nodes.pickChips, main.firstChild); PICK.nodes.pickChips.classList.add("hidden");
-  const list = $("vsfDlgRows"); list.textContent = "";
+  VSFB.cat = "ai";
+  const nav = $("vsfDlgCats"), list = $("vsfDlgRows"), keep = list.scrollTop;
+  nav.textContent = ""; list.textContent = ""; PICK.host = null;
   if (!VSF_LIB) { list.appendChild(el("div", "pick-empty", "Loading…")); pickFoot(0); return; }
-  mlNav(nav); vsfAiBar();
+  mlNav(nav); vsfAiBar(); vsfMyBar();
   const shown = mlShown(), fav = pickStore("pickFav", []);
   mlLoadStatus(mlItems());
   const wrap = el("div", "ml-wrap");
   wrap.appendChild(mlToolbar(shown));
-  const head = el("div", "ml-row ml-head");
-  head.append(el("span"), el("span"), el("span", null, "Model"), el("span", "ml-sc", "Scale"), el("span", "ml-fm", "Files"), el("span", null, "Engine"), el("span"));
-  wrap.appendChild(head);
   for (const f of shown) wrap.appendChild(mlRow(f, fav));
   if (!shown.length) {
     const none = !mlItems().length;
-    const m = el("div", "pick-empty", none ? "No models yet. Add the folder that holds your .onnx models (or single files) in Model folders on the left." : "No model matches. Change the search, the view or the filters.");
-    wrap.appendChild(m);
+    wrap.appendChild(el("div", "pick-empty", none ? "No models yet. Use Manage models (top right) to add the folder that holds your .onnx models, or single files." : "No model matches. Change the search, the view or the filters."));
   }
   list.appendChild(wrap);
   pickFoot(shown.length);
   if (PICK.sel && !mlItems().some((f) => f.pickId === PICK.sel.pickId)) PICK.sel = null;
   else if (PICK.sel) PICK.sel = mlItems().find((f) => f.pickId === PICK.sel.pickId);       // the entry may have been rebuilt (files added / removed)
+  if (PICK.sel && !PICK.host) PICK.sel = null;
   mlSide();
+  list.scrollTop = keep;
 }
 
-// ---- the details pane
+// ---- the details inside an open row
 function mlTabs(f) {
   const tabs = el("div", "ml-tabs");
   for (const [k, t] of [["overview", "Overview"], ["files", "Files"], ["engines", "Engines"], ["groups", "Groups"]]) {
@@ -198,23 +181,18 @@ function mlTabs(f) {
 }
 function mlFact(k, v) { const d = el("div", "ml-fact"); d.append(el("span", "dim", k), el("span", null, v)); return d; }
 function mlSide() {
-  const side = $("pickSide"); side.textContent = ""; side.className = "pick-side ml-side";
-  const f = PICK.sel;
-  if (!f) { side.appendChild(el("div", "pick-side-empty", "Pick a model to see its files, engines and groups. Double-click a row adds it straight away.")); return; }
-  const res = aiResolve(f), fav = pickStore("pickFav", []), isFav = fav.includes(f.pickId);
-  const head = el("div", "ml-head2");
-  const ic = el("div", "pick-ico", "✦"); ic.style.background = "#b0546a";
-  const t = el("div", "ml-title"); t.append(el("h3", null, f.name), el("div", "dim", `${f.scale ? f.scale + "x " + (f.scale === 1 ? "restore" : "upscaler") : "AI model"} · ${(f.variants || []).length} file${(f.variants || []).length === 1 ? "" : "s"} · ${res.mb} MB`));
-  const star = el("button", "ml-star big" + (isFav ? " on" : ""), isFav ? "★" : "☆"); star.title = "Favorite";
-  star.onclick = () => { const v = pickStore("pickFav", []); pickSave("pickFav", v.includes(f.pickId) ? v.filter((x) => x !== f.pickId) : [...v, f.pickId]); pickRender(); };
-  head.append(ic, t, star); side.appendChild(head);
+  const side = PICK.host; if (!side) return;
+  side.textContent = ""; side.className = "pk-x ml-side";
+  const f = PICK.sel; if (!f) return;
+  const res = aiResolve(f);
   side.appendChild(mlTabs(f));
   const body = el("div", "ml-body"); side.appendChild(body);
   if (ML.tab === "overview") {
     const s = ML.status[res.path];
     const eng = S.backend && S.backend !== "tensorrt" ? "Runs on PyTorch (no engines)"
       : !s ? "Checking…" : s.n && s.fits ? `Built for this video: ${(s.precision || "").toUpperCase()}${s.shape ? " · " + s.shape[3] + "×" + s.shape[2] : ""}` : s.n ? `${s.n} built for other picture sizes` : "Not built yet: built the first time it is used";
-    body.append(mlFact("Source", (f.variants || []).length > 1 ? aiVariantLabel((f.variants || []).find((v) => v.path === res.path) || f.variants[0]) : aiVariantLabel(f.variants[0])),
+    body.append(mlFact("Kind", `${f.scale ? f.scale + "x " + (f.scale === 1 ? "restore" : "upscaler") : "AI model"} · ${res.mb} MB`),
+                mlFact("Source", aiVariantLabel((f.variants || []).find((v) => v.path === res.path) || f.variants[0])),
                 mlFact("Engine", eng), mlFact("File", res.file));
     const gs = aiGroupsOf(f); body.appendChild(mlFact("Groups", gs.length ? gs.map((g) => g.name).join(", ") : "none yet"));
     const row = el("div", "ml-links");
@@ -242,11 +220,8 @@ function mlSide() {
     const host = el("div", "pick-eng"); body.appendChild(host); pickEngines(res, host);
   } else {
     body.appendChild(aiGroupSection(f));
-    body.appendChild(el("div", "dim small", "Groups keep a long library in order. Drag rows onto a group in the left column, or select several rows and use Add to group."));
+    body.appendChild(el("div", "dim small", "Groups keep a long library in order. Drag a row onto a group in the left column to put it in."));
   }
-  const acts = el("div", "ml-acts");
-  const add = el("button", "primary", VSFB.replace ? "Use this instead" : VSFB.onAdd ? "Add to the chain" : "Add"); add.onclick = () => pickAdd(f);
-  acts.appendChild(add); side.appendChild(acts);
 }
 function aiHideMany(items) {
   const paths = items.flatMap((f) => (f.variants || [f]).map((v) => v.path));

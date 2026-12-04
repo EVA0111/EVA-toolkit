@@ -80,7 +80,7 @@ function download(url, dest, onProgress, signal) {
     const part = dest + ".part";
     const out = fs.createWriteStream(part);
     const req = net.request({ url, redirect: "follow" });
-    req.setHeader("User-Agent", "EVAtoolkit/0.43");
+    req.setHeader("User-Agent", "EVAtoolkit/0.44");
     let got = 0, total = 0, last = 0;
     const abort = () => { try { req.abort(); } catch {} out.destroy(); reject(new Error("cancelled")); };
     if (signal) signal.onCancel = abort;
@@ -193,7 +193,9 @@ async function installPython(L, c, ui, signal) {
 
 function pipEnv(L) {
   const env = { ...process.env, PYTHONIOENCODING: "utf-8", PYTHONNOUSERSITE: "1", PIP_DISABLE_PIP_VERSION_CHECK: "1",
-                PIP_NO_WARN_SCRIPT_LOCATION: "1", PIP_CACHE_DIR: path.join(L.downloads, "pip") };
+                PIP_NO_WARN_SCRIPT_LOCATION: "1",
+                // a 2 GB wheel on a flaky route: long read timeout, many retries, and (pip 25.1+) resume a cut download
+                PIP_DEFAULT_TIMEOUT: "120", PIP_RETRIES: "10", PIP_RESUME_RETRIES: "20", PIP_CACHE_DIR: path.join(L.downloads, "pip") };
   delete env.PYTHONPATH; delete env.PYTHONHOME; delete env.PIP_USER; delete env.PIP_TARGET; delete env.PIP_PREFIX;
   return env;
 }
@@ -209,8 +211,22 @@ async function installPackages(L, id, reqFile, stamp, ui, signal) {
     if ((m = l.match(/^Installing collected packages/))) { ui.status(id, "installing"); ui.progress(id, 0, 0, "unpacking into runtime\\python"); }
     if (/^(Collecting|Building|Preparing|Successfully|ERROR|WARNING)/.test(l.trim())) ui.log(id, l.trim());
   };
-  await run(L.python, ["-s", "-m", "pip", "install", "--progress-bar", "raw", "--no-input", "-r", reqFile],
-            { cwd: L.root, env: pipEnv(L) }, onLine, signal);
+  for (let attempt = 1; ; attempt++) {                         // a dropped connection ("Read timed out") is retried; pip keeps what it has cached
+    try {
+      await run(L.python, ["-s", "-m", "pip", "install", "--progress-bar", "raw", "--no-input", "-r", reqFile],
+                { cwd: L.root, env: pipEnv(L) }, onLine, signal);
+      break;
+    } catch (e) {
+      const net = /ReadTimeout|Read timed out|ConnectionError|ConnectionReset|IncompleteRead|ProtocolError|Connection broken|timed out|Temporary failure|RemoteDisconnected/i.test(String(e && e.message || e));
+      if ((signal && signal.cancelled) || !net || attempt >= 6) {
+        if (net) e.message += "\n\nThe download keeps dropping. Download the .whl files named above in your browser (it can resume), then run:\n  runtime\\python\\python.exe -m pip install <file.whl>\nand press Download and install again.";
+        throw e;
+      }
+      ui.log(id, "connection dropped - retrying (" + attempt + " of 5) ...");
+      ui.status(id, "downloading");
+      await new Promise((r) => setTimeout(r, 3000 * attempt));
+    }
+  }
   fs.writeFileSync(stamp, hashFile(reqFile));
 }
 
