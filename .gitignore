@@ -17,3 +17,5 @@ dist/
 __pycache__/
 *.pyc
 
+dual-convert/converter/cache/
+__pycache__/
