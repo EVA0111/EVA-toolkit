@@ -1,6 +1,6 @@
 r"""Builds the shareable, portable EVA toolkit: one folder that runs from anywhere, nothing personal in it.
 
-    python tools\build_portable.py [destination] [--full] [--zip]     (default: dist\EVAtoolkit-v0.44-alpha)
+    python tools\build_portable.py [destination] [--full] [--zip]     (default: dist\EVAtoolkit-v0.45-alpha)
 
 Result (about 0.7 GB):
     EVA toolkit.exe        starts the app (tools\launcher.cs)     Self-test.bat    checks this PC can run everything
@@ -24,8 +24,8 @@ SRC = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ARGS = [a for a in sys.argv[1:] if not a.startswith("--")]
 FULL = "--full" in sys.argv
 ZIP = "--zip" in sys.argv
-DEST = ARGS[0] if ARGS else os.path.join(SRC, "dist", "EVAtoolkit-v0.44-alpha")
-VERSION = "0.44.0-alpha"
+DEST = ARGS[0] if ARGS else os.path.join(SRC, "dist", "EVAtoolkit-v0.45-alpha")
+VERSION = "0.45.0-alpha"
 BASE = "0.4"          # the heavy parts (models, plugins, Electron, runtime pins): bump it whenever one of them changes. A copy whose BASE equals the
                        # release's takes the small "-code-b<BASE>.zip" update (app + engine code); otherwise it takes the full zip
 PY = os.path.dirname(sys.executable)                      # the Python this runs with (3.12 with everything installed)
@@ -122,7 +122,7 @@ def python_runtime(dst):
 
 
 def readme(dst):
-    open(os.path.join(dst, "README.md"), "w", encoding="utf-8").write(rf"""# EVA toolkit v0.44 alpha (portable)
+    open(os.path.join(dst, "README.md"), "w", encoding="utf-8").write(rf"""# EVA toolkit v0.45 alpha (portable)
 
 Restores NTSC and PAL DVD video, other video files and still images - anime, cartoons and live action:
 
