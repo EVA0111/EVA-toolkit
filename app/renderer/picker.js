@@ -461,7 +461,7 @@ function aiHide(f) {
 async function pickEngineChosen(f, e2, doBuild, refresh, force) {     // the engine window was saved (and maybe "Save & build now")
   PICK.eng[f.path] = e2;
   if (!doBuild) { refresh(); return; }
-  const w = (S.info && S.info.width) || 720, h = (S.info && S.info.height) || 480;
+  const [w, h] = buildSize(e2);
   PICK.building = { path: f.path, frac: 0, phase: "Starting", t0: Date.now(), n: 1 };
   PICK.building.timer = setInterval(pickEngineProgressUi, 1000);
   refresh();

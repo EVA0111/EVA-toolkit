@@ -764,3 +764,9 @@ body.mode-bob [data-gid="telecine"] #btnAdvanced, body.mode-bob #advBox { displa
 .upd-btns button.primary { height: 26px; padding: 0 10px; font-size: 12px; }
 .upd-btns button.link { font-size: 11.5px; }
 .check-row { display: flex; align-items: center; gap: 8px; margin: 2px 0 8px; color: var(--text); font-size: 13px; }
+
+.eng-size { margin-top: 14px; }
+.eng-sizerow { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.eng-sizerow .eng-btns { width: 230px; }
+#engSizeBox { color: var(--muted); font-size: 13px; }
+#engSizeBox input { width: 78px; margin: 0 4px; }

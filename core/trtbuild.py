@@ -104,6 +104,12 @@ def build(onnx_path, *, label, profile=None, input_name=None, workspace_mb=0, op
     parser = trt.OnnxParser(net, log)
     ok = parser.parse(onnx_bytes) if onnx_bytes is not None else parser.parse_from_file(onnx_path)
     if not ok:
+        errs = "; ".join(str(parser.get_error(i)) for i in range(parser.num_errors))
+        if "Plugin not found" in errs and "Dual" in errs:
+            raise BuildFailed("This .onnx is a DUAL model that dual-convert wrote: its attention / routing layers are custom "
+                              "TensorRT plugins, so only dual-convert can build an engine from it. Add the original DUAL "
+                              ".safetensors checkpoint instead (EVA builds the engine with your dual-convert), or a ready "
+                              ".engine from dual-convert with its .json next to it.", structural=True)
         raise BuildFailed("TensorRT cannot read this ONNX file: " + "; ".join(str(parser.get_error(i)) for i in range(parser.num_errors)),
                           structural=True)
     cfg = builder.create_builder_config()

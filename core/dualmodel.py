@@ -115,12 +115,13 @@ def converter(model_path):
             py = os.path.join(v, "Scripts", "python.exe")
             if os.path.isfile(py):
                 return py, c
+    own = os.path.join(str(paths.ROOT), "dual-convert", "converter")       # the copy that comes with EVA: runs on EVA's own Python
+    if os.path.isfile(os.path.join(own, "dual_convert", "__main__.py")):
+        return sys.executable, own
     return None
 
 
-NO_CONVERTER = ("this DUAL model needs its TensorRT engine, which EVA builds with the DUAL converter (dual-convert): put the "
-                "converter folder next to the model (<model folder>\\converter, with its venv installed by 'install venv.bat'), "
-                "or set EVA_DUAL_CONVERT to its folder. Or build the engine yourself and add the .engine file as the model.")
+NO_CONVERTER = ("this DUAL model needs its TensorRT engine, which EVA builds with dual-convert, but the dual-convert folder that comes with EVA is missing. Put it back (dual-convert/converter next to the app), or build the engine yourself and add the .engine file as the model.")
 
 
 def _tail(text, n=6):
@@ -146,8 +147,25 @@ def build(ckpt, w, h, routing, dest, note=None):
                  f"minutes; the check against PyTorch follows)...")
         env = {k: v for k, v in os.environ.items() if k not in ("PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV")}
         env["PYTHONIOENCODING"] = "utf-8"
-        r = subprocess.run(cmd, cwd=folder, env=env, capture_output=True, text=True, encoding="utf-8", errors="replace",
-                           stdin=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        import time
+        pr = subprocess.Popen(cmd, cwd=folder, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8",
+                              errors="replace", stdin=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        out = []
+        threading.Thread(target=lambda: out.extend(pr.stdout), daemon=True).start()          # keeps the pipe empty
+        t0, last = time.time(), 0.0
+        while pr.poll() is None:                                       # progress to the window; Stop kills the converter and its children
+            time.sleep(0.3)
+            hook = nnbackend.BUILD_HOOK[0]
+            if hook and time.time() - last > 1.0:
+                last = time.time()
+                keep = hook({"event": "engine_build", "model": os.path.basename(ckpt), "build": 0, "frac": 0.0, "phase": "DUAL kernels + engine",
+                             "elapsed": round(time.time() - t0, 1)})
+                if not keep:
+                    subprocess.run(["taskkill", "/F", "/T", "/PID", str(pr.pid)], capture_output=True,
+                                   creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                    pr.wait()
+                    raise nnbackend.BuildCancelled("engine build stopped")
+        r = type("R", (), {"returncode": pr.returncode, "stdout": "".join(out), "stderr": ""})
         eng = [f for f in glob.glob(os.path.join(tmp, "*.engine"))]
         if r.returncode != 0 or not eng:
             failed = glob.glob(os.path.join(tmp, "*.engine.failed"))

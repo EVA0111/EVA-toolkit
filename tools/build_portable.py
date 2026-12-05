@@ -255,6 +255,7 @@ def main():
     copytree(os.path.join(SRC, "app", "renderer"), os.path.join(DEST, "app", "renderer"))
     log("core/")
     copytree(os.path.join(SRC, "core"), os.path.join(DEST, "core"))
+    copytree(os.path.join(SRC, "dual-convert"), os.path.join(DEST, "dual-convert"))      # DUAL models: dual-convert (MIT), runs on the runtime\python
     copy(os.path.join(SRC, "LICENSE"), os.path.join(DEST, "LICENSE"))       # EVA toolkit: MIT
     log("my_filters/ (the example of your own filters; an empty plugins folder)")
     os.makedirs(os.path.join(DEST, "my_filters", "plugins"), exist_ok=True)

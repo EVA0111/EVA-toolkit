@@ -1005,6 +1005,10 @@ function engineUi(fillText = true) {
   const p = parseEngineArgs($("engArgs").value);
   $("engArgsNote").textContent = p.unknown.length ? `Not understood (ignored): ${p.unknown.join(" ")}` : "";
   $("engArgsNote").classList.toggle("err", !!p.unknown.length);
+  const mine = !!e.size_mine;
+  seg("engSizeMode", mine ? "mine" : "video"); $("engSizeBox").classList.toggle("hidden", !mine);
+  if (mine) { if (document.activeElement !== $("engW")) $("engW").value = e.build_w; if (document.activeElement !== $("engH")) $("engH").value = e.build_h; }
+  { const [bw, bh] = buildSize(e); $("engSizeTxt").textContent = mine ? (+e.build_w >= 64 && +e.build_h >= 64 ? `Builds a ${bw}×${bh} engine (used when the picture has that size)` : "Type a width and height of at least 64") : `${bw}×${bh}, the picture of the loaded video`; }
   $("engNote").textContent = (e.precision === "bf16" && i.kind !== "onnx" ? "Warning: TensorRT may not be able to build BF16 for this kind of PyTorch model (FDAT / pixel-shuffle upsamplers fail): the build then reports it and the model runs on PyTorch. FP16 is the safe choice. " : "")
     + (p.fixedSize && !i.fixed ? `Typed size: the engine is built for exactly ${p.fixedSize[0]}×${p.fixedSize[1]} (W×H, rounded up to multiples of 8). The picture is resized to it before the model, as fixed-size models do, so its shape changes if it differs; write H and W as letters (1x3xHxW) to follow the picture. ` : "")
     + (e.precision !== "fp32" ? `The first frame checks the ${e.precision} engine against fp32; if the picture differs by more than 0.75 levels on average, fp32 is used for this model. ` : "")
@@ -1012,6 +1016,10 @@ function engineUi(fillText = true) {
     + (i.kind === "dual" ? "DUAL model: EVA builds its engine for each picture size with the DUAL converter (dual-convert, found next to the model; a few minutes, once). Choose Per position only if the model was trained with routing_na: true (the file does not say). " : "")
     + (i.kind !== "onnx" && i.kind !== "dual" ? "PyTorch models (.pth / .safetensors): the engine is built per picture size; the precision applies. " : "")
     + "Engines are kept in engines\\.";
+}
+function buildSize(e) {                              // the picture size "Save & build now" builds for: the one typed, else this video's
+  const w = +e.build_w, h = +e.build_h;
+  return e.size_mine && w >= 64 && h >= 64 ? [w, h] : [(S.info && S.info.width) || 720, (S.info && S.info.height) || 480];
 }
 function engineDone(save, build) {
   $("engineDlg").classList.add("hidden");
@@ -1028,7 +1036,7 @@ function engineDone(save, build) {
   delete f.p.args.preset;                          // the engine settings replace the preset
   vsgChanged();
   if (build) {
-    const w = (S.info && S.info.width) || 720, h = (S.info && S.info.height) || 480;
+    const [w, h] = buildSize(f.p.engine);
     status(`Building the TensorRT engine for ${f.label} (${w}x${h}) - see the log`);
     rpc("build_ai_engine", { model: f.p.args.model, engine: f.p.engine, w, h, backend: S.backend })
       .then((r) => { if (r && r.error) { status(r.error, "err"); log(r.error, "err"); } else status(`Engine ready: ${f.label}`, "ok"); })
@@ -1043,6 +1051,12 @@ function initEngineDialog() {
     ENG.e.args = engineArgs(ENG.e, ENG.info); engineUi(); }; };
   pick("engType", "type"); pick("engShape", "shape"); pick("engPrecision", "precision");
   pick("engRouting", "dual_routing");
+  for (const b of $("engSizeMode").children) b.onclick = () => {
+    if (b.dataset.v === "video") { delete ENG.e.size_mine; delete ENG.e.build_w; delete ENG.e.build_h; }
+    else { const [w, h] = buildSize({}); ENG.e.size_mine = true; ENG.e.build_w = w; ENG.e.build_h = h; }
+    engineUi(false); };
+  $("engW").oninput = () => { ENG.e.build_w = +$("engW").value; engineUi(false); };
+  $("engH").oninput = () => { ENG.e.build_h = +$("engH").value; engineUi(false); };
   $("engArgs").oninput = () => {                   // a hand-edited command: the switches follow it
     const p = parseEngineArgs($("engArgs").value);
     for (const k of ["precision", "opt_level", "workspace", "shape", "type", "frames"]) if (p[k] !== undefined && !Number.isNaN(p[k])) ENG.e[k] = p[k];
@@ -1891,7 +1905,8 @@ function findingsUi() {
     const cb = el("input"); cb.type = "checkbox"; cb.checked = !!sets && !!S.autoUse[id]; cb.disabled = !sets;
     cb.onchange = () => { S.autoUse[id] = cb.checked; applyAuto([id]); };
     row.append(cb, el("b", null, title), el("span", "found", found), el("span", "sets", sets ? `→ ${sets}` : "✓ fine"));
-    row.title = sets ? "Untick to leave this part out" : "Nothing to correct";
+    row.title = `${title}: ${found}${sets ? " → " + sets : ""}
+` + (sets ? "Untick to leave this part out" : "Nothing to correct");
     box.appendChild(row);
   }
 }
@@ -2867,8 +2882,11 @@ function buildSliders() {
       r.value = def; t.value = (+def).toFixed(dec);
       changed(key, def);
     };
-    sl.append(r, t);
+    const dot = el("button", "sl-dot"); dot.type = "button"; dot.title = "Changed - click to reset"; dot.tabIndex = -1;
+    dot.onclick = () => sl.ondblclick();
+    sl.append(r, t, dot);
     sl.dataset.dec = dec;
+    sl.style.setProperty("--dp", String(max > min ? (def - min) / (max - min) : 0.5));
   }
 }
 function syncSliders() {
@@ -2877,6 +2895,13 @@ function syncSliders() {
     if (document.activeElement !== r) r.value = v;
     if (document.activeElement !== t) t.value = (+v).toFixed(+sl.dataset.dec);
     sl.classList.toggle("moved", Math.abs(+v - +sl.dataset.def) > 1e-9);
+  }
+  const pg = (id) => document.querySelector(`.cp-page[data-cp="${id}"]`), tb = (id) => document.querySelector(`#cpTabs [data-p="${id}"]`);
+  if (tb("basic")) {
+    tb("basic").classList.toggle("moved", !!pg("basic").querySelector(".slider.moved") || [...pg("basic").querySelectorAll("select")].some((q) => q.value && q.value !== "off"));
+    tb("wheels").classList.toggle("moved", !!pg("wheels").querySelector(".wheel.moved"));
+    const c = S.grade.curves || {};
+    tb("curves").classList.toggle("moved", Object.values(c).some((p) => p && p.length && (p.length > 2 || p.some(([x, y]) => Math.abs(x - y) > 1e-6))));
   }
 }
 
@@ -2890,7 +2915,9 @@ function buildWheels() {
     const lum = el("input"); lum.type = "range"; lum.min = -1; lum.max = 1; lum.step = 0.01; lum.className = "wheel-lum";
     lum.title = "Brightness of this range (double-click = 0)";
     const val = el("div", "wheel-val mono");
-    w.append(lab, cv, lum, val);
+    const rst = el("button", "link wheel-reset", "Reset"); rst.title = "Put this wheel back to neutral";
+    rst.onclick = () => { S.grade[name] = [0, 0, 0]; changed(`grade.${name}`, [0, 0, 0]); };
+    w.append(lab, cv, lum, val, rst);
     const set = (v, commit) => { S.grade[name] = v; if (commit) changed(`grade.${name}`, v); else { drawWheel(w); schedulePreview(); } };
     let drag = false, fine = false, start = null;
     const at = (e) => {
@@ -2921,8 +2948,9 @@ function wheelBackground(size) {
   for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) {
     const u = (x - size / 2) / R, v = -(y - size / 2) / R, m = Math.hypot(u, v), i = 4 * (y * size + x);
     if (m > 1.04) { img.data[i + 3] = 0; continue; }
-    const k = Math.min(1, m) * 90;
-    img.data[i] = 70 + k * (1.402 * v); img.data[i + 1] = 70 + k * (-0.344 * u - 0.714 * v); img.data[i + 2] = 70 + k * (1.772 * u);
+    const ring = m > 0.82, k = ring ? 110 : Math.min(1, m) * 34, base = ring ? 150 : 40, ang = Math.atan2(v, u);
+    const cu = ring ? Math.cos(ang) : u, cv2 = ring ? Math.sin(ang) : v;
+    img.data[i] = base + k * (1.402 * cv2); img.data[i + 1] = base + k * (-0.344 * cu - 0.714 * cv2); img.data[i + 2] = base + k * (1.772 * cu);
     img.data[i + 3] = m > 1 ? 255 * (1.04 - m) / 0.04 : 255;
   }
   ctx.putImageData(img, 0, 0);
@@ -2932,12 +2960,12 @@ function drawWheel(w) {
   const name = w.dataset.wheel, cv = w.querySelector("canvas"), ctx = cv.getContext("2d"), size = cv.width, R = size / 2 - 6;
   const [l, u, v] = wheelVal(name);
   ctx.clearRect(0, 0, size, size); ctx.drawImage(w._bg, 0, 0);
-  ctx.strokeStyle = "#0008"; ctx.beginPath(); ctx.moveTo(size / 2, 6); ctx.lineTo(size / 2, size - 6); ctx.moveTo(6, size / 2); ctx.lineTo(size - 6, size / 2); ctx.stroke();
   const x = size / 2 + u * R, y = size / 2 - v * R;
-  ctx.strokeStyle = "#fff"; ctx.lineWidth = 2; ctx.beginPath(); ctx.arc(x, y, 6, 0, 2 * Math.PI); ctx.stroke();
-  ctx.strokeStyle = "#000"; ctx.lineWidth = 1; ctx.beginPath(); ctx.arc(x, y, 8, 0, 2 * Math.PI); ctx.stroke();
+  ctx.fillStyle = "#fff"; ctx.strokeStyle = "#000a"; ctx.lineWidth = 1.5; ctx.beginPath(); ctx.arc(x, y, 5.5, 0, 2 * Math.PI); ctx.fill(); ctx.stroke();
   const lum = w.querySelector(".wheel-lum"); if (document.activeElement !== lum) lum.value = l;
-  w.querySelector(".wheel-val").textContent = `${l >= 0 ? "+" : ""}${(+l).toFixed(2)} · ${Math.round(100 * Math.hypot(u, v))}%`;
+  const k = 90 / 255, f = (q) => (Math.abs(q) < 0.005 ? 0 : q).toFixed(2);       // the tint as red / green / blue, the same colours the wheel shows
+  w.querySelector(".wheel-val").textContent = `R ${f(1.402 * v * k)} · G ${f((-0.344 * u - 0.714 * v) * k)} · B ${f(1.772 * u * k)}`;
+  w.querySelector(".wheel-lum").title = `Brightness of this range: ${l >= 0 ? "+" : ""}${(+l).toFixed(2)} (double-click = 0)`;
   w.classList.toggle("moved", Math.abs(l) + Math.abs(u) + Math.abs(v) > 1e-6);
 }
 
@@ -2965,10 +2993,10 @@ function curvePts(ch) { const c = (S.grade.curves || {})[ch]; return c && c.leng
 function drawCurves() {
   const cv = $("curveCanvas"); if (!cv) return;
   const ctx = cv.getContext("2d"), W = cv.width, H = cv.height, P = 8, sx = (x) => P + x * (W - 2 * P), sy = (y) => H - P - y * (H - 2 * P);
-  ctx.fillStyle = "#0b0c10"; ctx.fillRect(0, 0, W, H);
-  ctx.strokeStyle = "#262b36"; ctx.lineWidth = 1;
+  ctx.fillStyle = "#26282e"; ctx.fillRect(0, 0, W, H);
+  ctx.strokeStyle = "#2f323a"; ctx.lineWidth = 1;
   for (let i = 0; i <= 4; i++) { ctx.beginPath(); ctx.moveTo(sx(i / 4), sy(0)); ctx.lineTo(sx(i / 4), sy(1)); ctx.moveTo(sx(0), sy(i / 4)); ctx.lineTo(sx(1), sy(i / 4)); ctx.stroke(); }
-  ctx.strokeStyle = "#353b48"; ctx.beginPath(); ctx.moveTo(sx(0), sy(0)); ctx.lineTo(sx(1), sy(1)); ctx.stroke();
+  ctx.strokeStyle = "#5a5f6b"; ctx.setLineDash([5, 5]); ctx.beginPath(); ctx.moveTo(sx(0), sy(0)); ctx.lineTo(sx(1), sy(1)); ctx.stroke(); ctx.setLineDash([]);
   for (const ch of ["m", "r", "g", "b"]) {
     const f = monotone(curvePts(ch)), act = ch === CURVE.ch;
     if (!act && curvePts(ch).length <= 2 && curvePts(ch).every(([x, y]) => Math.abs(x - y) < 1e-6)) continue;
@@ -2976,7 +3004,7 @@ function drawCurves() {
     ctx.beginPath(); for (let i = 0; i <= 200; i++) { const x = i / 200; i ? ctx.lineTo(sx(x), sy(f(x))) : ctx.moveTo(sx(x), sy(f(x))); } ctx.stroke();
   }
   ctx.globalAlpha = 1;
-  for (const [x, y] of curvePts(CURVE.ch)) { ctx.fillStyle = CURVE_COL[CURVE.ch]; ctx.beginPath(); ctx.arc(sx(x), sy(y), 4.5, 0, 2 * Math.PI); ctx.fill(); }
+  for (const [x, y] of curvePts(CURVE.ch)) { ctx.fillStyle = CURVE.ch === "m" ? "#3b82f6" : CURVE_COL[CURVE.ch]; ctx.beginPath(); ctx.arc(sx(x), sy(y), 5.5, 0, 2 * Math.PI); ctx.fill(); }
   for (const b of $("curveSeg").children) b.classList.toggle("on", b.dataset.v === CURVE.ch);
 }
 function initCurves() {
@@ -3387,7 +3415,7 @@ function layerUi() {
     $("layerTarget").innerHTML = "Editing: <b>Base grade</b> (whole video)" + (list.length ? ` · ${list.length} adjustment layer${list.length === 1 ? "" : "s"} on top` : "");
   }
   $("btnGradeReset").textContent = sel ? "Reset layer" : "Reset all";
-  $("layerCount").textContent = list.length ? `${list.length} on this episode` : "";
+  { const n = list.length + S.layers.filter((q) => q.pending).length; $("layerCount").textContent = n ? `${n} layer${n === 1 ? "" : "s"}` : "No layers yet"; }
   $("layerTarget").classList.toggle("layer", !!sel);
   $("btnLayerAdd").disabled = !S.info;
   const addBtn = $("btnLayerAdd");
@@ -3431,8 +3459,13 @@ function layerUi() {
     if (l.pending) rng.append(el("span", "muted", "not on the Timeline - drag the dot there"));
     else rng.append(el("span", "muted", "Range"), A, el("span", "muted", "to"), B);
     const x = el("button", "ghost", "✕"); x.title = "Delete this layer"; x.onclick = (e) => { e.stopPropagation(); removeLayer(i); };
-    top.append(cb, sw, nm, rng, x);
+    const sub = el("div", "lr-sub", l.pending ? "not on the Timeline yet - drag its dot there" : `${tc(l.start)} to ${tc(l.end)} · ${rowLabel(l.track || 1)}` + (lut ? ` · LUT ${Math.round(100 * (l.grade.luts[0].mix ?? 1))} %` : (l.opacity != null && l.opacity < 1 ? ` · ${Math.round(100 * l.opacity)} %` : "")));
+    const nmBox = el("div", "lr-name"); nmBox.append(nm, sub);
+    const ed = el("button", "lr-btn" + (isSel ? " on" : ""), isSel ? "Editing" : "Edit"); ed.title = "Edit this layer's grade in the panel"; ed.onclick = (e) => { e.stopPropagation(); selectLayer(i); };
+    const hide = el("button", "lr-btn", l.on === false ? "Show" : "Hide"); hide.title = "Switch this layer off / on"; hide.onclick = (e) => { e.stopPropagation(); l.on = l.on === false; layersChanged(); };
+    top.append(sw, nmBox, ed, hide, x);
     row.append(top);
+    if (isSel && !l.pending) row.append(rng);
     if (isSel) {                                       // the one being edited: strength (LUT) / opacity, and the range from the frame shown
       const l2 = el("div", "l2");
       const mix = lut ? () => l.grade.luts[0].mix ?? 1 : () => l.opacity ?? 1;
@@ -3509,13 +3542,95 @@ function initColourOrder() {
   });
 }
 function initColourUi() {
-  initColourOrder();
+  initColourPages();
   buildSliders(); buildWheels(); initCurves(); initScopes(); buildFolds(); initRef();
   $("btnLutLoad").onclick = async () => loadLuts(await window.api.openLut());
   $("btnLayerAdd").onclick = () => layerPending();
   initLayerTrack();
 }
-function syncColourUi() { lutUi(); layerUi(); findingsUi(); refUi(); syncSliders(); for (const w of $$(".wheel[data-wheel]")) if (w._bg) drawWheel(w); drawCurves(); }
+// Colour tab: four pages (Basic / Wheels / Curves / Layers), the scopes in a window over the picture, hold \ to see the original
+function initColourPages() {
+  const panel = document.querySelector('[data-panel="colour"]'); if (!panel || panel._pages) return;
+  panel._pages = true;
+  const tabs = $("cpTabs"), pages = [...panel.querySelectorAll(".cp-page")];
+  const show = (id) => {
+    for (const pg of pages) pg.classList.toggle("on", pg.dataset.cp === id);
+    for (const b of tabs.children) b.classList.toggle("on", b.dataset.p === id);
+    try { localStorage.setItem("cpPage", id); } catch { /* no storage */ }
+    setTimeout(() => { try { syncColourUi(); } catch { /* not ready */ } }, 0);
+  };
+  for (const b of tabs.children) b.onclick = () => show(b.dataset.p);
+  let cur = "basic"; try { cur = localStorage.getItem("cpPage") || cur; } catch { /* no storage */ }
+  show(pages.some((pg) => pg.dataset.cp === cur) ? cur : "basic");
+  window.cpShow = show;
+  try { if (localStorage.getItem("cpMore") === "1") $("cpMore").open = true; } catch { /* no storage */ }
+  $("cpMore").addEventListener("toggle", () => { try { localStorage.setItem("cpMore", $("cpMore").open ? "1" : ""); } catch { /* no storage */ } });
+  for (const b of panel.querySelectorAll("[data-reset]")) b.onclick = () => {      // one section's sliders back to their defaults
+    const box = panel.querySelector(`[data-fold="${b.dataset.reset}"]`);
+    for (const sl of box.querySelectorAll(".slider[data-bind]")) {
+      const key = sl.dataset.bind, def = +sl.dataset.def;
+      if (Math.abs(+getv(key) - def) > 1e-9) { setv(key, def); changed(key, def); }
+    }
+  };
+  // scopes: a window over the picture, opened by the toolbar button
+  const pop = $("scopePop"), row = document.querySelector(".stage-row");
+  row.appendChild(pop);
+  const setScopes = (on) => {
+    document.body.classList.toggle("scopes-open", on);
+    $("btnScopes").classList.toggle("on", on);
+    try { localStorage.setItem("scopesOpen", on ? "1" : ""); } catch { /* no storage */ }
+    if (on) requestScopes();
+  };
+  $("btnScopes").onclick = () => setScopes(!document.body.classList.contains("scopes-open"));
+  $("btnScopesClose").onclick = () => setScopes(false);
+  try { if (localStorage.getItem("scopesOpen") !== "") document.body.classList.add("scopes-open"), $("btnScopes").classList.add("on"); } catch { /* no storage */ }   // open until you close it
+  // the scopes window: drag it by its title, resize it from the corner; place and size are remembered
+  const keep = () => { try { localStorage.setItem("scopesBox", JSON.stringify({ l: pop.offsetLeft, t: pop.offsetTop, w: pop.offsetWidth, h: pop.offsetHeight })); } catch { /* no storage */ } };
+  const fit = () => {                                    // keep it inside the picture area
+    if (!pop.style.left) return;
+    const mw = row.clientWidth - pop.offsetWidth, mh = row.clientHeight - pop.offsetHeight;
+    pop.style.left = Math.max(0, Math.min(mw, pop.offsetLeft)) + "px"; pop.style.top = Math.max(0, Math.min(mh, pop.offsetTop)) + "px";
+  };
+  try {
+    const b = JSON.parse(localStorage.getItem("scopesBox") || "null");
+    if (b) { pop.style.width = b.w + "px"; pop.style.height = b.h + "px"; pop.style.left = b.l + "px"; pop.style.top = b.t + "px"; pop.style.right = "auto"; pop.style.bottom = "auto"; }
+  } catch { /* none */ }
+  let mv = null;
+  const head = pop.querySelector(".cp-scopes-head");
+  head.onpointerdown = (e) => {
+    if (e.target.closest("button")) return;
+    mv = { dx: e.clientX - pop.offsetLeft, dy: e.clientY - pop.offsetTop };
+    pop.style.left = pop.offsetLeft + "px"; pop.style.top = pop.offsetTop + "px"; pop.style.right = "auto"; pop.style.bottom = "auto";
+    head.setPointerCapture(e.pointerId);
+  };
+  head.onpointermove = (e) => { if (mv) { pop.style.left = (e.clientX - mv.dx) + "px"; pop.style.top = (e.clientY - mv.dy) + "px"; fit(); } };
+  head.onpointerup = () => { if (mv) { mv = null; keep(); } };
+  new ResizeObserver(() => { if (document.body.classList.contains("scopes-open")) { fit(); keep(); requestScopes(); } }).observe(pop);
+  window.addEventListener("resize", () => { fit(); });
+  // curve presets
+  const PRE = { lin: [[0, 0], [1, 1]], s: [[0, 0], [0.25, 0.21], [0.75, 0.79], [1, 1]], s2: [[0, 0], [0.25, 0.16], [0.75, 0.84], [1, 1]],
+                lift: [[0, 0.06], [0.5, 0.5], [1, 1]], fade: [[0, 0.08], [0.5, 0.5], [1, 0.93]], crush: [[0, 0], [0.25, 0.18], [0.6, 0.57], [1, 1]] };
+  for (const o of $("curvePreset").options) if (o.value) o.dataset.t = o.textContent;
+  $("curvePreset").onchange = (e) => {
+    const k = e.target.value;
+    for (const o of e.target.options) if (o.dataset.t) o.textContent = o.value === k ? "Preset: " + o.dataset.t : o.dataset.t;
+    if (!PRE[k]) return;
+    const c = { ...(S.grade.curves || {}) }; c[CURVE.ch] = PRE[k].map((q) => [...q]); S.grade.curves = c;
+    drawCurves(); changed("grade.curves", c);
+  };
+  // hold \ : the original while the key is down (Colour step)
+  let held = null;
+  const typing = () => /INPUT|SELECT|TEXTAREA/.test(document.activeElement.tagName) && document.activeElement.type !== "range";
+  window.addEventListener("keydown", (e) => {
+    if (e.key !== "\\" || e.repeat || S.step !== "colour" || typing() || e.ctrlKey || e.altKey || e.metaKey) return;
+    e.preventDefault(); held = S.view; if (held !== "before") setView("before");
+  });
+  const hb = $("btnHold");                              // the same by mouse: hold the button
+  hb.onpointerdown = (e) => { hb.setPointerCapture(e.pointerId); held = S.view; if (held !== "before") setView("before"); };
+  hb.onpointerup = () => { if (held != null) { const v = held; held = null; if (v !== "before") setView(v); } };
+  window.addEventListener("keyup", (e) => { if (e.key === "\\" && held != null) { const v = held; held = null; if (v !== "before") setView(v); } });
+}
+function syncColourUi() { lutUi(); layerUi(); findingsUi(); refUi(); for (const w of $$(".wheel[data-wheel]")) if (w._bg) drawWheel(w); drawCurves(); syncSliders(); }
 
 // ---------------------------------------------------------------- workspace (index.html / workspace.css)
 const DOCK = { tab: "timeline" };
@@ -4128,7 +4243,7 @@ function rangeBar(key, r, w) {                     // one range on the Timeline:
 }
 
 // ---------------------------------------------------------------- A / B snapshots and bookmarks
-function scopesShown() { const g = document.querySelector('[data-fold="scopes"]'); return document.body.classList.contains("step-colour") && !(g && g.classList.contains("closed")); }   // a folded Scopes window costs nothing   // the scopes: Colour Inspector only
+function scopesShown() { return document.body.classList.contains("step-colour") && document.body.classList.contains("scopes-open"); }   // a folded Scopes window costs nothing   // the scopes: Colour Inspector only
 function snapState(sn) {                           // the backend state of the episode shown, with a snapshot's settings
   const live = pictureSnap();
   pictureLoad(sn.pic);
