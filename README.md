@@ -1,4 +1,4 @@
-# EVA toolkit v0.44 alpha
+# EVA toolkit v0.46 alpha
 
 Restores NTSC and PAL DVD video, other video files and still images: anime, cartoons and live action.
 A Windows desktop app (Electron front-end, Python + VapourSynth engine, PyTorch / TensorRT networks).
@@ -9,11 +9,11 @@ A Windows desktop app (Electron front-end, Python + VapourSynth engine, PyTorch 
 
 ## Download and run
 
-1. Download **`EVAtoolkit-v0.44-alpha.zip`** from [Releases](../../releases) (about 0.5 GB).
+1. Download **`EVAtoolkit-v0.46-alpha.zip`** from [Releases](../../releases) (about 0.5 GB).
 2. Unpack it anywhere: another drive or a USB disk is fine.
 3. Start **`EVA toolkit.exe`**.
 4. **First start:** the *Dependencies* window installs what the engine needs with one click, into `runtime\` next to
-   the app: Python 3.12, PyTorch (CUDA 13), TensorRT, VapourSynth, ffmpeg and MKVToolNix. That is about
+   the app: Python 3.12, PyTorch (CUDA 13 for NVIDIA; the window asks which graphics card you have and picks the AMD / Intel set for those), TensorRT (NVIDIA), VapourSynth, ffmpeg and MKVToolNix. That is about
    **5.5 GB download, 9 GB on disk**, from their official download sites. Nothing is installed outside the folder:
    no registry, no PATH, no admin rights. Then press *Start EVA toolkit*.
 
@@ -23,8 +23,9 @@ Optional: `Self-test.bat` checks every stage on test footage it makes itself.
 ### Needs
 
 * Windows 10 / 11, 64-bit, internet for the first start.
-* An **NVIDIA GPU** with a current driver (RTX 20-series or newer recommended). Without one the neural stages run on
-  the CPU and are very slow.
+* An **NVIDIA GPU** with a current driver (RTX 20-series or newer recommended): fastest, runs everything through TensorRT.
+  **AMD and Intel GPUs** run the models through DirectML (Settings → Engine). Slower than TensorRT, and DUAL models need an NVIDIA GPU.
+  Without a GPU the neural stages run on the CPU and are very slow.
 * About 10 GB of free disk space, more for the work folders of long episodes.
 
 ## What it does
@@ -46,12 +47,26 @@ Optional: `Self-test.bat` checks every stage on test footage it makes itself.
 * Opens `.iso` images, `VIDEO_TS` folders and Blu-ray `BDMV` folders directly. Damaged discs: undecodable frames are
   found in seconds and replaced.
 
+## New in v0.46 alpha
+
+* **AMD and Intel graphics cards.** A new **DirectML** engine next to PyTorch and TensorRT (*Settings → Engine*, with a picker for which card to use). The Dependencies window has a *Graphics card* choice and installs the matching package set: NVIDIA (CUDA + TensorRT), AMD / Intel (DirectML) or AMD ROCm. Tested with DirectML on a Radeon; the ROCm package list is **untested on real hardware**. TensorRT and DUAL stay NVIDIA-only.
+* **Dependencies moved into Settings** (*Settings → Dependencies*), out of the Help menu.
+* **The version is typed in one place** (`app/package.json`); every title, the Dependencies window and the README of the zip read it, and the self-test fails on a stale number.
+* **Engine picture size**: the *Picture size to build for* row in Engine settings now accepts typing normally; a build for a size other than the video's is kept as its own engine.
+* **Fix**: a failed export now says which tool failed and with what exit code.
+
+## New in v0.45 alpha
+
+* **DUAL models build their own TensorRT engines.** The DUAL converter (`dual-convert`, MIT) is now **bundled** and runs with EVA's own Python: add the `.safetensors` checkpoint and the engine is built like any other model's (no separate install). The build shows progress and **Stop works**. A DUAL `.onnx` exported by dual-convert can not be used (it holds custom plugins): add the `.safetensors`, or a ready `.engine` with its `.json`.
+* **Picture size to build for** (*Engine settings*): build an engine for *this video* or for *your own size* (W x H).
+* **Colour tab** reworked (the Colour step UI and the Auto colour findings).
+
 ## New in v0.44 alpha
 
 * **The Add window is rebuilt.** Two tabs, **Filters** and **Models**, one search box. Rows with a single *+ Add*; the details (what it does, settings, code) open inside the row. Filters: *Suggested* for the place they go, *Favorites*, *Recent* and eight task groups. Models: library, groups and scale in the left column, the engine state on every row. It stays inside the app window and double-clicking its title bar puts it back at the default size. Every filter you add from *+ Add a filter* becomes a step of its own.
 * **One TensorRT engine builder for every model** (`core/trtbuild.py`). A timing cache per model, GPU and TensorRT version (`engines\timing\`) makes the second build, a retry or another picture size faster. A failed build now says why (for example a layer that needs more scratch memory than the workspace) instead of "engine build failed". **Stop** is a cancel: no retry with another precision. A damaged engine file is deleted and built again. The workspace default is now *auto* (TensorRT's own limit, up to what the GPU has): a fixed 4 GB was too little for big models. New in the engine command: `--sparsity=enable`, `--tilingOptimizationLevel=N`, `--memPoolSize=workspace:0M`.
 * **Fix: fp16 engines of some ONNX models could not be built** (a Float input next to a Half weight in attention layers, as in the DUAL models: TensorRT refused the whole file and the app fell back to fp32). The conversion now repairs those. When the fp32 reference for the accuracy check does not fit in the GPU's memory, the fp16 engine is used and the log says that it was not checked.
-* **DUAL models** (`.safetensors` checkpoints and `dual-convert` engines): recognised, built per picture size and run through TensorRT (DUAL routing in the engine dialog). EVA does not ship the converter: it uses your own installed `dual-convert`. A DUAL ONNX model also builds through the normal engine path; its output matches the PyTorch model (0.77 % relative difference at 1440x1080, fp16).
+* **DUAL models** (`.safetensors` checkpoints and `dual-convert` engines): recognised, built per picture size and run through TensorRT (DUAL routing in the engine dialog). (From v0.45 the converter is bundled.) A DUAL ONNX model also builds through the normal engine path; its output matches the PyTorch model (0.77 % relative difference at 1440x1080, fp16).
 * **Filtering list.** Each filter step is one compact card: name with a subtitle, kind badge, on/off, **Duplicate**, **Delete**, and a ⋯ menu (rename, description, save, export). Any number of steps can be open at once. *Applies to* is laid out in two aligned columns. A code step shows its last line of code as the subtitle and an *Apply* chip only while there is something to apply.
 * **Fix: a Repair step set to *Ranges* changed the picture outside its ranges** (the Colour step always re-sites the chroma, so skipping it was not the same as "off"; Before moved with it). *+ Range* with no video open now says so instead of doing nothing.
 * **Removed: Stain fill** (it did not work properly).
@@ -143,7 +158,7 @@ large binaries): drop your own `.dll` plugins into `my_filters\plugins`.
 ### Build the release
 
 ```powershell
-python tools\build_portable.py dist\EVAtoolkit-v0.44-alpha --zip
+python tools\build_portable.py dist\EVAtoolkit-v0.46-alpha --zip
 ```
 
 ## Credits
