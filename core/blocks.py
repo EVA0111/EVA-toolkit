@@ -572,11 +572,11 @@ def _ai_preset(path, preset):
     return aiupscale.engine_settings({"engine": eng})
 
 
-def build_ai_engine(path, engine, w, h, backend="tensorrt"):
+def build_ai_engine(path, engine, w, h, backend="tensorrt", dml_device=None):
     """build (and check) the TensorRT engine of a model now, for a w x h picture - as the first frame would"""
     import aiupscale
     import nnbackend
-    nnbackend.set_backend(backend or "tensorrt")
+    nnbackend.set_backend(backend or "tensorrt", dml_device)
     eng = aiupscale.engine_settings({"engine": engine or {}})
     import time
     t0 = time.time() - 2

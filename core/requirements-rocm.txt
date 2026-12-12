@@ -1,0 +1,15 @@
+# EVA toolkit for AMD Radeon RX 7000 / RX 9000 (and Radeon AI PRO) with AMD's PyTorch for Windows (ROCm 7.2.1).
+# Needs the AMD graphics driver 26.2.2 or newer. AMD's instructions:
+# https://rocm.docs.amd.com/projects/radeon-ryzen/en/latest/docs/install/installrad/windows/install-pytorch.html
+# The Dependencies window installs requirements.txt WITHOUT its NVIDIA lines (PyTorch for CUDA, TensorRT, Triton,
+# CUDA bindings, vapoursynth-mlrt-trt) and WITH the lines below. PyTorch then runs every network on the AMD GPU (it answers
+# to the same "cuda" device as an NVIDIA card); ONNX models use DirectML. AMD's ROCm SDK comes first, as AMD's guide says.
+--prefer-binary
+
+rocm_sdk_core @ https://repo.radeon.com/rocm/windows/rocm-rel-7.2.1/rocm_sdk_core-7.2.1-py3-none-win_amd64.whl
+rocm_sdk_devel @ https://repo.radeon.com/rocm/windows/rocm-rel-7.2.1/rocm_sdk_devel-7.2.1-py3-none-win_amd64.whl
+rocm_sdk_libraries_custom @ https://repo.radeon.com/rocm/windows/rocm-rel-7.2.1/rocm_sdk_libraries_custom-7.2.1-py3-none-win_amd64.whl
+rocm @ https://repo.radeon.com/rocm/windows/rocm-rel-7.2.1/rocm-7.2.1.tar.gz
+torch @ https://repo.radeon.com/rocm/windows/rocm-rel-7.2.1/torch-2.9.1%2Brocm7.2.1-cp312-cp312-win_amd64.whl
+torchvision @ https://repo.radeon.com/rocm/windows/rocm-rel-7.2.1/torchvision-0.24.1%2Brocm7.2.1-cp312-cp312-win_amd64.whl
+onnxruntime-directml==1.24.4

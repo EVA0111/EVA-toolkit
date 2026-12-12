@@ -1,4 +1,9 @@
-"""Where the neural models run: PyTorch or TensorRT.
+"""Where the neural models run: PyTorch, TensorRT (NVIDIA) or DirectML (any DirectX 12 GPU: AMD, Intel, NVIDIA).
+
+PyTorch runs on an NVIDIA card (CUDA build) or an AMD card (ROCm build: it answers to the same "cuda" device), else on
+the CPU. DirectML: each network is exported to ONNX once per input size (kept in ./engines) and run by ONNX Runtime's
+DirectML provider on the GPU chosen in Settings (EVA_DML_DEVICE / set_backend(..., dml_device=)); PyTorch only prepares
+the frames then (a CPU build is enough).
 
 Every model module (dvdnet, dotnet, chromanet, halonet, blocknet, clipnet, aanet) builds its PyTorch network
 as before and passes it through wrap(). With the backend set to "tensorrt" the network is exported to ONNX
@@ -19,7 +24,7 @@ import threading
 import paths  # noqa: E402  (core/paths.py: every folder in one place)
 
 ENGINE_DIR = paths.ENGINES
-BACKENDS = ("pytorch", "tensorrt")
+BACKENDS = ("pytorch", "tensorrt", "directml")
 _backend = os.environ.get("DVDRESTORE_BACKEND", "pytorch")
 _warned = set()
 _build_lock = threading.Lock()
@@ -27,6 +32,8 @@ _build_lock = threading.Lock()
 # launching engines at the same moment on different VapourSynth threads crashed TensorRT (access violation,
 # seen when Play fetched frames in parallel). The GPU still works while the next frame is prepared.
 TRT_LOCK = threading.RLock()
+# DirectML runs one thing at a time: two threads calling Run (VapourSynth worker threads of an export) crashed it (0xc0000005)
+DML_LOCK = threading.RLock()
 
 
 _RT = None
@@ -62,10 +69,17 @@ def runtime():
     return r[1]
 
 
-def set_backend(name):
-    """'pytorch' or 'tensorrt'. Takes effect for networks wrapped from now on (model caches are per backend)."""
+def set_backend(name, dml_device=None):
+    """'pytorch', 'tensorrt' or 'directml'. Takes effect for networks wrapped from now on (model caches are per backend).
+    A backend this machine cannot run becomes the best one it can (tensorrt -> directml / pytorch, directml -> pytorch)."""
     global _backend
     _backend = name if name in BACKENDS else "pytorch"
+    if dml_device is not None and str(dml_device) != "":
+        os.environ["EVA_DML_DEVICE"] = str(int(dml_device))
+    if _backend == "tensorrt" and not tensorrt_available():       # AMD with ROCm: PyTorch is on the GPU; else DirectML when it is there
+        _backend = "pytorch" if gpu_vendor() == "amd" or not directml_available() else "directml"
+    if _backend == "directml" and not directml_available():
+        _backend = "pytorch"
     if _backend == "tensorrt":
         warmup()
 
@@ -83,6 +97,86 @@ def tensorrt_available():
         return False
 
 
+def device():
+    """where PyTorch works: the GPU (NVIDIA CUDA or AMD ROCm build), else the CPU"""
+    import torch
+    try:
+        if torch.cuda.is_available():
+            return torch.device("cuda")
+    except Exception:                                    # noqa: BLE001
+        pass
+    return torch.device("cpu")
+
+
+def gpu_vendor():
+    """'nvidia' (CUDA PyTorch), 'amd' (ROCm PyTorch) or '' (no GPU PyTorch)"""
+    try:
+        import torch
+        if not torch.cuda.is_available():
+            return ""
+        return "amd" if getattr(torch.version, "hip", None) else "nvidia"
+    except Exception:                                    # noqa: BLE001
+        return ""
+
+
+def directml_available():
+    try:
+        import onnxruntime as ort
+        return "DmlExecutionProvider" in ort.get_available_providers()
+    except Exception:                                    # noqa: BLE001
+        return False
+
+
+def dml_device():
+    try:
+        return int(os.environ.get("EVA_DML_DEVICE", "0") or 0)
+    except ValueError:
+        return 0
+
+
+def dml_adapters():
+    """the DirectX 12 adapters in the order DirectML numbers them: [{id, name, vendor, mb}] (software renderers left out)"""
+    import ctypes
+    from ctypes import wintypes
+    out = []
+    try:
+        class LUID(ctypes.Structure):
+            _fields_ = [("Low", wintypes.DWORD), ("High", wintypes.LONG)]
+
+        class DESC1(ctypes.Structure):
+            _fields_ = [("Description", wintypes.WCHAR * 128), ("VendorId", wintypes.UINT), ("DeviceId", wintypes.UINT),
+                        ("SubSysId", wintypes.UINT), ("Revision", wintypes.UINT), ("DedicatedVideoMemory", ctypes.c_size_t),
+                        ("DedicatedSystemMemory", ctypes.c_size_t), ("SharedSystemMemory", ctypes.c_size_t),
+                        ("AdapterLuid", LUID), ("Flags", wintypes.UINT)]
+
+        class GUID(ctypes.Structure):
+            _fields_ = [("a", wintypes.DWORD), ("b", wintypes.WORD), ("c", wintypes.WORD), ("d", ctypes.c_ubyte * 8)]
+        iid = GUID(0x770aae78, 0xf26f, 0x4dba, (ctypes.c_ubyte * 8)(0xa8, 0x29, 0x25, 0x3c, 0x83, 0xd1, 0xb3, 0x87))  # IDXGIFactory1
+        fac = ctypes.c_void_p()
+        if ctypes.windll.dxgi.CreateDXGIFactory1(ctypes.byref(iid), ctypes.byref(fac)) != 0:
+            return out
+
+        def vcall(obj, idx, *types):
+            vt = ctypes.cast(ctypes.cast(obj, ctypes.POINTER(ctypes.c_void_p))[0], ctypes.POINTER(ctypes.c_void_p))
+            return ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, *types)(vt[idx])
+        i = 0
+        while True:
+            ad = ctypes.c_void_p()
+            if vcall(fac, 12, wintypes.UINT, ctypes.POINTER(ctypes.c_void_p))(fac, i, ctypes.byref(ad)) != 0:  # EnumAdapters1
+                break
+            d = DESC1()
+            vcall(ad, 10, ctypes.POINTER(DESC1))(ad, ctypes.byref(d))                                        # GetDesc1
+            vcall(ad, 2)(ad)                                                                                 # Release
+            if not d.Flags & 2 and d.VendorId != 0x1414:                                                     # software renderers (Microsoft Basic Render)
+                out.append({"id": i, "name": d.Description, "vendor": {0x10DE: "nvidia", 0x1002: "amd", 0x8086: "intel"}.get(d.VendorId, ""),
+                            "mb": int(d.DedicatedVideoMemory // (1 << 20))})
+            i += 1
+        vcall(fac, 2)(fac)
+    except Exception:                                    # noqa: BLE001
+        pass
+    return out
+
+
 def _note(key, msg):
     if key not in _warned:
         _warned.add(key)
@@ -95,6 +189,12 @@ _wrapped = {}
 def wrap(name, net, weights, level=3, workspace=0):
     """net: the PyTorch module, already on its device and in its precision. Returns something callable
     like the module: the module itself (PyTorch) or a TensorRT runner. Cheap to call for every frame."""
+    if _backend == "directml":
+        key = ("dml", name, id(net))
+        w = _wrapped.get(key)
+        if w is None:
+            w = _wrapped[key] = DMLNet(name, net, weights)
+        return w
     if _backend != "tensorrt":
         return net
     key = (name, id(net))
@@ -288,6 +388,77 @@ class TRTNet:
             ctx.execute_async_v3(stream.cuda_stream)
             stream.synchronize()
         return res[0] if len(res) == 1 else tuple(res)
+
+
+class DMLNet:
+    """a PyTorch network run by ONNX Runtime + DirectML: exported to ONNX once per input size (engines\\<name>_<weights>_<shape>.dml.onnx),
+    inputs and outputs pass through the CPU (DirectML has no PyTorch tensors). Anything that fails runs the network on PyTorch."""
+
+    def __init__(self, name, net, weights):
+        self.name, self.net = name, net
+        self.tag = _weights_tag(weights) if weights and os.path.isfile(weights) else "x"
+        self.sessions = {}
+        self.failed = False
+
+    def __getattr__(self, k):
+        return getattr(self.__dict__["net"], k)
+
+    def _session(self, args):
+        import torch
+        key = tuple((tuple(a.shape), str(a.dtype).replace("torch.", "")) for a in args)
+        if key in self.sessions:
+            return self.sessions[key]
+        while len(self.sessions) >= MAX_ENGINES:
+            self.sessions.pop(next(iter(self.sessions)))
+        shp = "_".join("x".join(map(str, s)) + d for s, d in key)
+        path = os.path.join(ENGINE_DIR, f"{self.name}_{self.tag}_{shp}.dml.onnx")
+        with _build_lock:
+            if not (os.path.isfile(path) and os.path.getsize(path) > 512):
+                os.makedirs(ENGINE_DIR, exist_ok=True)
+                with torch.no_grad():
+                    outs = self.net(*args)
+                n_out = len(outs) if isinstance(outs, (tuple, list)) else 1
+                print(f"DirectML: preparing {self.name} for {'x'.join(map(str, args[0].shape[-2:]))} (once per frame size)...",
+                      file=sys.stderr, flush=True)
+                tmp = f"{path}.{os.getpid()}.part"
+                torch.onnx.export(self.net, tuple(args), tmp, opset_version=18, dynamo=False,
+                                  input_names=[f"in{i}" for i in range(len(args))], output_names=[f"out{i}" for i in range(n_out)])
+                try:
+                    os.replace(tmp, path)
+                except OSError:
+                    if not os.path.exists(path):
+                        raise
+            with DML_LOCK:
+                s = dml_session(path)
+        self.sessions[key] = s
+        return s
+
+    def __call__(self, *args):
+        import torch
+        if self.failed:
+            return self.net(*args)
+        try:
+            s = self._session(args)
+            feed = {f"in{i}": a.detach().contiguous().cpu().numpy() for i, a in enumerate(args)}
+            with DML_LOCK:
+                res = s.run(None, feed)
+        except Exception as e:                           # noqa: BLE001
+            self.failed = True
+            _note("dml-" + self.name, f"DirectML could not run {self.name} ({str(e)[:300]}); running it on PyTorch")
+            return self.net(*args)
+        dev = args[0].device
+        res = [torch.from_numpy(r).to(dev) for r in res]
+        return res[0] if len(res) == 1 else tuple(res)
+
+
+def dml_session(path):
+    """an ONNX Runtime session on the DirectML GPU chosen in Settings (DirectML wants no memory patterns, one run at a time)"""
+    import onnxruntime as ort
+    so = ort.SessionOptions()
+    so.enable_mem_pattern = False
+    so.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+    so.log_severity_level = 3
+    return ort.InferenceSession(path, so, providers=[("DmlExecutionProvider", {"device_id": dml_device()}), "CPUExecutionProvider"])
 
 
 _TRT_LOGGER = None

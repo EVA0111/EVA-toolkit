@@ -248,7 +248,7 @@ function createWindow() {
   win = new BrowserWindow({
     width: Math.min(1600, wa.width), height: Math.min(960, wa.height),
     minWidth: Math.min(1100, wa.width), minHeight: Math.min(680, wa.height),
-    backgroundColor: "#15171c", icon: ICON, title: "EVA toolkit v0.45 alpha", autoHideMenuBar: true,
+    backgroundColor: "#15171c", icon: ICON, title: `EVA toolkit ${niceVersion()}`, autoHideMenuBar: true,
     // no Windows title bar: the app's own top bar is the title bar (drag it to move the window), Windows draws its
     // minimise / maximise / close buttons on it in the app's colours
     titleBarStyle: "hidden", titleBarOverlay: { color: "#12151b", symbolColor: "#c9ced8", height: 42 },
@@ -305,11 +305,15 @@ let depsWin = null;
 let depsJob = null;                                            // the running install (cancel signal)
 let started = false;
 
+// package.json version -> the text shown in titles (major.minor + the tag): the ONE place a version is typed is app/package.json
+const niceVersion = () => { const m = String(app.getVersion()).match(/^(\d+)\.(\d+)(?:\.\d+)?(?:-(.+))?$/); return m ? `v${m[1]}.${m[2]}${m[3] ? " " + m[3] : ""}` : "v" + app.getVersion(); };
+ipcMain.handle("app-version", () => ({ version: app.getVersion(), nice: niceVersion() }));
+
 function openDeps(firstRun) {
   if (depsWin) { depsWin.focus(); return; }
   depsWin = new BrowserWindow({
     width: 760, height: 640, minWidth: 620, minHeight: 520, parent: firstRun ? undefined : (win || undefined),
-    backgroundColor: "#15171c", icon: ICON, title: "EVA toolkit v0.45 alpha - Dependencies", autoHideMenuBar: true,
+    backgroundColor: "#15171c", icon: ICON, title: `EVA toolkit ${niceVersion()} - Dependencies`, autoHideMenuBar: true,
     webPreferences: { preload: path.join(__dirname, "preload.js"), contextIsolation: true, nodeIntegration: false },
   });
   depsWin.loadFile(path.join(__dirname, "renderer", "deps.html"), { query: { first: firstRun ? "1" : "0" } });
@@ -321,7 +325,7 @@ function openDeps(firstRun) {
 }
 
 const sendDeps = (msg) => { if (depsWin) depsWin.webContents.send("deps-event", msg); };
-ipcMain.handle("deps-check", () => ({ ...deps.check(APP_DIR), portable: PORTABLE }));
+ipcMain.handle("deps-check", (_e, gpu) => ({ ...deps.check(APP_DIR, gpu), portable: PORTABLE }));
 ipcMain.handle("deps-install", async (_e, opts) => {
   if (depsJob) return { error: "already installing" };
   depsJob = { cancelled: false };

@@ -21,12 +21,13 @@ contextBridge.exposeInMainWorld("api", {
   keepAwake: (on) => ipcRenderer.invoke("keep-awake", !!on),
   powerAction: (what) => ipcRenderer.invoke("power-action", what),
   openGithub: () => ipcRenderer.invoke("open-github"),
+  appVersion: () => ipcRenderer.invoke("app-version"),     // { version, nice }: package.json is the only place the version is typed
   isDir: (p) => ipcRenderer.invoke("is-dir", p),
   saveText: (name, text, filters) => ipcRenderer.invoke("save-text", name, text, filters),
   openText: (filters) => ipcRenderer.invoke("open-text", filters),
   pathForFile: (f) => webUtils.getPathForFile(f),          // drag & drop
   // Dependencies window
-  depsCheck: () => ipcRenderer.invoke("deps-check"),
+  depsCheck: (gpu) => ipcRenderer.invoke("deps-check", gpu),
   depsInstall: (opts) => ipcRenderer.invoke("deps-install", opts),
   depsCancel: () => ipcRenderer.invoke("deps-cancel"),
   depsFolder: () => ipcRenderer.invoke("deps-folder"),

@@ -11,7 +11,19 @@ function gb(n) {
   return n >= 1e9 ? (n / 1e9).toFixed(1) + " GB" : Math.max(1, Math.round(n / 1e6)) + " MB";
 }
 
+function renderGpu() {
+  const sel = $("gpuSel");
+  if (!sel.options.length) for (const [k, v] of Object.entries(state.gpuKinds || {})) { const o = document.createElement("option"); o.value = k; o.textContent = v; sel.appendChild(o); }
+  sel.value = state.gpu;
+  sel.disabled = busy;
+  const names = (state.gpus || []).map((g) => g.name).join(", ");
+  $("gpuFound").textContent = (names ? "Found: " + names + ". " : "") +
+    (state.gpu !== state.gpuSuggested ? "Suggested for this PC: " + (state.gpuKinds || {})[state.gpuSuggested] + ". " : "") +
+    ({ rocm: "Needs the AMD graphics driver 26.2.2 or newer.", directml: "Runs on any DirectX 12 GPU; slower than TensorRT on NVIDIA. DUAL models need NVIDIA." }[state.gpu] || "");
+}
+
 function render() {
+  renderGpu();
   const list = $("list");
   list.innerHTML = "";
   for (const c of state.list) {
@@ -84,12 +96,15 @@ window.api.onDeps((m) => {
   }
 });
 
+window.api.appVersion().then((v) => { $("appVer").textContent = v.nice; document.title = `EVA toolkit ${v.nice} - Dependencies`; }).catch(() => {});
+
 async function refresh() {
-  state = await window.api.depsCheck();
+  state = await window.api.depsCheck($("gpuSel").value || null);
   render();
 }
 
 $("optView").addEventListener("change", render);
+$("gpuSel").addEventListener("change", refresh);
 $("optAvs").addEventListener("change", render);
 $("btnFolder").addEventListener("click", () => window.api.depsFolder());
 $("btnCancel").addEventListener("click", () => window.api.depsCancel());
@@ -97,11 +112,11 @@ $("btnStart").addEventListener("click", () => window.api.depsStart());
 $("btnInstall").addEventListener("click", async () => {
   busy = true;
   $("msg").className = "msg"; $("msg").textContent = "";
-  $("btnInstall").disabled = true; $("btnCancel").style.display = "";
+  $("btnInstall").disabled = true; $("btnCancel").style.display = ""; $("gpuSel").disabled = true;
   for (const c of state.list) {
     if (c.state !== "ok" && (c.required || ($("optView").checked && c.id === "vsview") || ($("optAvs").checked && c.id === "avisynth"))) setBadge($("c_" + c.id), "waiting");
   }
-  const r = await window.api.depsInstall({ vsview: $("optView").checked, avisynth: $("optAvs").checked });
+  const r = await window.api.depsInstall({ vsview: $("optView").checked, avisynth: $("optAvs").checked, gpu: $("gpuSel").value });
   busy = false;
   $("btnCancel").style.display = "none";
   if (r.error) {

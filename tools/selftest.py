@@ -48,9 +48,36 @@ def main():
         return f
     for name in ("numpy", "vapoursynth", "torch", "PIL", "scipy"):
         check(f"import {name}", imp(name))
-    check("CUDA GPU", lambda: (mods["torch"].cuda.get_device_name(0) if mods["torch"].cuda.is_available()
-                               else (_ for _ in ()).throw(RuntimeError("no CUDA GPU - neural stages will be very slow"))))
-    check("TensorRT (optional)", imp("tensorrt"))
+    def gpu():                                            # NVIDIA (CUDA), AMD (ROCm PyTorch) or any DirectX 12 GPU (DirectML)
+        t = mods["torch"]
+        if t.cuda.is_available():
+            return t.cuda.get_device_name(0) + (f" (AMD ROCm {t.version.hip})" if getattr(t.version, "hip", None) else "")
+        import nnbackend
+        if nnbackend.directml_available():
+            ad = nnbackend.dml_adapters()
+            return "DirectML: " + (", ".join(a["name"] for a in ad) or "yes")
+        raise RuntimeError("no GPU (CUDA, ROCm or DirectML) - neural stages will be very slow")
+    check("GPU", gpu)
+    if mods["torch"].cuda.is_available() and not getattr(mods["torch"].version, "hip", None):
+        check("TensorRT (optional)", imp("tensorrt"))             # NVIDIA only: an AMD / Intel setup has no TensorRT
+    def version_strings():                               # the version is typed ONCE (app\package.json): a number left in a page or window title goes stale
+        import json
+        import re
+        want = json.load(open(os.path.join(ROOT, "app", "package.json"), encoding="utf-8"))["version"]
+        pat = re.compile(r"(?<![\w./-])v?0\.\d{2}(?:\.\d+)?[ -]alpha\b", re.I)
+        bad = []
+        for sub, exts in (("app", (".js", ".html", ".css")), ("tools", (".cs", ".py")), ("core", (".txt",))):
+            for root, dirs, files in os.walk(os.path.join(ROOT, sub)):
+                dirs[:] = [d for d in dirs if d not in ("node_modules", "__pycache__")]
+                for f in files:
+                    if f.endswith(exts) and f != "package-lock.json":
+                        for i, line in enumerate(open(os.path.join(root, f), encoding="utf-8", errors="replace"), 1):
+                            if pat.search(line) and "usage" not in line.lower() and "--version" not in line:
+                                bad.append(f"{os.path.relpath(os.path.join(root, f), ROOT)}:{i}")
+        if bad:
+            raise RuntimeError(f"a version number is typed in {', '.join(bad[:6])} - only app\\package.json ({want}) may have it")
+        return want
+    check("version typed only in package.json", version_strings)
     import runner
     for t in ("ffmpeg", "ffprobe", "vspipe", "mkvmerge"):
         check(f"tool {t}", lambda t=t: runner.TOOLS[t] or (_ for _ in ()).throw(FileNotFoundError(t + " not found")))

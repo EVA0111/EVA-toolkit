@@ -224,6 +224,7 @@ def make_job(st, k):
         "enc_keyint": int(st.get("enc_keyint") or 0), "enc_extra": st.get("enc_extra", ""),
         "audio_codec": st.get("audio_codec", "copy"), "audio_bitrate": int(st.get("audio_bitrate") or 192),
         "backend": st.get("backend", "tensorrt"),
+        "dml_device": st.get("dml_device", ""),
         "sharp": dict(st.get("sharp") or {}),
         "stage_order": [s for s in (st.get("stage_order") or ["colour", "size"]) if s != "upscale"],
         "work": str(work_root(st, src) / f".work_{name}"), "output": str(out_dir / (f"{name}.png" if info.get("image") else f"{name}.mkv")),
@@ -734,9 +735,22 @@ def env_info():
             info["tensorrt_version"] = tensorrt.__version__
         except Exception:                               # noqa: BLE001
             info["tensorrt"] = False
+    try:                                                # AMD (ROCm PyTorch) / DirectML (ONNX Runtime): the other ways to the GPU
+        import nnbackend
+        info["vendor"] = nnbackend.gpu_vendor()
+        info["rocm"] = info["vendor"] == "amd"
+        info["directml"] = nnbackend.directml_available()
+        info["dml_adapters"] = nnbackend.dml_adapters()
+        if info["rocm"]:
+            import torch
+            info["hip_version"] = getattr(torch.version, "hip", "") or ""
+    except Exception:                                   # noqa: BLE001
+        info.setdefault("directml", False)
+        info.setdefault("dml_adapters", [])
     eng = Path(paths.ENGINES)
-    info["engines"] = len(list(eng.glob("*.engine"))) if eng.is_dir() else 0
-    info["engines_mb"] = round(sum(f.stat().st_size for f in eng.glob("*.engine")) / 1e6) if eng.is_dir() else 0
+    files = [f for pat in ("*.engine", "*.dml.onnx") for f in eng.glob(pat)] if eng.is_dir() else []   # TensorRT engines + DirectML models
+    info["engines"] = len(files)
+    info["engines_mb"] = round(sum(f.stat().st_size for f in files) / 1e6)
     return info
 
 
@@ -1481,10 +1495,11 @@ def m_build_ai_engine(p, rid):
 
     def fn(r):
         import nnbackend
-        log(f"Building the TensorRT engine for {os.path.basename(p['model'])} ({p.get('w')}x{p.get('h')}) - once, up to a few minutes...")
+        what = {"directml": "DirectML model", "pytorch": "model"}.get(p.get("backend") or "tensorrt", "TensorRT engine")
+        log(f"Building the {what} for {os.path.basename(p['model'])} ({p.get('w')}x{p.get('h')}) - once, up to a few minutes...")
         nnbackend.BUILD_HOOK[0] = lambda ev: (emit(ev), not r.cancelled)[1]          # progress to the window; Stop ends the build
         try:
-            out = blocks.build_ai_engine(p["model"], p.get("engine"), p.get("w") or 720, p.get("h") or 480, p.get("backend"))
+            out = blocks.build_ai_engine(p["model"], p.get("engine"), p.get("w") or 720, p.get("h") or 480, p.get("backend"), p.get("dml_device"))
         finally:
             nnbackend.BUILD_HOOK[0] = None
         name = os.path.basename(p["model"])

@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline'">
-<title>EVA toolkit v0.43 alpha - Dependencies</title>
+<title>EVA toolkit - Dependencies</title>
 <link rel="stylesheet" href="styles.css">
 <style>
   body { overflow: auto; user-select: text; }
@@ -30,6 +30,9 @@
   .bar.indet > div { width: 30%; animation: slide 1.2s linear infinite; }
   @keyframes slide { from { margin-left: -30%; } to { margin-left: 100%; } }
   .detail { font-size: 11px; color: var(--faint); margin-top: 4px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-height: 0; }
+  .gpu-row { display: flex; align-items: center; gap: 10px; margin: 0 0 4px; font-size: 13px; }
+  .gpu-row select { flex: 1; max-width: 420px; }
+  .gpu-found { font-size: 12px; color: var(--muted); margin: 0 0 12px; }
   .opt { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); }
   .msg { border-radius: var(--r); padding: 10px 12px; font-size: 12px; white-space: pre-wrap; display: none; }
   .msg.err { display: block; background: #2a1517; border: 1px solid var(--danger); color: #f3b2ac; }
@@ -45,11 +48,13 @@
   <div class="head">
     <span class="logo"></span>
     <div>
-      <h1>EVA toolkit<i>v0.43 alpha</i></h1>
+      <h1>EVA toolkit<i id="appVer"></i></h1>
       <p id="lead">Checking what is installed…</p>
     </div>
   </div>
 
+  <div class="gpu-row"><label for="gpuSel">Graphics card</label><select id="gpuSel"></select></div>
+  <div class="gpu-found" id="gpuFound"></div>
   <div class="list" id="list"></div>
 
   <label class="opt"><input type="checkbox" id="optView"> Also install vsview (optional preview window, about 700 MB)</label>

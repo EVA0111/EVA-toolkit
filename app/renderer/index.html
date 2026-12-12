@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'">
-<title>EVA toolkit v0.45 alpha</title>
+<title>EVA toolkit</title>
 <link rel="stylesheet" href="styles.css">
 <link rel="stylesheet" href="workspace.css">
 </head>
@@ -11,7 +11,7 @@
 <!-- Workspace: top bar | Media + Presets | viewer | Inspector (Filtering / Colour / Deliver) | dock (Timeline, Queue, Script, Log) -->
 <div class="app ws" id="app">
   <header class="topbar">
-    <div class="brand"><span class="logo"></span><b>EVA toolkit</b><i class="ver">v0.45 alpha</i></div>
+    <div class="brand"><span class="logo"></span><b>EVA toolkit</b><i class="ver" id="appVer"></i></div>
     <nav class="menus" id="menus">
       <div class="menu"><button class="mbtn">File</button><div class="mlist">
         <button data-click="btnOpenFile">Open file…<kbd>Ctrl+O</kbd></button>
@@ -31,7 +31,7 @@
         <hr><button data-cmd="reload">Reload window<kbd>Ctrl+R</kbd></button><button data-cmd="autosave">Auto-save settings<kbd id="autosaveMark">on</kbd></button>
         <button data-cmd="autosave-clear">Forget the saved settings of this source</button><button data-cmd="engine-restart">Restart the engine</button></div></div>
       <div class="menu"><button class="mbtn">Help</button><div class="mlist">
-        <button data-cmd="report">Report a problem…</button><button data-cmd="open-logs">Open the logs folder</button><button id="btnReport">Full diagnostic report (about a minute)…</button><button id="btnDeps">Dependencies…</button>
+        <button data-cmd="report">Report a problem…</button><button data-cmd="open-logs">Open the logs folder</button><button id="btnReport">Full diagnostic report (about a minute)…</button>
         <button data-click="btnSettings">Settings…</button><hr><button id="btnGithub">EVA toolkit on GitHub ↗</button></div></div>
     </nav>
     <div class="pages" id="pageTabs">
@@ -691,11 +691,18 @@
     <div class="group">
       <div class="group-head"><h3>Neural models</h3></div>
       <div class="field"><label>Run on</label>
-        <div class="seg" data-bind="backend"><button data-v="pytorch">PyTorch</button><button data-v="tensorrt">TensorRT</button></div></div>
+        <div class="seg" data-bind="backend"><button data-v="pytorch">PyTorch</button><button data-v="tensorrt">TensorRT</button><button data-v="directml" title="ONNX Runtime + DirectML: AMD, Intel or NVIDIA (any DirectX 12 GPU)">DirectML</button></div></div>
+      <div class="field hidden" id="dmlField"><label title="The GPU DirectML runs the models on">DirectML GPU</label>
+        <select id="dmlDevice"></select></div>
       <div class="field"><label title="AI halo removal and AI colour bleed fix: RepairNet does both in one pass (about twice as fast, keeps ink lines and small whites); off = the separate HaloNet and ChromaNet">Halo and bleed cleaner</label>
         <div class="seg" data-bind="repairnet"><button data-v="on">RepairNet (one pass)</button><button data-v="off">HaloNet + ChromaNet</button></div></div>
       <div id="backendNote" class="note"></div>
       <div id="envInfo" class="env"></div>
+    </div>
+    <div class="group">
+      <div class="group-head"><h3>Dependencies</h3></div>
+      <div class="auto-row"><span id="depsStatus" class="muted">Checking…</span><span class="push"></span><button id="btnDeps">Open Dependencies…</button></div>
+      <div class="note">What EVA toolkit needs next to the app (Python, PyTorch / DirectML, ffmpeg, MKVToolNix, vsview, AviSynth+): what is installed, the graphics card the packages are for, and the installer. Everything goes into <code>runtime\</code>.</div>
     </div>
     <div class="group">
       <div class="group-head"><h3>Temporary files</h3></div>
@@ -714,7 +721,10 @@
     <div class="group">
       <div class="group-head"><h3>About the two</h3></div>
       <p class="lead small"><b>PyTorch</b> runs the models directly: starts at once, works on any CUDA card and on the CPU.</p>
-      <p class="lead small"><b>TensorRT</b> compiles each model for your GPU the first time it meets a frame size (5–25 s per model, kept in
+      <p class="lead small"><b>DirectML</b> runs the models on any DirectX 12 GPU (AMD, Intel, NVIDIA) through ONNX Runtime: each model is
+        converted once per frame size (kept in <code>engines\</code>). For AMD and Intel cards; on NVIDIA, TensorRT is much faster. On an AMD card with
+        AMD's PyTorch (ROCm: Radeon RX 7000 / 9000), <b>PyTorch</b> runs on the AMD GPU too.</p>
+      <p class="lead small"><b>TensorRT</b> (NVIDIA only) compiles each model for your GPU the first time it meets a frame size (5–25 s per model, kept in
         <code>engines\</code> for next time). Same picture to within 1 level; measured on a RTX 5070 Ti: the full clean-up
         chain 7.9 → 15.9 fps, dots + rainbows model 13 → 30 fps. If a model cannot be compiled it runs on PyTorch.</p>
     </div>

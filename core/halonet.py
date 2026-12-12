@@ -18,6 +18,7 @@ core = vs.core
 MODEL = paths.model("halonet.pt")
 _NET = None
 PAD = 32
+HIDE_BORDERS = os.environ.get("DVDRESTORE_HALO_HIDE", "0") != "0"
 _LOCK = threading.Lock()
 
 
@@ -107,9 +108,9 @@ def _borders(y, maxw=24):
 # darkening is kept where height < DIM[0] and fades to none at DIM[1] (teeth, eye whites, sparkles stay).
 GUARD = os.environ.get("DVDRESTORE_HALO_GUARD", "1") != "0"      # 0 = the model's raw output (benchmarks)
 LIFT = (12 / 255, 35 / 255)
-DIM = (20 / 255, 50 / 255)
+DIM = (60 / 255, 120 / 255)
 GUARD_R = 2               # closing 5x5: ink lines on SD are 1-4 px wide
-GUARD_RH = 4              # opening 9x9: a rim (1-3 px) lies against a wide fill and is removed by it; teeth, pupils'
+GUARD_RH = 3              # opening 9x9: a rim (1-3 px) lies against a wide fill and is removed by it; teeth, pupils'
                           # glints and small whites up to ~8 px stand out against dark on all sides and are kept
 
 
@@ -158,10 +159,11 @@ def halonet(clip, strength=1.0):
             l, r, tp, bt = _borders(t0[0, 0])
             t = t0.clone()
             H, W = t.shape[-2:]
-            if l: t[..., :l] = t[..., l:l + 1]
-            if r: t[..., W - r:] = t[..., W - r - 1:W - r]
-            if tp: t[..., :tp, :] = t[..., tp:tp + 1, :]
-            if bt: t[..., H - bt:, :] = t[..., H - bt - 1:H - bt, :]
+            if HIDE_BORDERS:       # v3 only; v4 was trained with black borders, so it sees them (halo beside the frame edge)
+                if l: t[..., :l] = t[..., l:l + 1]
+                if r: t[..., W - r:] = t[..., W - r - 1:W - r]
+                if tp: t[..., :tp, :] = t[..., tp:tp + 1, :]
+                if bt: t[..., H - bt:, :] = t[..., H - bt - 1:H - bt, :]
             t = t.clamp(0, 1)
             # The network was trained on the inside of patches only: within its view (29 px) of the frame
             # border its own zero padding looks like a huge edge and it drew stripes there. Mirror the

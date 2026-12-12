@@ -572,17 +572,22 @@ _TRTOnnx._check = _fp16_check
 
 
 class _ORT:
-    def __init__(self, path):
+    def __init__(self, path, dml=False):
         import onnxruntime as ort
-        so = ort.SessionOptions()
-        self.s = ort.InferenceSession(path, so, providers=["CUDAExecutionProvider", "CPUExecutionProvider"])
+        self.dml = dml
+        if dml:                                          # DirectML (AMD / Intel / any DirectX 12 GPU): the GPU chosen in Settings
+            self.s = nnbackend.dml_session(path)
+        else:
+            so = ort.SessionOptions()
+            self.s = ort.InferenceSession(path, so, providers=["CUDAExecutionProvider", "CPUExecutionProvider"])
         self.i = self.s.get_inputs()[0]
         self.fp16 = "float16" in self.i.type
 
     def __call__(self, x):
         import torch
         a = x.float().cpu().numpy().astype(np.float16 if self.fp16 else np.float32)
-        o = self.s.run(None, {self.i.name: a})[0]
+        with (nnbackend.DML_LOCK if self.dml else threading.RLock()):
+            o = self.s.run(None, {self.i.name: a})[0]
         return torch.from_numpy(o.astype(np.float32)).to(x.device)
 
 
@@ -600,7 +605,11 @@ class _Torch:
         self.dtype = {"fp16": torch.float16, "bf16": torch.bfloat16, "fp32": torch.float32}[p]
         self.prec = p
         self.half = p == "fp16"
-        self.net = d.model.eval().cuda().to(self.dtype)
+        dev = nnbackend.device()
+        if dev.type == "cpu":                            # no GPU PyTorch (DirectML / CPU): the network is kept in float32
+            p, self.dtype = "fp32", torch.float32
+            self.prec, self.half = p, False
+        self.net = d.model.eval().to(dev).to(self.dtype)
         self.path = path
 
     def __call__(self, x):
@@ -617,7 +626,7 @@ class _Torch:
                 b = net(x.to(self.dtype)).float().clamp(0, 1)
             d = float((a - b).abs().mean()) * 255
             if d > FP16_MAX_DIFF:
-                print(f"{os.path.basename(self.path)}: the TensorRT engine differs from PyTorch by {d:.1f} levels on "
+                print(f"{os.path.basename(self.path)}: the {nnbackend.backend()} engine differs from PyTorch by {d:.1f} levels on "
                       f"average - running this model on PyTorch", file=sys.stderr, flush=True)
                 self.no_trt = True
         if getattr(self, "no_trt", False):
@@ -632,9 +641,14 @@ def _runner(path, eng=None):
         ext = os.path.splitext(path)[1].lower()
         import dualmodel
         if dualmodel.is_dual(path):
+            if not nnbackend.tensorrt_available():
+                raise RuntimeError("DUAL models run only on an NVIDIA GPU with TensorRT (their layers are CUDA kernels): "
+                                   "this PC's backend cannot run them.")
             _CACHE[key] = dualmodel.DualRunner(path, eng)
         elif ext != ".onnx":
             _CACHE[key] = _Torch(path, eng)
+        elif nnbackend.backend() == "directml" and nnbackend.directml_available():
+            _CACHE[key] = _ORT(path, dml=True)
         elif nnbackend.tensorrt_available():
             # onnxruntime's CUDA provider needs CUDA 12 libraries that a CUDA 13 PyTorch setup does not
             # have (it falls back to the CPU: 0.2 fps), so ONNX models always run on TensorRT when possible
@@ -666,9 +680,9 @@ def _probe_scale(path, w, h, eng=None, vsr=None):
     with _LOCK, torch.no_grad():
         if vsr:
             T, layout = vsr
-            o = _vsr_output(r(_vsr_input([torch.zeros(1, 3, h, w, device="cuda")] * T, layout)), T)
+            o = _vsr_output(r(_vsr_input([torch.zeros(1, 3, h, w, device=nnbackend.device())] * T, layout)), T)
         else:
-            o = r(torch.zeros(1, 3, h, w, device="cuda"))
+            o = r(torch.zeros(1, 3, h, w, device=nnbackend.device()))
     return o.shape[-1], o.shape[-2]
 
 
@@ -713,6 +727,7 @@ def run_model(rgb, path, strength=1.0, eng=None):
     # pictures, 2x AnimeJaNai UltraCompact 8.5 -> 7.5 ms/frame.
     import collections
     gpu_cache = collections.OrderedDict()
+    dev = nnbackend.device()
     local = threading.local()
 
     def host(fr):
@@ -722,7 +737,7 @@ def run_model(rgb, path, strength=1.0, eng=None):
         if key is not None and key in gpu_cache:
             gpu_cache.move_to_end(key)
             return gpu_cache[key]
-        t = torch.from_numpy(h)[None].cuda(non_blocking=False).clamp_(0, 1)
+        t = torch.from_numpy(h)[None].to(dev).clamp_(0, 1)
         t = torch.nn.functional.pad(t, (pad, pw - w - pad, pad, ph - h_ - pad), mode="reflect") if pad else t
         if key is not None:
             gpu_cache[key] = t
@@ -733,7 +748,7 @@ def run_model(rgb, path, strength=1.0, eng=None):
     def pinned(shape):
         b = getattr(local, "buf", None)
         if b is None or tuple(b.shape) != tuple(shape):
-            b = local.buf = torch.empty(shape, dtype=torch.float32, pin_memory=True)
+            b = local.buf = torch.empty(shape, dtype=torch.float32, pin_memory=dev.type == "cuda")
         return b
 
     def proc(n, f):
@@ -874,7 +889,7 @@ def apply(clip, job, models, matrix):
                     out_t = trt_temporalfix.temporalfix(rgb, strength=st, log=lambda s: print(s, file=sys.stderr, flush=True))
                 else:
                     import vs_temporalfix
-                    out_t = vs_temporalfix.model(core.std.Expr(rgb, "x 0 max 1 min"), strength=st, backend="cuda")
+                    out_t = vs_temporalfix.model(core.std.Expr(rgb, "x 0 max 1 min"), strength=st, backend=("cuda" if nnbackend.device().type == "cuda" else "cpu"))
                 rgb = core.resize.Point(out_t, format=vs.RGBS)
             continue
         if kind == "gtfix":

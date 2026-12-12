@@ -23,6 +23,7 @@ function layout(root) {
     avisynth: path.join(rt, "avisynth", "AviSynth.dll"),
     downloads: path.join(rt, "downloads"),
     req: path.join(root, "core", "requirements.txt"),
+    gpuChoice: path.join(rt, "gpu.txt"),                      // cuda / rocm / directml: which packages runtime\python has (or gets)
     reqView: path.join(root, "core", "requirements-vsview.txt"),
     stamp: path.join(rt, "python", "dvdrestore-packages.txt"),
     stampView: path.join(rt, "python", "dvdrestore-vsview.txt"),
@@ -54,12 +55,70 @@ function hashFile(p) {
 }
 function readStamp(p) { try { return fs.readFileSync(p, "utf-8").trim(); } catch { return ""; } }
 
+// ---------------------------------------------------------------- the graphics card: which PyTorch / runtime to install
+// cuda: NVIDIA (PyTorch CUDA 13 + TensorRT, requirements.txt as it is). rocm: AMD Radeon RX 7000 / 9000 with AMD's PyTorch
+// (requirements-rocm.txt). directml: any other AMD / Intel GPU (CPU PyTorch + ONNX Runtime DirectML, requirements-directml.txt).
+// The last two are requirements.txt without its NVIDIA lines plus their own file, written to runtime\eva-requirements-<kind>.txt.
+const GPU_KINDS = {
+  cuda: "NVIDIA GeForce / RTX (CUDA + TensorRT)",
+  rocm: "AMD Radeon RX 7000 / 9000 (AMD's PyTorch, ROCm)",
+  directml: "Other AMD or Intel graphics (DirectML)",
+};
+const NVIDIA_ONLY = ["torch", "torchvision", "triton-windows", "tensorrt-cu13", "tensorrt-cu13-bindings", "tensorrt-cu13-libs",
+                     "vapoursynth-mlrt-trt", "cuda-bindings", "cuda-pathfinder"];
+let _gpus = null;
+function gpus() {                                              // [{name, vendor}] of this PC's display adapters (once)
+  if (_gpus) return _gpus;
+  _gpus = [];
+  try {
+    const out = require("child_process").execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command",
+      "Get-CimInstance Win32_VideoController | ForEach-Object { $_.Name + '|' + $_.PNPDeviceID }"], { encoding: "utf-8", windowsHide: true, timeout: 15000 });
+    for (const l of out.split(/\r?\n/)) {
+      const [name, pnp] = l.split("|");
+      if (!name || !pnp) continue;
+      const v = (pnp.match(/VEN_([0-9A-F]{4})/i) || [])[1] || "";
+      _gpus.push({ name: name.trim(), vendor: { "10DE": "nvidia", "1002": "amd", "8086": "intel" }[v.toUpperCase()] || "" });
+    }
+  } catch { /* unknown: NVIDIA is assumed below */ }
+  return _gpus;
+}
+function suggestedGpu() {
+  const g = gpus();
+  if (!g.length || g.some((x) => x.vendor === "nvidia")) return "cuda";
+  // AMD's PyTorch runs on the Radeon RX 7000 / 9000 and Radeon AI PRO cards (RDNA 3 / 4), not on older ones or built-in graphics
+  if (g.some((x) => x.vendor === "amd" && /RX\s*(7\d{3}|9\d{3})|AI PRO/i.test(x.name))) return "rocm";
+  return "directml";
+}
+function gpuChoice(L) {
+  const k = readStamp(L.gpuChoice);
+  return GPU_KINDS[k] ? k : suggestedGpu();
+}
+function reqFor(L, kind) {                                     // the package list for this kind of GPU (written for rocm / directml)
+  if (kind === "cuda") return L.req;
+  const norm = (n) => n.toLowerCase().replace(/[_.]/g, "-");
+  const base = fs.readFileSync(L.req, "utf-8").split(/\r?\n/).filter((l) => {
+    const t = l.trim();
+    if (t.startsWith("--")) return false;                      // NVIDIA's / PyTorch CUDA's indexes, binary rules: the variant brings its own
+    const m = t.match(/^([A-Za-z0-9_.-]+)\s*(==|@|>=|<=|~=|$)/);
+    return !(m && NVIDIA_ONLY.includes(norm(m[1])));
+  });
+  const own = fs.readFileSync(path.join(L.root, "core", `requirements-${kind}.txt`), "utf-8");
+  const out = path.join(L.rt, `eva-requirements-${kind}.txt`);
+  fs.mkdirSync(L.rt, { recursive: true });
+  const text = `# made by the Dependencies window from core\\requirements.txt (without the NVIDIA lines) + core\\requirements-${kind}.txt\n${own}\n${base.join("\n")}\n`;
+  if (readStamp(out) !== text.trim()) fs.writeFileSync(out, text);
+  return out;
+}
+
 // state of every component: "ok", "missing" or "update" (the package list changed since it was installed)
-function check(root) {
+function check(root, pick = null) {
   const L = layout(root);
+  const gpu = pick && GPU_KINDS[pick] ? pick : gpuChoice(L);    // pick: the card picked in the window (not saved until it installs)
+  let req = L.req;
+  try { req = reqFor(L, gpu); } catch { /* the variant file is missing: the NVIDIA list */ }
   const st = {};
   st.python = fs.existsSync(L.python) ? "ok" : "missing";
-  const want = hashFile(L.req), have = readStamp(L.stamp);
+  const want = hashFile(req), have = readStamp(L.stamp);
   st.packages = st.python !== "ok" || !have ? "missing" : (have === want ? "ok" : "update");
   // the stamp names the build that was installed: an older choice (the essentials build) shows "update needed"
   const ff = COMPONENTS.find((c) => c.id === "ffmpeg");
@@ -68,9 +127,13 @@ function check(root) {
   const wantV = hashFile(L.reqView), haveV = readStamp(L.stampView);
   st.vsview = !haveV || st.python !== "ok" ? "missing" : (haveV === wantV ? "ok" : "update");
   st.avisynth = fs.existsSync(path.join(process.env.SystemRoot || "C:\\Windows", "System32", "AviSynth.dll")) || fs.existsSync(L.avisynth) ? "ok" : "missing";
-  const list = COMPONENTS.map((c) => ({ id: c.id, name: c.name, what: c.what, size: c.size, required: c.required, state: st[c.id] }));
+  const PKG = {                                                // the package row as it is for the chosen card
+    rocm: { name: "PyTorch (AMD ROCm), VapourSynth + plugins", what: "the neural networks on the AMD GPU (AMD's PyTorch, ROCm 7.2.1) and the video filters - most of the download", size: 2.8e9 },
+    directml: { name: "PyTorch, ONNX Runtime DirectML, VapourSynth + plugins", what: "the neural networks on the GPU through DirectML (AMD / Intel) and the video filters", size: 0.9e9 },
+  }[gpu] || {};
+  const list = COMPONENTS.map((c) => ({ id: c.id, name: c.name, what: c.what, size: c.size, required: c.required, state: st[c.id], ...(c.id === "packages" ? PKG : {}) }));
   const ready = list.every((c) => !c.required || c.state === "ok");
-  return { ready, list, folder: L.rt };
+  return { ready, list, folder: L.rt, gpu, gpuSuggested: suggestedGpu(), gpuKinds: GPU_KINDS, gpus: gpus() };
 }
 
 // ---------------------------------------------------------------- helpers
@@ -80,7 +143,7 @@ function download(url, dest, onProgress, signal) {
     const part = dest + ".part";
     const out = fs.createWriteStream(part);
     const req = net.request({ url, redirect: "follow" });
-    req.setHeader("User-Agent", "EVAtoolkit/0.45");
+    req.setHeader("User-Agent", "EVAtoolkit/" + require("./package.json").version.split("-")[0]);
     let got = 0, total = 0, last = 0;
     const abort = () => { try { req.abort(); } catch {} out.destroy(); reject(new Error("cancelled")); };
     if (signal) signal.onCancel = abort;
@@ -286,8 +349,9 @@ async function installMkv(L, c, ui, signal) {
 }
 
 // installs every missing / outdated component (+ vsview when asked); ui = {status, progress, log}
-async function install(root, { vsview = false, avisynth = false } = {}, ui, signal) {
+async function install(root, { vsview = false, avisynth = false, gpu = null } = {}, ui, signal) {
   const L = layout(root);
+  if (gpu && GPU_KINDS[gpu]) { fs.mkdirSync(L.rt, { recursive: true }); fs.writeFileSync(L.gpuChoice, gpu); }   // the card chosen in the window
   const st = Object.fromEntries(check(root).list.map((c) => [c.id, c.state]));
   const todo = COMPONENTS.filter((c) => st[c.id] !== "ok" && (c.required || (c.id === "vsview" && vsview) || (c.id === "avisynth" && avisynth)));
   const need = todo.reduce((a, c) => a + c.size, 0) * 1.6;      // download + unpacked
@@ -300,7 +364,7 @@ async function install(root, { vsview = false, avisynth = false } = {}, ui, sign
     const tick = setInterval(() => ui.elapsed(c.id, Math.round((Date.now() - t0) / 1000)), 1000);
     try {
       if (c.id === "python") await installPython(L, c, ui, signal);
-      else if (c.id === "packages") await installPackages(L, "packages", L.req, L.stamp, ui, signal);
+      else if (c.id === "packages") await installPackages(L, "packages", reqFor(L, gpuChoice(L)), L.stamp, ui, signal);
       else if (c.id === "ffmpeg") await installFfmpeg(L, c, ui, signal);
       else if (c.id === "mkvtoolnix") await installMkv(L, c, ui, signal);
       else if (c.id === "avisynth") await installAvisynth(L, c, ui, signal);
@@ -328,4 +392,4 @@ function syncLayout(root) {
   return { made, missing };
 }
 
-module.exports = { check, install, syncLayout, layout, COMPONENTS, download, installAvisynth, installFfmpeg, installMkv };
+module.exports = { GPU_KINDS, check, install, syncLayout, layout, COMPONENTS, download, installAvisynth, installFfmpeg, installMkv };

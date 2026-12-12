@@ -44,7 +44,8 @@ FPS_NUM, FPS_DEN = 30000, 1001
 # Tunable defaults (the GUI's Advanced dialog can override every one of these per job)
 DEFAULTS = {
     "temporal_guard": "off", # experimental (temporal_guard): measured no gain - crawl and MPEG corrections must change per frame
-    "backend": "tensorrt",  # where the neural models run: pytorch / tensorrt (nnbackend.py; engines cached in ./engines)
+    "backend": "tensorrt",  # where the neural models run: pytorch / tensorrt / directml (nnbackend.py; engines cached in ./engines)
+    "dml_device": "",       # DirectML: the GPU (DirectX adapter number, nnbackend.dml_adapters()); "" = the first
     "order": "tff",        # field order: tff / bff
     "vfr_video": "on",     # VFR: sections without a telecine field pattern stay 30p (video_sections) - off: TDecimate alone
     "cthresh": 9,          # TFM: per-pixel comb threshold (lower = more sensitive)
@@ -399,6 +400,8 @@ def repair_mode(job):
 def xtalk_stage_a(src, job):
     """Before IVTC: cancel dot crawl (luma) and rainbows (chroma). 'light' = still areas only,
     'normal'/'strong' = field-based motion-compensated, so moving objects and pans are cleaned too."""
+    if int(job.get("xtalk_pre", 1)) == 0:      # dots / rainbows only after the IVTC (stage B)
+        return src
     if _stablenet_on(job):
         return src
     cr, rb = opt(job, "crawl"), opt(job, "rainbow")
@@ -1146,7 +1149,7 @@ def _combnet_deint(src, order):
     return cn[::2]
 
 
-def comb_repair(clip, job, prop="_Combed", flagged=None, src=None):
+def comb_repair(clip, job, prop="_Combed", flagged=None, src=None, nomot_prop=None):
     """Repair of frames that are still combed after field matching (30i titles over film, orphan fields
     at cuts, bad edits). Old behaviour: the whole frame was deinterlaced - half the vertical detail gone
     and stair-steps on every line of the frame, although usually only a part of it is combed.
@@ -1162,6 +1165,12 @@ def comb_repair(clip, job, prop="_Combed", flagged=None, src=None):
             import combnet
             if combnet.available():
                 deint = _combnet_deint(src, order)
+                if int(job.get("comb_ai") or 0):
+                    # CombNet's frames are one per SOURCE frame; the decimated output frame n comes from source frame SrcN
+                    if deint.format.id != base.format.id:
+                        deint = core.resize.Point(deint, format=base.format.id)
+                    d_src, n_d = deint, deint.num_frames
+                    deint = core.std.FrameEval(base, lambda n, f: d_src[min(max(int(f.props["SrcN"]), 0), n_d - 1)], prop_src=clip)
         except Exception as e:                            # noqa: BLE001
             print(f"CombNet not usable ({e}); NNEDI3 + Bwdif repair", file=sys.stderr)
     if deint is None:
@@ -1178,6 +1187,14 @@ def comb_repair(clip, job, prop="_Combed", flagged=None, src=None):
     dif = core.std.BoxBlur(dif, hradius=4, vradius=4)         # the change over an area, not single crawl-hit pixels
     mot = core.std.Expr([dif], f"x {3.0 * sc} > {255 * sc if sc >= 1 else 1} 0 ?")
     mot = core.std.Maximum(core.std.Maximum(mot))
+    if int(job.get("comb_tight") or 0):
+        # tight motion test: the PIXEL itself (3x3 blur) must differ from the previous or the next frame by more than
+        # comb_tight levels. The area test above also marks a still hard edge that lies next to something moving (sky
+        # boundary beside sparkling water), and rebuilding it makes that one frame differ from its neighbours.
+        y3 = core.std.BoxBlur(core.std.ShufflePlanes(base, 0, vs.GRAY), hradius=1, vradius=1)
+        p3, n3 = y3[0] + y3[:-1], y3[1:] + y3[-1]
+        d3 = core.std.Expr([y3, p3, n3], "x y - abs x z - abs max")
+        mot = core.std.Maximum(core.std.Expr([d3], f"x {int(job['comb_tight']) * sc} > {255 * sc if sc >= 1 else 1} 0 ?"))
     mot = core.resize.Point(mot, format=vs.GRAY8) if mot.format.id != vs.GRAY8 else mot
     strong = core.std.Expr([comb_pixels(base, cth), mot], "x y min")
     if opt(job, "aa") == "repair":
@@ -1190,6 +1207,12 @@ def comb_repair(clip, job, prop="_Combed", flagged=None, src=None):
     if flagged is None:
         sel = lambda n, f: fixed if f.props.get(prop, 0) else base
         return core.std.FrameEval(base, sel, prop_src=clip)
+    if nomot_prop:
+        # frames whose comb teeth jumped against both neighbours (a mixed-field frame in a nearly still shot: the shift is
+        # smaller than the motion test above, so nothing would be rebuilt): every combed pixel is rebuilt, moving or not
+        fixed2 = core.std.MaskedMerge(base, deint, comb_pixels(base, cth), first_plane=True)
+        fixed2 = core.std.MaskedMerge(fixed2, vinverse(fixed2), comb_pixels(fixed2, max(4, cth // 2), grow=1), first_plane=True)
+        return core.std.FrameEval(base, lambda n, f: (fixed2 if f.props.get(nomot_prop, 0) else fixed) if flagged(f) else base, prop_src=clip)
     return core.std.FrameEval(base, lambda n, f: fixed if flagged(f) else base, prop_src=clip)
 
 
@@ -1244,7 +1267,89 @@ def is_spike(f, overlay=None):
     return v >= SPIKE_MIN and v >= SPIKE_RATIO * max(1, f.props.get("CombNb", 0))
 
 
-def comb_safety_net(clip, job):
+def _teeth(clip, thr=10, prop="PlaneStats"):
+    """per frame PlaneStatsAverage: share of pixels in a comb tooth (rows alternating up-down-up by > thr of 255 levels).
+    A thin drawn line makes one zigzag, a combed edge makes several in a row."""
+    y = core.std.ShufflePlanes(clip, 0, vs.GRAY)
+    t = thr * ((1 << y.format.bits_per_sample) / 256.0 if y.format.sample_type == vs.INTEGER else 1 / 255.0)
+    p1 = f"x x[0,-1] - {t} > x x[0,1] - {t} > x[0,2] x[0,1] - {t} > and and"
+    p2 = f"x[0,-1] x - {t} > x[0,1] x - {t} > x[0,1] x[0,2] - {t} > and and"
+    m = core.akarin.Expr([y], f"{p1} {p2} or 255 0 ?", format=vs.GRAY8)            # share of tooth pixels = average / 255
+    return core.std.PlaneStats(m, prop=prop)
+
+
+def reweave_combed(clip, src, job, flagged):                # clip carries the detection props (PlaneStatsMax, CombFine ...)
+    """A frame field matching left combed is often not a frame that has no clean version: weaving the OTHER choice of
+    fields (TFM's c / p / n) can give a whole, full-resolution, uncombed film frame - TFM picks by its own comb count and
+    misses it now and then (V2 end credits: one frame in twenty, the clean weave of the neighbouring fields is sharp).
+    For a flagged frame the three weaves of its source frame are compared by comb teeth and the cleanest replaces it,
+    only when it is clearly cleaner (under half the teeth). OFF by default (job key comb_reweave): tested on V2 credits and
+    S1 cuts it added nothing over the lower thresholds and on some frames swapped in a neighbouring film frame (wrong time). Frames not flagged are untouched. No clean one: kept, so
+    the repair after this still rebuilds it."""
+    order = _order(job)
+    tff = order == 1
+    s0 = int(job.get("start", 0))
+    f = core.std.SeparateFields(core.std.SetFieldBased(src, 2 if tff else 1), tff=tff)
+    first, second = f[0::2], f[1::2]
+    prv, nxt = second[0] + second[:-1], second[1:] + second[-1]
+    weave = lambda a, b: core.std.SetFieldBased(core.std.DoubleWeave(core.std.Interleave([a, b]), tff=tff)[::2], 0)
+    cand = [weave(first, prv), core.std.SetFieldBased(src, 0), weave(first, nxt)]      # TFMMatch 0 = p, 1 = c, 2 = n
+    cand = [core.resize.Point(c, format=clip.format.id) if c.format.id != clip.format.id else c for c in cand]
+    teeth = [_teeth(c) for c in cand]
+    n_src = src.num_frames
+
+    def sel(n, f):
+        if not flagged(f):
+            return clip
+        k = min(max(int(f.props["SrcN"]) if "SrcN" in f.props else int(f.props.get("_SrcN", s0 + n)) - s0, 0), n_src - 1)
+        cur = int(f.props.get("TFMMatch", 1))
+        t = [tc.get_frame(k).props["PlaneStatsAverage"] for tc in teeth]
+        best = min(range(3), key=lambda i: t[i])
+        if best != cur and t[best] < 0.5 * t[cur]:
+            return cand[best][k]
+        return clip
+    return core.std.FrameEval(clip, sel, prop_src=clip)
+
+
+
+def rematch(clip, src, job, thr=0.01, ratio=0.25):
+    """Every output frame: the weave field matching chose is compared with the other weaves of the same source frame
+    (TFM's p / c / n). In fast vertical pans a wrong match (fields of two film frames) is not combing to the comb
+    detectors - lines come out split / doubled instead of toothed - and a one-field repair halves the line detail.
+    If another weave has under a quarter of the comb teeth of the frame as it is (and the frame has real teeth),
+    that weave is used: the whole film frame, full resolution, same moment (it holds the same first field).
+    Job key comb_rematch (off by default)."""
+    order = _order(job)
+    tff = order == 1
+    s0 = int(job.get("start", 0))
+    f = core.std.SeparateFields(core.std.SetFieldBased(src, 2 if tff else 1), tff=tff)
+    first, second = f[0::2], f[1::2]
+    prv, nxt = second[0] + second[:-1], second[1:] + second[-1]
+    weave = lambda a, b: core.std.SetFieldBased(core.std.DoubleWeave(core.std.Interleave([a, b]), tff=tff)[::2], 0)
+    cand = [weave(first, prv), core.std.SetFieldBased(src, 0), weave(first, nxt)]
+    cand = [core.resize.Point(c, format=clip.format.id) if c.format.id != clip.format.id else c for c in cand]
+    if cand[1].width != clip.width or cand[1].height != clip.height:
+        return clip
+    teeth = [_teeth(c) for c in cand]
+    own = _teeth(clip)
+    n_src = src.num_frames
+
+    def sel(n, f):
+        if "SrcN" not in f.props:
+            return clip
+        t0 = f.props["PlaneStatsAverage"]
+        if t0 < thr:
+            return clip
+        k = min(max(int(f.props["SrcN"]) - s0, 0), n_src - 1)
+        t = [tc.get_frame(k).props["PlaneStatsAverage"] for tc in teeth]
+        best = min(range(3), key=lambda i: t[i])
+        if t[best] < ratio * t0:
+            return core.std.CopyFrameProps(cand[best][k], clip[n])
+        return clip
+    return core.std.FrameEval(clip, sel, prop_src=core.std.CopyFrameProps(clip, own, props=["PlaneStatsAverage"]))
+
+
+def comb_safety_net(clip, job, src=None):
     """Last line of defence after IVTC: combing that field matching could not fix (true interlaced
     footage, bad edits, orphan fields).
       safe   - frames whose detector max > 110 are fully deinterlaced with Bwdif (original behaviour)
@@ -1257,18 +1362,44 @@ def comb_safety_net(clip, job):
     ov = job.get("_overlay") or None
     spike = lambda f: is_spike(f, ov)
     clip = core.std.SetFieldBased(clip, 0)
+    if src is not None and int(job.get("comb_rematch") or 0) and not raw_ivtc(job):
+        clip = core.std.SetFieldBased(rematch(clip, src, job), 0)
     st = core.std.PlaneStats(_combmask(clip), plane=0)
     st = core.std.CopyFrameProps(comb_spikes(clip), st, props=["PlaneStatsMax"])
+    tooth_thr = int(job.get("comb_teeth") or 0) * 1e-5       # share of comb-tooth pixels a frame needs (and 4x its neighbours')
+    if tooth_thr:
+        tt = _teeth(clip, prop="Teeth")
+        tnb = [_shift(tt, o) for o in (-2, -1, 1, 2)]
+        tp = core.akarin.PropExpr([clip, tt] + tnb, lambda: {"TeethFr": "y.TeethAverage", "TeethNb": "z.TeethAverage a.TeethAverage max b.TeethAverage c.TeethAverage max max"})
+        tp = core.akarin.PropExpr([tp], lambda: {"TeethSpike": f"x.TeethFr {tooth_thr} >= x.TeethFr 2.5 x.TeethNb 0.00001 max * >= * 1 0 ?"})
+        st = core.std.CopyFrameProps(st, tp, props=["TeethFr", "TeethNb", "TeethSpike"])
+    if src is not None and int(job.get("comb_reweave") or 0) and mode in ("nnedi3", "strong") and opt(job, "ivtc_repair") in ("masked", "ai"):
+        # first try a cleaner weave of the source fields for the combed frames (reweave_combed), then detect again
+        lim0 = int(job.get("comb_limit") or (60 if mode == "strong" else 110))
+        fa0 = int(job.get("comb_fine_abs") or 0)
+        stc0 = core.std.CopyFrameProps(clip, st, props=["PlaneStatsMax", "CombFine", "CombNb"] + (["SrcN"] if ov else []))
+        clip = core.std.SetFieldBased(reweave_combed(stc0, src, job, lambda f: f.props["PlaneStatsMax"] > lim0 or spike(f)
+                                                     or (fa0 and f.props.get("CombFine", 0) >= fa0)), 0)
+        st = core.std.PlaneStats(_combmask(clip), plane=0)
+        st = core.std.CopyFrameProps(comb_spikes(clip), st, props=["PlaneStatsMax"])
     if mode == "safe":
         deint = core.bwdif.Bwdif(core.std.SetFieldBased(clip, 2 if order else 1), field=order)
         deint = core.std.SetFieldBased(deint, 0)
         out = core.std.FrameEval(clip, lambda n, f: deint if f.props["PlaneStatsMax"] > 110 or spike(f) else clip, prop_src=st)
         return core.std.SetFieldBased(out, 0)
     limit = 60 if mode == "strong" else 110
+    limit = int(job.get("comb_limit") or limit)           # whole-frame comb value above which a frame is repaired
+    fine_abs = int(job.get("comb_fine_abs") or 0)         # or: densest moving comb area at least this (runs of mildly combed frames)
+    if fine_abs:
+        spike = lambda f: is_spike(f, ov) or f.props.get("CombFine", 0) >= fine_abs
+    if tooth_thr:
+        spike0 = spike
+        spike = lambda f: spike0(f) or (f.props.get("TeethFr", 0) >= tooth_thr and f.props.get("TeethFr", 0) >= 2.5 * max(f.props.get("TeethNb", 0), 1e-5))
     if opt(job, "ivtc_repair") in ("masked", "ai"):
         # same detection, but only the combed areas of the frame are rebuilt
-        stc = core.std.CopyFrameProps(clip, st, props=["PlaneStatsMax", "CombFine", "CombNb"] + (["SrcN"] if ov else []))
-        out = comb_repair(stc, job, flagged=lambda f: f.props["PlaneStatsMax"] > limit or spike(f))
+        stc = core.std.CopyFrameProps(clip, st, props=["PlaneStatsMax", "CombFine", "CombNb"] + (["TeethFr", "TeethNb", "TeethSpike"] if tooth_thr else []) + (["SrcN"] if ov else []))
+        out = comb_repair(stc, job, flagged=lambda f: f.props["PlaneStatsMax"] > limit or spike(f),
+                          src=src if int(job.get("comb_ai") or 0) else None, nomot_prop="TeethSpike" if tooth_thr else None)
         if mode == "strong":
             out = vinverse(out)
         return core.std.SetFieldBased(out, 0)
@@ -1585,6 +1716,10 @@ def _scan_bad_run(path, n, reach=600):
 
 
 def _vfr_pass1(job):
+    # the neural models on the backend pass 2 uses (build): CombNet on PyTorch here and TensorRT there rebuilt a combed
+    # frame a few levels apart, and a range that starts on one failed in pass 2 (TDecimate: "crc32 in input file does
+    # not match", Armitage S1 18200-18460)
+    nnbackend.set_backend(opt(job, "backend"), opt(job, "dml_device"))
     clip = source(job)
     if _clean_decisions(job):                         # VFR pass 1 (metrics) on the crawl-free copy too
         tfm = _decision_tfm(clip, job, output=job["work"] + "/tfm.txt")
@@ -1783,8 +1918,99 @@ def _read_matches(path):
     return [m.get(i, "c") for i in range(max(m) + 1)] if m else []
 
 
+def film_runs(w, minlen=100, minpiece=20):
+    """Stretches of clear 3:2 film with real motion (scrolling credits, pans): in every 5 frames of the TFM output exactly one
+    frame is a duplicate (its TDecimate metric far below its neighbours', which move a lot). TDecimate's own hybrid logic keeps
+    some cycles there as 30p video (a held frame, then 5 frames at 33 ms = a stutter every ~1.5 s in scrolling credits);
+    they are forced to film instead (decimated, 24p timing). Returns [(first, last), ...] in TFM frame numbers."""
+    try:
+        rows = [l.split() for l in open(w + "/tdec.txt") if l[:1].isdigit()]
+        m = [float(r[1]) for r in rows]
+    except (OSError, IndexError, ValueError):
+        return []
+    n = len(m)
+    dup = [False] * n
+    for i in range(n):
+        nb = sorted(m[max(0, i - 5):i] + m[i + 1:i + 6])
+        if len(nb) > 4:
+            med = nb[len(nb) // 2]
+            dup[i] = med > 8000 and m[i] < 0.2 * med
+    cs = [0]
+    for d in dup:
+        cs.append(cs[-1] + d)
+    win = [i + 5 <= n and cs[i + 5] - cs[i] == 1 for i in range(n)]
+    runs, i = [], 0
+    while i < n:
+        if win[i]:
+            j = i
+            while j < n and win[j]:
+                j += 1
+            if j - i >= minpiece:
+                runs.append((i, min(n - 1, j + 3)))
+            i = j
+        else:
+            i += 1
+    merged = []                                          # one cycle whose duplicate split over two frames (two half-dups), or a
+    for a, b in runs:                                    # noisier duplicate, breaks the 5-frame test for a few frames only: the
+        if merged and a - merged[-1][1] <= 12:           # run goes on across it, and the length test is on the joined run
+            merged[-1] = (merged[-1][0], b)              # (Armitage S1 4:33: a 120-frame pan split 55 + 55 by one duplicate at
+        else:                                            # 0.25 of its neighbours kept two 30p bursts = two one-frame stalls)
+            merged.append((a, b))
+    return [(a, b) for a, b in merged if b - a + 1 >= minlen]
+
+
+def even_film_timing(path, tol=0.6):
+    """Even out 30p + 18p bursts in TDecimate's timecodes (mkvOut, v2). In slow or held film shots its hybrid logic sometimes
+    keeps one cycle whole (5 frames at 33 ms) and takes 2 from the next (3 frames at 55 ms): the 8 frames are the right ones
+    for 24p (both cycles together hold 8 drawings in step), only their timing judders (Armitage S2 0:39-0:42, 30-150 times
+    per disc). Any run of 33 ms and 55 ms frames whose total is exactly n frames of 24p is given 41.7 ms per frame - the
+    frames themselves, their count and the total time (sound sync) stay as they are. Returns the number of runs evened."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return 0
+    head = [l for l in lines if not l[:1].isdigit() and l.strip()]
+    try:
+        t = [float(l) for l in lines if l[:1].isdigit()]
+    except ValueError:
+        return 0
+    if len(t) < 10:
+        return 0
+    film = 1001 / 24.0                                    # ms per 24p frame
+    kind = []
+    for a, b in zip(t, t[1:]):
+        d = b - a
+        kind.append("v" if abs(d - 1001 / 30.0) < 1 else "t" if abs(d - 1001 / 18.0) < 1 else "f" if abs(d - film) < 1 else "o")
+    fixed, i, n = 0, 0, len(kind)
+    while i < n:
+        if kind[i] not in "vt":
+            i += 1
+            continue
+        done = False
+        for j in range(i + 8, min(n, i + 41) + 1):        # shortest run from i (a 5:3 mix of v and t frames) that fits 24p
+            if any(k not in "vt" for k in kind[i:j]):
+                break
+            seg = kind[i:j]
+            if "v" in seg and "t" in seg and abs((t[j] - t[i]) - (j - i) * film) < tol:
+                for k in range(i + 1, j):
+                    t[k] = t[i] + (k - i) * film
+                fixed += 1
+                i, done = j, True
+                break
+        if not done:
+            i += 1
+    if fixed:
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write("\n".join(head + [f"{x:.6f}" for x in t]) + "\n")
+        os.replace(tmp, path)
+    return fixed
+
+
 def _video_ovr(job):
-    """TDecimate override file forcing the video sections (video_sections) to stay 30p, or None."""
+    """TDecimate override file forcing the video sections (video_sections) to stay 30p and the clear film stretches (film_runs)
+    to be decimated, or None."""
     if opt(job, "vfr_video") == "off":
         return None
     w = job["work"]
@@ -1796,11 +2022,22 @@ def _video_ovr(job):
     except Exception as e:                               # noqa: BLE001
         print(f"video section check failed: {e}", file=sys.stderr)
         return None
-    if not sec:
+    fr = film_runs(w) if int(job.get("film_runs", 1)) else []
+    sec = [(a, b) for a, b in sec if not any(a < rb + 1 and b > ra for ra, rb in fr)]     # a film stretch is never video
+    if not sec and not fr:
         return None
+    lines = sorted([(a, b - 1, "v") for a, b in sec] + [(a, b, "f") for a, b in fr])
     with open(w + "/tdec_ovr.txt", "w") as f:
-        f.writelines(f"{a},{b - 1} v\n" for a, b in sec)
+        f.writelines(f"{a},{b} {k}\n" for a, b, k in lines)
     return w + "/tdec_ovr.txt"
+
+
+def _even_timing(job):
+    """timecodes.txt (written by TDecimate when the script is built) with its 30p + 18p bursts evened (even_film_timing)"""
+    if int(job.get("even_timing", 1)):
+        k = even_film_timing(job["work"] + "/timecodes.txt")
+        if k:
+            print(f"Film timing: {k} uneven 30p + 18p bursts given even 24p timing", file=sys.stderr, flush=True)
 
 
 def ivtc_vfr(clip, job):
@@ -1814,19 +2051,22 @@ def ivtc_vfr(clip, job):
         m_raw = _matched_from(m_cl, clip, job)
         dec = _tdec(m_cl, job, mode=5, hybrid=2, input=w + "/tdec.txt", tfmIn=w + "/tfm.txt",
                     mkvOut=w + "/timecodes.txt", tcfv1=0, **{**kw, **dict(job.get("ivtc_tdec_kw") or {})})
+        _even_timing(job)
         return _apply_decisions(dec, m_raw, job)
     ov = _overlay_frames(job)
-    if ov and not raw_ivtc(job):                      # combed credits / captions: their source frames are marked
+    if (ov or int(job.get("comb_reweave") or 0) or int(job.get("comb_rematch") or 0) or int(job.get("comb_ai") or 0)) and not raw_ivtc(job):   # frames know their source frame (SrcN)
         clip = core.akarin.PropExpr([clip], lambda: {"SrcN": "N"})
+    if ov and not raw_ivtc(job):                      # combed credits / captions: their source frames are marked
         job = dict(job, _overlay=ov)
         print(f"Combed video-rate overlay (credits / captions over film): {len(ov)} frames - its combing is rebuilt",
               file=sys.stderr, flush=True)
     tfm = _tfm(clip, job, input=w + "/tfm.txt")
     dec = _tdec(tfm, job, mode=5, hybrid=2, input=w + "/tdec.txt", tfmIn=w + "/tfm.txt",
                 mkvOut=w + "/timecodes.txt", tcfv1=0, **kw)
+    _even_timing(job)
     if raw_ivtc(job):
         return dec
-    return comb_safety_net(chroma_unmix(dec, clip, job), job)
+    return comb_safety_net(chroma_unmix(dec, clip, job), job, src=clip)
 
 
 # ---------------------------------------------------------------- PAL
@@ -3596,7 +3836,7 @@ def script_text(job, title=""):
         "# ---- end of episode ----",
         "job.update(EPISODE)",
         "",
-        "dr.nnbackend.set_backend(job.get('backend', 'pytorch'))   # neural models: 'pytorch' or 'tensorrt'",
+        "dr.nnbackend.set_backend(job.get('backend', 'pytorch'), job.get('dml_device'))   # neural models: 'pytorch', 'tensorrt' or 'directml'",
         "",
     ]
     if job.get("chain"):                                # Chain step: one dr.block(...) line per block, exactly the chain
@@ -3898,7 +4138,7 @@ def build(job, ivtc=True, chroma=True, clean=True):
     if job.get("chain"):                              # the Chain step: the blocks, in their order
         import blocks
         return blocks.build_chain(job, before=not clean)
-    nnbackend.set_backend(opt(job, "backend"))
+    nnbackend.set_backend(opt(job, "backend"), opt(job, "dml_device"))
     clip = source(job, clean=clean)
     if ivtc and job.get("progressive"):
         pass                                           # progressive source / image: nothing to field-match or deinterlace

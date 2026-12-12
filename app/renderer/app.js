@@ -42,7 +42,7 @@ const S = {
 };
 // Preferences: kept between sessions and for every DVD. Picture settings (PICTURE below) are not: they belong to
 // one episode of one source and start from the defaults for every new DVD.
-const SAVED = ["auto_update", "upd_later", "temp_dir", "stage_order", "backend", "repairnet", "ai_model", "ai_dirs", "ai_files", "ai_hidden", "ai_groups", "encoder", "crf", "name", "adv",
+const SAVED = ["auto_update", "upd_later", "temp_dir", "stage_order", "backend", "dml_device", "dml_auto", "repairnet", "ai_model", "ai_dirs", "ai_files", "ai_hidden", "ai_groups", "encoder", "crf", "name", "adv",
                "enc_rate", "enc_bitrate", "enc_preset", "enc_tune", "enc_depth", "enc_chroma", "enc_keyint", "enc_extra", "audio_codec", "audio_bitrate"];
 // Picture settings: Repair, Colour (with its adjustment layers), Crop & size, and what Auto measured.
 // Every episode has its own (S.epSet[k]); a new episode starts from the defaults.
@@ -185,7 +185,7 @@ function backendState(selected) {
       .map((l) => ({ start: l.start, end: l.end, on: l.on !== false && !S.trackOff[l.track || 1], opacity: l.opacity ?? 1, grade: l.grade })),
     aspect: S.aspect, aspect_custom: S.aspect_custom,
     custom_w: S.custom_w, custom_h: S.custom_h, custom_lock: S.custom_lock,
-    out_dir: S.out_dir, name: S.name, temp_dir: S.temp_dir || "", backend: S.backend, repairnet: S.repairnet, sharp: S.sharp, upscale: S.upscale,
+    out_dir: S.out_dir, name: S.name, temp_dir: S.temp_dir || "", backend: S.backend, dml_device: S.dml_device ?? "", repairnet: S.repairnet, sharp: S.sharp, upscale: S.upscale,
     // Chain mode is the Guided settings laid out as a chain: the earlier separate block chain is never sent any more
     script: S.script, cuts: S.cuts || [], chain: null, chain_view: null,
     script_line: S.script ? S.scriptLine || null : null,
@@ -1037,8 +1037,8 @@ function engineDone(save, build) {
   vsgChanged();
   if (build) {
     const [w, h] = buildSize(f.p.engine);
-    status(`Building the TensorRT engine for ${f.label} (${w}x${h}) - see the log`);
-    rpc("build_ai_engine", { model: f.p.args.model, engine: f.p.engine, w, h, backend: S.backend })
+    status(`Building the ${S.backend === "directml" ? "DirectML model" : "TensorRT engine"} for ${f.label} (${w}x${h}) - see the log`);
+    rpc("build_ai_engine", { model: f.p.args.model, engine: f.p.engine, w, h, backend: S.backend, dml_device: S.dml_device ?? "" })
       .then((r) => { if (r && r.error) { status(r.error, "err"); log(r.error, "err"); } else status(`Engine ready: ${f.label}`, "ok"); })
       .catch(() => {});
   }
@@ -1337,10 +1337,12 @@ function sync() {
     ai: "AI rebuild: for colour that was cut off before the disc or capture was made. It estimates the lost gradation from the other colour channels and the surroundings; where all three channels are flat there is nothing to go on.",
   }[S.grade.gamut] || "");
   $("wbNote").textContent = "";
-  const trt = S.backend === "tensorrt";
-  $("backendBadge").textContent = trt ? "TensorRT" : "PyTorch"; $("backendBadge").classList.toggle("trt", trt);
+  const trt = S.backend === "tensorrt", dml = S.backend === "directml";
+  $("backendBadge").textContent = trt ? "TensorRT" : dml ? "DirectML" : "PyTorch"; $("backendBadge").classList.toggle("trt", trt || dml);
   $("backendNote").textContent = trt ? "Each model is compiled for this GPU the first time it meets a frame size (5-25 s each, then cached). The status line says when it happens."
-                                     : "Models run directly in PyTorch.";
+    : dml ? "Each model is converted for DirectML the first time it meets a frame size (a few seconds, then cached). DUAL models need NVIDIA + TensorRT."
+    : S.env && S.env.rocm ? "Models run directly in PyTorch on the AMD GPU (ROCm)." : S.env && !S.env.cuda ? "Models run directly in PyTorch - on the CPU (no GPU PyTorch here: choose DirectML for the GPU)." : "Models run directly in PyTorch.";
+  if ($("dmlField")) $("dmlField").classList.toggle("hidden", !dml);
   $("exportNote").textContent = S.script ? "Export uses your edited script (Script step) for every ticked episode." : "";
   $("scriptFlag").classList.toggle("hidden", !S.script);
   $("srcShort").textContent = S.info ? basename(S.info.path) : "no source";
@@ -2853,17 +2855,37 @@ VFR analyses are made again when needed; finished videos are not touched.`)) ret
 async function openSettings() {
   $("settingsDlg").classList.remove("hidden");
   tempUi();
+  window.api.depsCheck().then((d) => {                  // Dependencies: what is installed (the installer opens from here)
+    const todo = d.list.filter((c) => c.required && c.state !== "ok");
+    $("depsStatus").textContent = todo.length ? `${todo.length} part${todo.length > 1 ? "s" : ""} missing or out of date: ${todo.map((c) => c.name.split(",")[0]).join(", ")}` : `Everything is installed - ${d.gpuKinds[d.gpu]}`;
+  }).catch(() => { $("depsStatus").textContent = ""; });
   try { S.env = await rpc("env", {}); } catch { return; }
   const e = S.env, box = $("envInfo");
   box.innerHTML = "";
   const row = (k, v) => box.append(el("span", null, k), el("b", null, v));
-  row("GPU", e.cuda ? e.gpu : "no CUDA GPU - models run on the CPU");
+  row("GPU", e.cuda ? e.gpu + (e.rocm ? ` (AMD, ROCm ${e.hip_version || ""})` : "") : "no GPU PyTorch - choose DirectML for the GPU");
+  row("DirectML", e.directml ? (e.dml_adapters || []).map((a) => a.name).join(", ") || "yes" : "not installed");
   row("PyTorch", e.torch || "not installed");
-  row("TensorRT", e.tensorrt ? e.tensorrt_version : "not installed (pip install tensorrt)");
+  row("TensorRT", e.tensorrt ? e.tensorrt_version : e.cuda && !e.rocm ? "not installed (pip install tensorrt)" : "not used (NVIDIA only)");
   row("Compiled engines", `${e.engines} (${e.engines_mb >= 1024 ? (e.engines_mb / 1024).toFixed(1) + " GB" : e.engines_mb + " MB"} on disk)`);
-  const ok = e.tensorrt && e.cuda;
+  envBackend(e);
+}
+function envBackend(e) {                               // what this PC can run: TensorRT (NVIDIA), DirectML (ONNX Runtime), PyTorch (CUDA / ROCm / CPU)
+  const ok = e.tensorrt && e.cuda && !e.rocm;
   $$('[data-bind="backend"] button[data-v="tensorrt"]')[0].disabled = !ok;
-  if (!ok && S.backend === "tensorrt") changed("backend", "pytorch");
+  $$('[data-bind="backend"] button[data-v="directml"]')[0].disabled = !e.directml;
+  const sel = $("dmlDevice");
+  sel.replaceChildren();
+  for (const a of e.dml_adapters || []) {
+    const o = el("option", null, `${a.name}${a.mb ? " · " + (a.mb >= 1024 ? (a.mb / 1024).toFixed(0) + " GB" : a.mb + " MB") : ""}`);
+    o.value = String(a.id); sel.appendChild(o);
+  }
+  const first = (e.dml_adapters || []).find((a) => a.vendor === "amd" || a.vendor === "intel") || (e.dml_adapters || [])[0];
+  if ((S.dml_device ?? "") === "" && first) S.dml_device = String(first.id);
+  sel.value = String(S.dml_device ?? ""); sel.onchange = () => changed("dml_device", sel.value);
+  if (!ok && S.backend === "tensorrt") changed("backend", e.directml && !e.rocm ? "directml" : "pytorch");
+  if (S.backend === "directml" && !e.directml) changed("backend", "pytorch");
+  if (!S.dml_auto && !e.cuda && e.directml && S.backend !== "directml") { S.dml_auto = true; changed("backend", "directml"); }   // AMD / Intel without GPU PyTorch: the GPU, once
 }
 
 // ---------------------------------------------------------------- Colour step: sliders, wheels, curves, scopes
@@ -4456,6 +4478,7 @@ function initUpdates() {
 
 async function init() {
   bind();
+  window.api.appVersion().then((v) => { $("appVer").textContent = v.nice; document.title = `EVA toolkit ${v.nice}`; }).catch(() => {});   // package.json is the only place the version is typed
   let hello;
   for (let i = 0; i < 50; i++) {                       // backend may still be starting
     try { hello = await rpc("hello", {}); break; } catch { await new Promise((r) => setTimeout(r, 200)); }
@@ -4466,6 +4489,7 @@ async function init() {
   for (const k of SAVED) if (hello.settings && k in hello.settings) S[k] = hello.settings[k];
   if (!S.opts.ai_model.some((o) => o[0] === S.ai_model)) S.ai_model = "precise";   // UniNet / StableNet were removed from the menu
   buildControls(); buildAdvanced(); initColourUi(); initTempUi(); initWorkspace(); goto("source"); sync();
+  rpc("env", {}).then((e) => { S.env = e; envBackend(e); sync(); }).catch(() => {});   // TensorRT / DirectML / ROCm: the backends this PC can run
 
   initUpdates();
   if (hello.missing.length) { log("Missing tools: " + hello.missing.join(", "), "err"); status("Missing tools: " + hello.missing.join(", "), "err"); }

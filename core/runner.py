@@ -1070,7 +1070,7 @@ class JobRunner:
             rc_vs, rc_ff = vs_p.wait(), ff.wait()
         if rc_vs != 0 or rc_ff != 0:
             self._check()
-            raise RuntimeError("Encoding failed: " + ff_log.read_text(encoding="utf-8", errors="replace")[-500:])
+            raise RuntimeError(f"Encoding failed (vspipe exit {rc_vs:#x}, ffmpeg exit {rc_ff}): " + ff_log.read_text(encoding="utf-8", errors="replace")[-500:])
         self._check()
 
         # 3. audio

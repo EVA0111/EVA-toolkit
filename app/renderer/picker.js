@@ -467,7 +467,7 @@ async function pickEngineChosen(f, e2, doBuild, refresh, force) {     // the eng
   refresh();
   status(`Building the engine of ${f.name} (${w}x${h}) - see the bar in the library`);
   try {
-    const r = await rpc("build_ai_engine", { model: f.path, engine: e2, w, h, backend: S.backend });
+    const r = await rpc("build_ai_engine", { model: f.path, engine: e2, w, h, backend: S.backend, dml_device: S.dml_device ?? "" });
     if (r && r.error) { status(r.error, "err"); log(r.error, "err"); }
     else { status(r && r.note ? `${f.name}: ${r.note}` : `Engine ready: ${f.name}`, "ok"); if (r && r.note) log(r.note); }
   } catch { /* logged */ }
