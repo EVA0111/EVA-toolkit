@@ -87,5 +87,5 @@ the audio and picture sync checks.
 
 * **Help → Report a problem** writes a small zip (the log, your settings, a screenshot) you can attach to an issue.
   Look inside before you share it: it can contain frames of your video.
-* **Settings (⚙)** has the TensorRT / PyTorch choice, the temp folder and the update check.
+* **Settings (⚙)** has the engine choice (TensorRT, PyTorch, or DirectML for AMD and Intel cards), **Dependencies** (install or repair the components, pick your graphics card), the temp folder and the update check.
 * More in the [wiki](https://github.com/EVA0111/EVA-toolkit/wiki).
