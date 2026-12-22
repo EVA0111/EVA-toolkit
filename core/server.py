@@ -87,7 +87,7 @@ OPTIONS = {
                     ["frame", "Whole frame (old behaviour)"]],
     "deblend": [["off", "Off"], ["ai", "AI - rebuild the picture of that moment (smooth pans)"],
                 ["dup", "Replace by the nearer clean frame (can stutter on pans)"], ["interp", "Replace by a motion-interpolated frame"]],
-    "aa": [["off", "Off"], ["repair", "AI - rebuilt / deinterlaced areas only"], ["all", "AI - whole picture"]],
+    "aa": [["off", "Off"], ["repair", "AI - rebuilt / deinterlaced areas only"], ["all", "AI - whole picture"], ["sloped", "Thin sloped lines only (beads / stair-steps on bars, wires)"]],
     "gamut": [["off", "Off"], ["compress", "Compress (colour stored beyond the screen range)"],
               ["ai", "AI rebuild (colour already clipped flat)"]],
     "backends": [["pytorch", "PyTorch"], ["tensorrt", "TensorRT"]],
@@ -109,8 +109,8 @@ OPTIONS = {
                   ["deint25", "Interlaced -> 25p"]],
     "ai_model": [["precise", "Precise single-frame - dots + rainbows"], ["temporal", "Precise temporal (5 frames) - dots + rainbows"],
                  ["off", "Off - classic filters only"]],
-    "comb": [["nnedi3", "NNEDI3 repair (recommended)"], ["safe", "Bwdif repair (softer)"],
-             ["strong", "Strong: more sensitive + Vinverse"], ["off", "Off"]],
+    "comb": [["nnedi3", "NNEDI3 repair (recommended)"], ["thorough", "Thorough - finds faint combing too (cut frames, pans, credits)"],
+             ["safe", "Bwdif repair (softer)"], ["strong", "Strong: more sensitive + Vinverse"], ["off", "Off"]],
     "stab": [["off", "Off"], ["ustab", "Universal - steadies every kind of shot (fades, cuts, flashes, zooms, credits) without dragging the picture"], ["plus", "Steady plus - Steady chain + motion-aware still lock (steadiest; best for cartoons)"], ["chain", "Steady chain - MC + fine detail + still smoothing + still lock (best for grainy film)"], ["ttemp", "TTempSmooth (best for crawl / flicker)"], ["gtfix", "Temporal fix (guided, line wobble / shimmer)"], ["tfix_ai", "TemporalFix AI (TensorRT, line wobble)"],
              ["tfix_classic", "TemporalFix classic (CPU)"], ["mc", "MC degrain (motion-compensated)"]],
     "stab_levels": [["light", "Light"], ["normal", "Normal"], ["strong", "Strong"]],
@@ -151,6 +151,29 @@ def source_dar(st):
     return v or st["info"]["dar"]
 
 
+def _same_file(a, b):
+    try:
+        return os.path.normcase(os.path.realpath(a)) == os.path.normcase(os.path.realpath(b))
+    except OSError:
+        return False
+
+
+def episode_name(st, k, stem):
+    """file name (no extension) of episode k. A pattern without {n} gives every episode the same name - they were written
+    over each other: those get their number added."""
+    def one(i):
+        try:
+            n = stem if len(st["episodes"]) == 1 else (st.get("name") or "Episode_{n:02d}").format(n=i + 1, name=stem)
+        except (KeyError, IndexError, ValueError, AttributeError):
+            n = f"{stem}_{i + 1:02d}"
+        n = "".join("_" if ch in '<>:"/\\|?*' or ord(ch) < 32 else ch for ch in n).rstrip(" .")   # Windows drops a trailing dot / space
+        return n or f"Episode_{i + 1:02d}"
+    name = one(k)
+    if any(one(i).lower() == name.lower() for i in range(len(st["episodes"])) if i != k):
+        name += f"_{k + 1:02d}"
+    return name
+
+
 def make_job(st, k):
     # every episode can have its own picture settings (Repair, Colour, Crop & size)
     per = (st.get("per_episode") or {}).get(str(k)) or (st.get("per_episode") or {}).get(k)
@@ -175,12 +198,12 @@ def make_job(st, k):
         w, h, anam = 0, 0, True
     src = Path(info["path"])
     out_dir = Path(st.get("out_dir") or src.parent / "restored")
-    stem = src.stem
-    try:
-        name = stem if len(st["episodes"]) == 1 else (st.get("name") or "Episode_{n:02d}").format(n=k + 1, name=stem)
-    except (KeyError, IndexError, ValueError):
-        name = f"{stem}_{k + 1:02d}"
-    name = "".join("_" if ch in '<>:"/\\|?*' else ch for ch in name) or f"Episode_{k + 1:02d}"
+    name = episode_name(st, k, src.stem)
+    out_name = name
+    ext = ".png" if info.get("image") else ".mkv"
+    if _same_file(out_dir / (out_name + ext), src):     # never onto the source itself (a picture was overwritten)
+        out_name = name + "_restored"
+    out_name = (st.get("out_names") or {}).get(str(k)) or out_name      # "Keep both" in the check before the export
     adv = {}
     for key, v in (st.get("adv") or {}).items():
         v = str(v).strip()
@@ -211,6 +234,16 @@ def make_job(st, k):
         **{k: float(st.get(k, d)) for k, d in (("uni_crawl", 1), ("uni_rainbow", 1), ("uni_mpeg", 1), ("uni_halo", 1),
                                                ("uni_chroma", 1), ("uni_grain", 0), ("uni_detail", 1))},
         "tfix_strength": float(st.get("tfix_strength", 2.0)),
+        # from the Armitage laserdisc restoration (core/ldtools.py)
+        "chroma_steady": st.get("chroma_steady", "off"), "shimmer": st.get("shimmer", "off"),
+        "grain_clean": st.get("grain_clean", "off"), "credit_text": st.get("credit_text", "off"),
+        "field_align": st.get("field_align", "off"), "dropout_fix": st.get("dropout_fix", "off"), "comb_small": st.get("comb_small", "off"),
+        "overlay_ranges": [[max(a, int(r[0])), min(b - 1, int(r[1]))] for r in st.get("overlay_ranges") or []
+                           if isinstance(r, (list, tuple)) and len(r) == 2 and int(r[1]) >= a and int(r[0]) < b and int(r[1]) >= int(r[0])],
+        "replace_frames": [[int(r[0]), 1 if int(r[1]) > 0 else -1] for r in st.get("replace_frames") or []
+                           if isinstance(r, (list, tuple)) and len(r) == 2 and a <= int(r[0]) < b],
+        "credit_rolls": [[max(a, int(r[0])), min(b - 1, int(r[1]))] for r in st.get("credit_rolls") or []
+                         if isinstance(r, (list, tuple)) and len(r) == 2 and int(r[1]) >= a and int(r[0]) < b and int(r[1]) > int(r[0])],
         "chroma": {"shift_x": float(st.get("sx", 0)), "shift_y": float(st.get("sy", 0)), "warp": int(st.get("warp", 7)),
                    "method": method, "strength": strength, "neutral": bool(st.get("neutral", True))},
         "crop": c, "kernel": st.get("kernel", "spline36"),
@@ -227,7 +260,7 @@ def make_job(st, k):
         "dml_device": st.get("dml_device", ""),
         "sharp": dict(st.get("sharp") or {}),
         "stage_order": [s for s in (st.get("stage_order") or ["colour", "size"]) if s != "upscale"],
-        "work": str(work_root(st, src) / f".work_{name}"), "output": str(out_dir / (f"{name}.png" if info.get("image") else f"{name}.mkv")),
+        "work": str(work_root(st, src) / f".work_{name}"), "output": str(out_dir / (out_name + ext)),
         "image": bool(info.get("image")),
         "src_w": info.get("width"), "src_h": info.get("height"), "progressive24": bool(info.get("progressive24")) and progressive_choice(st, info),
         "progressive": progressive_choice(st, info),
@@ -411,7 +444,7 @@ def _memory_keeper():
             pass
 
 
-def preview_clip(st, k, view):
+def preview_clip(st, k, view, display=True):
     """The preview chain for this state / episode / view, built once and reused (as vsview does): rebuilding
     it for every frame made Play run at 1.8 fps instead of 7-10."""
     import vsgraph
@@ -421,13 +454,13 @@ def preview_clip(st, k, view):
     job.pop("cuts", None)                              # an export matter: editing cuts must not rebuild the chain
     script = st.get("script") if view == "after" else None
     upto = st.get("script_line") if script else None
-    key = json.dumps([job, view, script, upto], sort_keys=True, default=str)
+    key = json.dumps([job, view, script, upto, display], sort_keys=True, default=str)
     with _CLIPS_LOCK:
         c = _CLIPS.pop(key, None)
         if c is not None:
             _CLIPS[key] = c                            # most recently used last: eviction drops the least used
     if c is None:
-        c = script_preview(script, job, upto, st["info"].get("frames")) if script else vsgraph.preview(job, after=(view == "after"))
+        c = script_preview(script, job, upto, st["info"].get("frames")) if script else vsgraph.preview(job, after=(view == "after"), display=display)
         with _CLIPS_LOCK:
             _CLIPS[key] = c
             while len(_CLIPS) > 6:
@@ -961,6 +994,35 @@ def m_detect(p, rid):
     TASKS.start(rid, lambda r: r.detect(kind, detect_job(p["state"], kind)))
 
 
+def model_test(st, k, p):
+    """"Test on this frame" of the model library: one frame through the model, before and after as small JPEGs of the whole picture and of its
+    middle (one screen pixel per picture pixel). The first run may build the engine: its progress goes to the library's bar."""
+    import aiupscale
+    import blocks
+    import nnbackend
+    import vapoursynth as vs
+    import vsgraph
+    core = vs.core
+    base, job, q = preview_clip(st, k, "after", display=False), make_job(st, k), p.get("p") or {}
+    n = max(0, min(base.num_frames - 1, int(p.get("frame") or 0)))
+    nnbackend.BUILD_HOOK[0] = lambda ev: (emit(ev), True)[1]
+    try:
+        out = blocks.block(base, job, "ai", q, blocks.chain_context(job))
+        after = vsgraph.to_display(out, job)
+        before = core.resize.Spline36(vsgraph.to_display(base, job), after.width, after.height)
+        w, h = min(480, after.width) // 2 * 2, min(360, after.height) // 2 * 2
+        sh = round(480 * after.height / after.width / 2) * 2
+        r = {"frame": n, "size": [out.width, out.height]}
+        for name, c in (("after", after), ("before", before)):
+            c = c[n]                                         # (once: the whole picture and the middle come from the same run)
+            r[name] = frame_image(core.resize.Bilinear(c, 480, sh).get_frame(0), "JPEG")[0]
+            r[name + "_c"] = frame_image(core.std.CropAbs(c, w, h, (after.width - w) // 2, (after.height - h) // 2).get_frame(0), "JPEG")[0]
+    finally:
+        nnbackend.BUILD_HOOK[0] = None
+    r["used"] = aiupscale.run_note(str((q.get("args") or {}).get("model") or "")).get("used")
+    return r
+
+
 def m_filter_preview(p, rid):
     """the Add window: the frame shown (After) before and after one filter, as small JPEGs. The filter runs on the
     previewed picture (YUV 4:4:4 16-bit, converted to what it needs), so temporal filters see the neighbouring frames."""
@@ -970,6 +1032,10 @@ def m_filter_preview(p, rid):
             import vapoursynth as vs
             core = vs.core
             st, k = p["state"], int(p.get("episode", 0))
+            if p["type"] == "ai":                            # a model of the library: on the picture it gets in the chain, without the other models
+                st = dict(st, size="keep", script=None, vs_groups=[dict(g, filters=[f for f in g.get("filters") or [] if f.get("type") != "ai"]) for g in st.get("vs_groups") or []])
+                emit({"id": rid, "result": model_test(st, k, p)})
+                return
             base = preview_clip(st, k, "after")
             n = max(0, min(base.num_frames - 1, int(p.get("frame") or 0)))
             job = make_job(st, k)
@@ -992,7 +1058,7 @@ def m_filter_preview(p, rid):
             emit({"id": rid, "result": {"before": small(base, n), "after": small(rgb, m), "frame": n,
                                         "size": [out.width, out.height], "format": out.format.name}})
         except Exception as e:                            # noqa: BLE001
-            emit({"id": rid, "result": {"error": f"{type(e).__name__}: {str(e)[:300]}"}})
+            emit({"id": rid, "result": {"error": str(e)[:400] if isinstance(e, (ValueError, RuntimeError)) else f"{type(e).__name__}: {str(e)[:300]}"}})
     threading.Thread(target=run, daemon=True).start()
 
 
@@ -1031,6 +1097,63 @@ def m_report(p, rid):
     job = detect_job(st, "report")
     dest = Path(job["output"]).parent
     TASKS.start(rid, lambda r: r.report(job, st, p.get("log", ""), dest))
+
+
+def m_export_check(p):
+    """before jobs go into the queue: which files they write, what is there already, and whether the drives have room.
+    taken = files the jobs waiting in the queue will write"""
+    import shutil
+    norm = lambda q: os.path.normcase(os.path.abspath(str(q)))
+    taken = {norm(q) for q in p.get("taken") or []}
+    used = set(taken)
+    rows, need, temp = [], {}, {}
+    for st in p["states"]:
+        for k in st.get("selected") or []:
+            job = make_job(st, k)
+            out = Path(job["output"])
+            row = {"name": out.name, "path": str(out), "status": "new", "alt": out.stem}
+            if norm(out) in taken:
+                row["status"] = "queued"
+            elif out.exists():
+                row.update(status="exists", mtime=out.stat().st_mtime)
+            alt, n = out, 2
+            while norm(alt) in used or alt.exists():
+                alt = out.with_name(f"{out.stem} ({n}){out.suffix}")
+                n += 1
+            row["alt"] = alt.stem
+            used.add(norm(alt))
+            rows.append(row)
+            size = _export_bytes(st, job)
+            d, t = (Path(os.path.abspath(str(x))).anchor for x in (out.parent, temp_root(st)))
+            need[d] = need.get(d, 0) + size
+            temp[t] = max(temp.get(t, 0), size)          # the encode waits in the temporary folder, one job at a time
+    drives = []
+    for d in {**need, **temp}:
+        b = need.get(d, 0) + temp.get(d, 0)
+        try:
+            free = shutil.disk_usage(d).free
+        except OSError:
+            continue
+        drives.append({"drive": d, "free": free, "need": b, "low": free < b})
+    return {"rows": rows, "drives": drives}
+
+
+def _export_bytes(st, job):
+    """a rough size of the finished file, only to warn about a nearly full drive"""
+    info = st["info"]
+    if info.get("image"):
+        return 50e6
+    frames = max(1, job["end"] - job["start"])
+    secs = frames * info["fps_den"] / max(1, info["fps_num"])
+    if st.get("encoder") in ("ffv1", "utvideo"):
+        w, h = job.get("out_w") or info["width"], job.get("out_h") or info["height"]
+        return frames * w * h * 1.3
+    if st.get("enc_rate") == "bitrate":
+        return secs * (float(st.get("enc_bitrate") or 4000) + 640) * 125
+    try:                                                 # constant quality: about the episode's share of the source file
+        return Path(info["path"]).stat().st_size * min(1.0, frames / max(1, info.get("frames") or frames))
+    except OSError:
+        return 1e9
 
 
 def m_process(p, rid):
@@ -1088,11 +1211,12 @@ def run_edited(r, job, text=None, total=None):
         log(f"--- part {i + 1} of {len(parts)}: source frames {a} - {b} ---")
         files.append(r.run(pj, script=sc(pj)))
     if len(files) == 1:
-        os.replace(files[0], out)
+        out = runner.place(files[0], out, log)
     else:
         # mkvmerge appends a file at the end of the LONGEST track before it (the sound ran 12 ms past the picture:
         # every later part came 12.7 ms late) - each part is moved back onto the end of the picture before it
-        args = [runner.TOOLS["mkvmerge"], "-q", "-o", str(out)]
+        part = out.with_name(out.stem + ".part" + out.suffix)     # an earlier export stays until the new one is complete
+        args = [runner.TOOLS["mkvmerge"], "-q", "-o", str(part)]
         pic_end, all_end = 0.0, 0.0
         for i, f in enumerate(files):
             ends = _track_ends(f)
@@ -1105,10 +1229,13 @@ def run_edited(r, job, text=None, total=None):
             off = pic_end
             pic_end = off + ends.get(0, max(ends.values(), default=0.0))
             all_end = off + max(ends.values(), default=0.0)
-        pr = subprocess.run(args, capture_output=True, text=True, encoding="utf-8", errors="replace",
-                            stdin=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-        if pr.returncode not in (0, 1) or not out.exists():
-            raise RuntimeError("Joining the parts failed (mkvmerge): " + (pr.stdout + pr.stderr)[-400:])
+        try:
+            pr = r.tool(args)
+            if pr.returncode not in (0, 1) or not part.exists():
+                raise RuntimeError("Joining the parts failed (mkvmerge): " + pr.stdout[-400:])
+            out = runner.place(part, out, log)
+        finally:
+            part.unlink(missing_ok=True)
         for f in files:
             try:
                 os.remove(f)
@@ -1299,7 +1426,10 @@ def m_script_api(p):
         out.append({"name": name, "sig": sig, "doc": doc[:400]})
     import blocks
     kinds = [{"id": k, "name": T["name"], "desc": T["desc"]} for k, T in blocks.BLOCKS.items()]
-    return {"dr": out, "blocks": kinds}
+    import eva                                           # the simple functions, for any clip (eva.halos(clip, 0.8) ...)
+    simple = [{"name": n, "sig": str(inspect.signature(getattr(eva, n))), "doc": " ".join((inspect.getdoc(getattr(eva, n)) or "").split())[:400]}
+              for n in eva.__all__ if inspect.isfunction(getattr(eva, n))]
+    return {"dr": out, "eva": simple, "blocks": kinds}
 
 
 def m_check_script(p):
@@ -1430,7 +1560,7 @@ def m_ai_engines(p):
     import blocks
     import engines
     try:
-        return engines.listing(p.get("model"), p.get("engine"), p.get("w") or 720, p.get("h") or 480, lambda path: blocks._ai_preset(path, "auto"))
+        return engines.listing(p.get("model"), p.get("engine"), p.get("w") or 720, p.get("h") or 480, blocks.ai_engine)
     except Exception as e:                                # noqa: BLE001
         return {"error": f"{type(e).__name__}: {e}"}
 
@@ -1439,7 +1569,94 @@ def m_ai_engine_status(p):
     """the model library table: for each model path, whether TensorRT engines are built (and one fits this video)"""
     import blocks
     import engines
-    return {"status": engines.status(p.get("paths") or [], p.get("w") or 720, p.get("h") or 480, lambda path: blocks._ai_preset(path, "auto"))}
+    import mixes
+    return {"names": mixes.NAMES, "status": engines.status(p.get("paths") or [], p.get("w") or 720, p.get("h") or 480, blocks.ai_engine, p.get("engines"))}
+
+
+_MODEL_SIZE = {}                                         # a video's picture size -> what is left of it when it reaches the models (cropped)
+
+
+def m_ai_options(p):
+    """the model library: the precision options of a model, with what was measured on this PC"""
+    import blocks
+    import enginetest
+    import nnbackend
+    try:
+        nnbackend.set_backend(p.get("backend") or "tensorrt", p.get("dml_device"))
+        size = (int(p.get("w") or 720), int(p.get("h") or 480))
+        return enginetest.listing(p.get("path"), p.get("engine"), *_MODEL_SIZE.get(size, size), blocks.ai_engine)
+    except Exception as e:                                # noqa: BLE001
+        return {"error": f"{type(e).__name__}: {str(e)[:200]}"}
+
+
+def _model_input(p):
+    """(the picture the models of the chain get, as RGB float; the frame shown) - (None, 0) without a video"""
+    st = p.get("state")
+    if not st or not (st.get("info") or {}):
+        return None, 0
+    import vapoursynth as vs
+    core = vs.core
+    st = dict(st, size="keep", script=None, vs_groups=[dict(g, filters=[f for f in g.get("filters") or [] if f.get("type") != "ai"]) for g in st.get("vs_groups") or []])
+    base = preview_clip(st, int(p.get("episode", 0)), "after", display=False)
+    rgb = core.resize.Bicubic(base, format=vs.RGBS, matrix_in_s="709" if base.height > 576 else "170m") if base.format.color_family == vs.YUV else core.resize.Bicubic(base, format=vs.RGBS)
+    _MODEL_SIZE[(int(p.get("w") or 720), int(p.get("h") or 480))] = (rgb.width, rgb.height)
+    return rgb, max(0, min(rgb.num_frames - 1, int(p.get("frame") or 0)))
+
+
+def _busy_frames(clip, n, want):
+    """the frame shown and others of the video with something in them (a black or flat picture shows no difference)"""
+    import vapoursynth as vs
+    N = clip.num_frames
+    if N < 8:
+        return [n]
+    luma = vs.core.std.PlaneStats(vs.core.resize.Bicubic(clip, format=vs.GRAY8, matrix_s="170m", width=160, height=120))
+    edges = vs.core.std.PlaneStats(vs.core.std.Sobel(luma))
+    cand = sorted({(n + round(N * f)) % N for f in (0.21, 0.4, 0.62, 0.83)} - {n})
+    return [n] + sorted(cand, key=lambda k: -edges.get_frame(k).props["PlaneStatsAverage"])[:want - 1]
+
+
+def m_ai_measure(p, rid):
+    """the model library's "Measure all options" (compare: the frame shown through the options that are built)"""
+    import blocks
+    import enginetest
+
+    def fn(r):
+        import nnbackend
+        name = os.path.basename(p["path"])
+        nnbackend.set_backend(p.get("backend") or "tensorrt", p.get("dml_device"))
+        say = lambda d: emit({"event": "ai_option", "path": p["path"], **d})
+        nnbackend.BUILD_HOOK[0] = lambda ev: (emit(ev), not r.cancelled)[1]
+        try:
+            clip, n = _model_input(p)
+            if p.get("compare"):
+                if clip is None:
+                    return {"error": "Open a video first."}
+                return enginetest.compare(p["path"], p.get("engine"), blocks.ai_engine, clip, n, say, lambda: r.cancelled)
+            log(f"Measuring the precision options of {name}: each engine is built once, about a minute each...")
+            out = enginetest.measure(p["path"], p.get("engine"), blocks.ai_engine, clip, _busy_frames(clip, n, enginetest.FRAMES) if clip is not None else (),
+                                     p.get("w") or 720, p.get("h") or 480, say, lambda: r.cancelled, p.get("ids"))
+        except nnbackend.BuildCancelled:
+            log("Stopped. What was measured is kept.")
+            return {"stopped": True}
+        except (ValueError, RuntimeError) as e:
+            return {"error": str(e)[:300]}
+        finally:
+            nnbackend.BUILD_HOOK[0] = None
+        for o in out["options"]:
+            log(f"  {o['name']:11} " + (o["error"] if o.get("error") else f"{o['fps']:6.1f} fps  " + (f"{o['mean']:.3f} levels off, worst 1 %: {o['worst']:.2f}" if o.get("mean") is not None else "not compared"))
+                + ("  <- suggested" if o["id"] == out.get("suggested") else "") if o.get("fps") or o.get("error") else f"  {o['name']}: not measured")
+        return out
+    TASKS.start(rid, fn)
+
+
+def m_ai_model_check(p):
+    """what one model file wants: read and tried with a small test picture, once per file (anymodel.py)"""
+    import anymodel
+    try:
+        c = anymodel.spec(p["path"])
+        return {"check": dict(c, words=anymodel.words(c))}
+    except Exception as e:                                # noqa: BLE001
+        return {"check": {"problem": "The file can't be checked.", "hint": f"{type(e).__name__}: {str(e)[:200]}", "words": "AI model"}}
 
 
 def m_ai_engine_pick(p):
@@ -1456,15 +1673,29 @@ def m_ai_model_delete(p):
         return {"error": "That is not a model file this app can delete."}
     freed = 0.0
     try:
-        lst = engines.listing(path, None, 720, 480, lambda q: blocks._ai_preset(q, "auto"))
-        r = engines.delete([e["file"] for e in lst.get("engines") or []])
+        lst = engines.listing(path, None, 720, 480, blocks.ai_engine)
+        made = [e["file"] for e in lst.get("engines") or []]
+        if (lst["model"]["info"] or {}).get("kind") == "dual":
+            import anymodel
+            import dualmodel
+            made += [e[0] for e in dualmodel.built(path, anymodel.sha(path))]
+        r = engines.delete(made)
         freed = r.get("freed_mb", 0)
     except Exception:                                     # noqa: BLE001 - the file goes even if the engines cannot be listed
+        pass
+    import anymodel
+    notes = anymodel.kept_files(path)                    # what its check and its engines left in engines\ (read before the file is gone)
+    try:
+        shas = {anymodel.sha(path)} | {anymodel.sha(f) for f in notes if f.endswith(".onnx")}
+        notes += [os.path.join(engines.ENGINE_DIR, n) for n in os.listdir(engines.ENGINE_DIR)
+                  if n.startswith("user_") and not n.endswith(".engine") and any("_" + s in n for s in shas)]      # fp16 copies, verdicts
+    except OSError:
         pass
     try:
         os.remove(path)
     except OSError as e:
         return {"error": f"Could not delete the file: {e}"}
+    anymodel.forget(notes)
     return {"deleted": os.path.basename(path), "engines_freed_mb": freed}
 
 
@@ -1500,15 +1731,19 @@ def m_build_ai_engine(p, rid):
         nnbackend.BUILD_HOOK[0] = lambda ev: (emit(ev), not r.cancelled)[1]          # progress to the window; Stop ends the build
         try:
             out = blocks.build_ai_engine(p["model"], p.get("engine"), p.get("w") or 720, p.get("h") or 480, p.get("backend"), p.get("dml_device"))
+        except nnbackend.BuildCancelled:
+            log("The build was stopped.")
+            return {"stopped": True}
         finally:
             nnbackend.BUILD_HOOK[0] = None
         name = os.path.basename(p["model"])
         if out.get("built") is False:                    # TensorRT could not make the engine: the model runs on PyTorch instead
-            prec = str(out.get("precision") or "").upper()
-            why = (f"TensorRT cannot build {prec} for this model (it fails on the upsampler's transposed convolution) - choose FP16 or FP32."
-                   if prec == "BF16" else f"TensorRT could not build the {prec} engine - see the log; try another precision.")
-            msg = f"No engine was built for {name}: {why} Until then it runs on PyTorch (slower)."
-            return {"error": msg}
+            if (p.get("backend") or "tensorrt") != "tensorrt":
+                log(f"Ready: {name} runs on {out.get('on') or 'PyTorch'}")
+                return dict(out, note=f"runs on {out.get('on') or 'PyTorch'}")
+            why = f": {out['why']}" if out.get("why") else ""
+            log(f"No TensorRT engine for {name}{why}")
+            return dict(out, note=f"TensorRT can't build this model, so it runs on {out.get('on') or 'PyTorch'}")
         log(f"Engine ready: {name} ({out['w']}x{out['h']} out)" + (f" - {out['note']}" if out.get("note") else ""))
         return out
     TASKS.start(rid, fn)
@@ -1683,6 +1918,27 @@ def m_scenes(p, rid):
     TASKS.start(rid, fn)
 
 
+def m_build_rolls(p, rid):
+    """Credit rolls (Stabilizer step): build their clean strips now, for the frames the preview shows (the export builds
+    its own when they are missing), then the preview shows the rebuilt rolls"""
+    def fn(r):
+        import vsgraph
+        job = make_job(p["state"], int(p.get("episode", 0)))
+        if job.get("mode") == "vfr" and not runner.job_is_pal(job) and runner.JobRunner.has_pass1(job):
+            job["preview_vfr"] = True
+        job.pop("cuts", None)
+        n = len(job.get("credit_rolls") or [])
+        if not n:
+            return {"error": "No credit roll is marked in this episode."}
+        log(f"Building the strip of {n} credit roll(s) - every frame of the roll is analysed, a few minutes...")
+        vsgraph.build_rolls(job)
+        with _CLIPS_LOCK:
+            _CLIPS.clear()                              # the preview chains read the new strips
+        log("Credit roll strips built: the preview shows the rebuilt rolls.")
+        return {"ok": True}
+    TASKS.start(rid, fn)
+
+
 def m_locate(p, rid):
     """Preview frame that shows a given source frame (seek to a scene)."""
     def run():
@@ -1779,18 +2035,18 @@ def m_stop_play(p):
 
 
 SYNC = {"presets": m_presets, "preset_get": m_preset_get, "preset_save": m_preset_save, "preset_delete": m_preset_delete,
-        "hello": m_hello, "save_settings": m_save_settings, "probe": m_probe, "dvd_titles": m_dvd_titles,
+        "hello": m_hello, "export_check": m_export_check, "save_settings": m_save_settings, "probe": m_probe, "dvd_titles": m_dvd_titles,
         "cancel": m_cancel, "stop_play": m_stop_play, "lut_info": m_lut_info, "vfr_auto": m_vfr_auto,
-        "temp_info": m_temp_info, "temp_clear": m_temp_clear, "script": m_script, "block_library": m_block_library, "ai_models": m_ai_models, "my_filter_add": m_my_filter_add, "my_nodes": m_my_nodes, "my_node_save": m_my_node_save, "my_node_delete": m_my_node_delete, "model_info": m_model_info, "vsview_update": m_vsview_update, "chain_default": m_chain_default, "toolbox_info": m_toolbox_info, "save_recipe": m_save_recipe, "check_script": m_check_script, "script_api": m_script_api, "make_report": m_make_report, "ai_engines": m_ai_engines, "ai_engine_pick": m_ai_engine_pick, "ai_engine_status": m_ai_engine_status, "ai_engine_delete": m_ai_engine_delete, "engines_dir": m_engines_dir, "ai_model_delete": m_ai_model_delete, "env": lambda p: env_info()}
-ASYNC = {"build_ai_engine": m_build_ai_engine, "import": m_import, "analyze": m_analyze, "autodetect": m_autodetect, "detect": m_detect, "report": m_report, "process": m_process,
+        "temp_info": m_temp_info, "temp_clear": m_temp_clear, "script": m_script, "block_library": m_block_library, "ai_models": m_ai_models, "ai_options": m_ai_options, "ai_model_check": m_ai_model_check, "my_filter_add": m_my_filter_add, "my_nodes": m_my_nodes, "my_node_save": m_my_node_save, "my_node_delete": m_my_node_delete, "model_info": m_model_info, "vsview_update": m_vsview_update, "chain_default": m_chain_default, "toolbox_info": m_toolbox_info, "save_recipe": m_save_recipe, "check_script": m_check_script, "script_api": m_script_api, "make_report": m_make_report, "ai_engines": m_ai_engines, "ai_engine_pick": m_ai_engine_pick, "ai_engine_status": m_ai_engine_status, "ai_engine_delete": m_ai_engine_delete, "engines_dir": m_engines_dir, "ai_model_delete": m_ai_model_delete, "env": lambda p: env_info()}
+ASYNC = {"build_ai_engine": m_build_ai_engine, "ai_measure": m_ai_measure, "import": m_import, "analyze": m_analyze, "autodetect": m_autodetect, "detect": m_detect, "report": m_report, "process": m_process,
          "vsview": m_vsview, "preview": m_preview, "play": m_play, "vfr_pass": m_vfr_pass, "scopes": m_scopes, "thumbs": m_thumbs, "scan_picture": m_scan_picture, "filter_preview": m_filter_preview, "media_tracks": m_media_tracks,
-         "scenes": m_scenes, "locate": m_locate, "toolbox_update": m_toolbox_update, "toolbox_install": m_toolbox_install,
+         "scenes": m_scenes, "locate": m_locate, "build_rolls": m_build_rolls, "toolbox_update": m_toolbox_update, "toolbox_install": m_toolbox_install,
          "toolbox_rescan": m_toolbox_rescan}
 
 
 # Requests that only read (the filter / model libraries, probing a file, engine status) run on their own threads: they used to be
 # answered one at a time on the reading loop, so the library waited behind a probe of a big file or an engine scan.
-THREADED = {"block_library", "ai_models", "my_nodes", "ai_engine_status", "ai_engines", "model_info", "toolbox_info", "script_api",
+THREADED = {"block_library", "ai_options", "ai_models", "ai_model_check", "my_nodes", "ai_engine_status", "ai_engines", "model_info", "toolbox_info", "script_api",
             "lut_info", "temp_info", "probe", "dvd_titles", "env", "presets", "preset_get"}
 _POOL = None
 

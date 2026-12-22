@@ -6,8 +6,11 @@ duplicated, so pans and zooms stay smooth - the old "nearer clean frame" mode re
 Every frame goes through the network; it was trained to leave clean frames, pans, fades and dissolves
 alone, and its result is only used where it really changes the picture (frame gate + soft pixel mask),
 so untouched frames stay bit-identical.
-Trained (models/deblendnet_train.py) on clean 5-frame anime / cartoon clips: blends of the frames around a
-known middle frame, blend chains, fades and dissolves.
+The network estimates how much of the frame before (a) and after (b) is mixed into every pixel and takes it out again:
+frame + a (frame - before) + b (frame - after) + a correction. To see a ghost it is given how the edges change when
+that much of a neighbour is taken out (ghosts()).
+Trained (models/deblendnet_train.py) on clean consecutive frames (live action, cartoon, anime): frames mixed with a
+neighbour, lost frames, blend chains, mixed areas and fields, fades and dissolves.
 """
 import os
 import threading
@@ -28,8 +31,18 @@ PIX_LO, PIX_HI = 1.5, 4.0  # soft pixel mask: blurred change in levels from wher
 
 
 def _build(sd):
+    import torch
     import torch.nn as nn
     import torch.nn.functional as F
+    tries = (0.15, 0.3, 0.5, 0.75, 1.0, 1.4)
+
+    def ghosts(x):                                       # the same as models/deblendnet_train.py
+        p, y, n = (x[:, i:i + 3].mean(1, True) for i in (0, 3, 6))
+        v = torch.cat([y] + [y + b * (y - s) for s in (p, n) for b in tries], 1)
+        h = F.pad((v[..., 1:] - v[..., :-1]).abs(), (0, 1))
+        u = F.pad((v[..., 2:, :] - v[..., :-2, :]).abs(), (0, 0, 0, 2))
+        e = [F.avg_pool2d(q[:, 1:] - q[:, :1], (1, 2)) for q in (h, u)]
+        return 8 * torch.cat([q[..., i::2, :] for q in e for i in (0, 1)], 1)
 
     class Block(nn.Module):
         def __init__(self, ch, d):
@@ -43,14 +56,16 @@ def _build(sd):
     class DeblendNet(nn.Module):
         def __init__(self, ch, dil=(1, 2, 4, 8, 16, 32, 16, 8, 4, 2, 1, 1)):
             super().__init__()
-            self.head = nn.Conv2d(36, ch, 3, padding=1)
+            self.head = nn.Conv2d(36 + 8 * len(tries), ch, 3, padding=1)
             self.blocks = nn.Sequential(*[Block(ch, d) for d in dil])
-            self.tail = nn.Conv2d(ch, 12, 3, padding=1)
+            self.tail = nn.Conv2d(ch, 20, 3, padding=1)
 
         def forward(self, x):
-            u = F.pixel_unshuffle(x, 2)
-            h = self.head(u.float()).to(x.dtype)
-            return x[:, 3:6] + F.pixel_shuffle(self.tail(F.relu(self.blocks(h))), 2)
+            x = x.float()                                # edges and differences need more than half precision
+            h = self.head(torch.cat([F.pixel_unshuffle(x, 2), ghosts(x)], 1)).to(self.tail.weight.dtype)
+            r = self.tail(F.relu(self.blocks(h))).float()
+            a, y = F.pixel_shuffle(r[:, 12:], 2), x[:, 3:6]        # how much of the frame before / after is mixed in
+            return y + a[:, :1] * (y - x[:, :3]) + a[:, 1:] * (y - x[:, 6:]) + F.pixel_shuffle(r[:, :12], 2)
     return DeblendNet(sd["head.weight"].shape[0])
 
 
@@ -94,7 +109,6 @@ def deblendnet(clip, matrix):
             t = torch.from_numpy(x).to(dev).clamp(0, 1)
             H, W = t.shape[-2:]
             t = torch.nn.functional.pad(t, (PAD, PAD + W % 2, PAD, PAD + H % 2), mode="reflect")
-            t = t.half() if dev.type == "cuda" else t
             o = nnbackend.wrap("deblendnet", net, MODEL)(t).float()[0, :, PAD:PAD + H, PAD:PAD + W].clamp(0, 1)
             change = float((o - t[0, 3:6, PAD:PAD + H, PAD:PAD + W].float()).abs().mean()) * 255
             o = o.cpu().numpy() if change >= FRAME_GATE else None

@@ -76,8 +76,8 @@ def set_backend(name, dml_device=None):
     _backend = name if name in BACKENDS else "pytorch"
     if dml_device is not None and str(dml_device) != "":
         os.environ["EVA_DML_DEVICE"] = str(int(dml_device))
-    if _backend == "tensorrt" and not tensorrt_available():       # AMD with ROCm: PyTorch is on the GPU; else DirectML when it is there
-        _backend = "pytorch" if gpu_vendor() == "amd" or not directml_available() else "directml"
+    if _backend == "tensorrt" and not tensorrt_available():       # PyTorch is on the GPU (NVIDIA, AMD with ROCm); else DirectML when it is there
+        _backend = "pytorch" if gpu_vendor() or not directml_available() else "directml"
     if _backend == "directml" and not directml_available():
         _backend = "pytorch"
     if _backend == "tensorrt":
@@ -128,10 +128,15 @@ def directml_available():
 
 
 def dml_device():
-    try:
-        return int(os.environ.get("EVA_DML_DEVICE", "0") or 0)
-    except ValueError:
-        return 0
+    """the GPU chosen in Settings. With GPU PyTorch nobody chooses one (DirectML is only the backup for a model TensorRT cannot build): the
+    adapter with the most memory, never the small one inside the processor"""
+    v = os.environ.get("EVA_DML_DEVICE", "")
+    if v.isdigit() and not (v == "0" and gpu_vendor()):
+        return int(v)
+    if gpu_vendor():
+        ad = dml_adapters()
+        return max(ad, key=lambda a: a["mb"])["id"] if ad else 0
+    return 0
 
 
 def dml_adapters():
@@ -186,9 +191,10 @@ def _note(key, msg):
 _wrapped = {}
 
 
-def wrap(name, net, weights, level=3, workspace=0):
+def wrap(name, net, weights, level=3, workspace=0, tf32=True, convert=None):
     """net: the PyTorch module, already on its device and in its precision. Returns something callable
-    like the module: the module itself (PyTorch) or a TensorRT runner. Cheap to call for every frame."""
+    like the module: the module itself (PyTorch) or a TensorRT runner. Cheap to call for every frame.
+    convert (TensorRT): exported .onnx file -> the bytes of the network to build instead (None: the file as it is)."""
     if _backend == "directml":
         key = ("dml", name, id(net))
         w = _wrapped.get(key)
@@ -203,7 +209,7 @@ def wrap(name, net, weights, level=3, workspace=0):
         if not tensorrt_available():
             _note("no-trt", "TensorRT is not installed or no CUDA GPU: running the models on PyTorch")
             return net
-        w = _wrapped[key] = TRTNet(name, net, weights, level, workspace)
+        w = _wrapped[key] = TRTNet(name, net, weights, level, workspace, tf32, convert)
     return w
 
 
@@ -286,8 +292,9 @@ def progress_monitor(trt, label):
 class TRTNet:
     """Callable like the module. One engine + execution context per input shape set."""
 
-    def __init__(self, name, net, weights, level=3, workspace=0):
+    def __init__(self, name, net, weights, level=3, workspace=0, tf32=True, convert=None):
         self.name, self.net, self.weights = name, net, weights
+        self.tf32, self.convert, self.error = tf32, convert, None
         self.level, self.workspace = level, workspace
         self.tag = _weights_tag(weights)
         self.engines = {}                                # shapes -> (engine, context, output specs) or None
@@ -318,7 +325,9 @@ class TRTNet:
                           input_names=[f"in{i}" for i in range(n_in)], output_names=[f"out{i}" for i in range(n_out)])
         import trtbuild
         _t0 = __import__("time").time()
-        blob = trtbuild.build(onnx_path, label=self.name, workspace_mb=self.workspace, opt_level=self.level, cache_key=f"{self.name}_{self.tag}")
+        data = self.convert(onnx_path) if self.convert else None
+        blob = trtbuild.build(onnx_path, onnx_bytes=data, label=self.name, workspace_mb=self.workspace, opt_level=self.level, tf32=self.tf32,
+                              cache_key=f"{self.name}_{self.tag}")
         save_engine(path, blob)
         try:                                              # how long it took (the model library lists it)
             import engines
@@ -374,8 +383,10 @@ class TRTNet:
         with TRT_LOCK:
             try:
                 engine, ctx, outs = self._load(args)
+            except BuildCancelled:                       # Stop: not a failed build
+                raise
             except Exception as e:                       # noqa: BLE001
-                self.failed = True
+                self.failed, self.error = True, e
                 _note("fail-" + self.name, f"TensorRT could not build {self.name} ({e}); running it on PyTorch")
                 return self.net(*args)
             args = [a.contiguous() for a in args]

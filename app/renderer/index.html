@@ -85,7 +85,7 @@
         <div class="group-head"><h3>Episodes</h3><span id="epCount" class="hint"></span></div>
         <div class="table-wrap">
           <table id="epTable">
-            <thead><tr><th title="Export this episode"><input type="checkbox" id="chkAllEp"></th><th>#</th><th>Start</th><th title="Chapter the episode starts at - type a number">Ch.</th><th>End</th><th title="Chapter the episode ends after - type a number">Ch.</th><th>Length</th></tr></thead>
+            <thead><tr><th title="Export this episode"><input type="checkbox" id="chkAllEp"></th><th>#</th><th>Start</th><th>End</th><th>Length</th></tr></thead>
             <tbody></tbody>
           </table>
         </div>
@@ -96,7 +96,7 @@
           <button id="btnDelEp">Remove</button>
           <button id="btnCopyAll" title="Every episode gets the Filtering and Colour settings of the episode shown (each can still be changed on its own afterwards)">Copy settings to all</button>
         </div>
-        <div class="note">Click a row to preview it · tick the episodes to export · type a time (h:mm:ss.sss) or a chapter number in the Ch. boxes (↑ / ↓ step through chapters).
+        <div class="note">Click a row to preview it · tick the episodes to export · type a time (h:mm:ss.sss) or the chapters it runs from and to (↑ / ↓ step through them).
           Every episode has its own Filtering and Colour settings (a new one starts from the defaults, a duplicate from the one it copies) - <b>Copy settings to all</b> gives all episodes the ones of the episode shown.</div>
       </div>
 
@@ -171,6 +171,7 @@
       <div class="ptabs"><span class="insp-title" id="inspTitle">Filtering</span><span class="push"></span>
         <button class="ghost icon" data-cmd="toggle-right" title="Hide (View menu shows it again)">⟩</button></div>
       <div class="isearch"><input id="findSetting" type="search" spellcheck="false" placeholder="Find a setting…" title="Find a setting: halo, crop, 60p, sharpen…" aria-label="Find a setting"><span class="itools"><span class="add-wrap"><button id="btnAddMenu" class="ghost" title="Add a filter, an AI model or your own code" aria-haspopup="true">+ Add ▾</button><div class="add-pop hidden"><button id="btnAddFilterTop" class="ghost" title="Add a filter: any plugin, vs-jetpack function, AI model, your own filter or code (then drag its group by ⠿ to where it should run)">+ Add a filter</button><button id="btnAddModelTop" class="ghost" title="Your AI models (.onnx): upscalers and restorers, run on the GPU">+ Add a model</button></div></span><button id="btnScriptSide" class="ghost" title="Open the script of these steps: read it, edit it, or load your own .vpy">&lt;/&gt; Script</button><button id="btnTipHelp" class="ghost" title="How Auto works, and how to run a step on part of the picture only" aria-label="Help">?</button></span></div>
+      <div id="findElse" class="find-else hidden"></div>
       <div class="pscroll" id="inspScroll">
         <section class="panel" data-panel="adjust">
       <div class="repair-top">
@@ -194,6 +195,16 @@
         <div class="field" data-key="order"><label>Field order</label>
           <div class="seg" data-bind="order"><button data-v="tff">Top first</button><button data-v="bff">Bottom first</button></div></div>
         <div class="field ntsc" data-key="comb" data-show="ai_model!field&mode!bob"><label>Combing repair</label><select data-bind="comb" data-opts="comb"></select></div>
+        <div class="field ntsc" data-key="comb_small" data-show="ai_model!field&mode!bob&comb!off"><label title="A mouth or an eye that changes while the field matching has no steady rhythm can hold one drawing in its top field and another in its bottom field: stacked lines, too small for the combing check. Those spots alone are rebuilt from one field.">Small combing</label>
+          <div class="seg" data-bind="comb_small"><button data-v="off">Off</button><button data-v="on">Repair</button></div></div>
+        <div class="field ntsc" data-key="field_align" data-show="ai_model!field&mode!bob"><label title="For captures of analog video (laserdisc, tape): every field sits slightly to the side of the other, so vertical edges show a fine zipper and clean frames are taken for combed. Both fields are moved onto one line before the combing check. Frames where something really moves between the fields are left alone. Not needed for DVDs.">Field jitter</label>
+          <div class="seg" data-bind="field_align"><button data-v="off">Off</button><button data-v="on">Align</button></div></div>
+        <div class="field ntsc" data-key="dropout_fix" data-show="ai_model!field&mode!bob"><label title="For captures of analog video (laserdisc, tape): a short bright or dark streak on one line is taken out before the combing check, which would take it for combing. Only streaks the frames before and after confirm are touched.">Analog dropouts</label>
+          <div class="seg" data-bind="dropout_fix"><button data-v="off">Off</button><button data-v="on">Clear</button></div></div>
+        <div class="field ntsc" data-key="overlay_ranges" data-show="ai_model!field&mode!bob&comb!off"><label title="Effects, sparkles or captions laid over the film at video rate are combed in most frames, often too faintly for the combing check. In a marked range the combed, moving parts of every frame are rebuilt.">Video overlays</label>
+          <span class="rf-list" id="overlayList"></span></div>
+        <div class="field" data-key="replace_frames"><label title="A broken frame (often the first frame of a shot: two poses woven together, soft or with rainbows) is replaced by the next or the previous frame. Go to the frame and press Replace (Timeline, or the X key).">Replaced frames</label>
+          <span class="rf-list" id="rfList"></span></div>
         <div class="field ntsc" data-show="ai_model!field&mode!bob"><label title="Frames field matching cannot clean (video-rate titles over film, orphan fields at cuts). Only the combed areas: the rest of the frame keeps its full detail. Whole frame: the complete frame is deinterlaced.">Unmatched frames</label><select data-bind="ivtc_repair" data-opts="ivtc_repair"></select></div>
         <div class="field ntsc" data-key="chroma_unmix" data-show="ai_model!field&mode!bob"><label title="ICP = interlaced chroma problem: the disc's colour was subsampled as if the video were progressive, so the film frames IVTC has to assemble from two source frames carry colour ghosts of the frames before and after (colour trailing moving objects). This unmixes their colour. Analyze switches it on when it finds the problem.">ICP fix</label>
           <div class="seg" data-bind="chroma_unmix"><button data-v="off">Off</button><button data-v="on">Repair</button></div></div>
@@ -257,6 +268,8 @@
           <div class="stepper" data-bind="warp" data-step="1" data-min="1" data-max="16"></div></div>
         <div class="field" data-key="neutral"><label>Clean white / black</label>
           <label class="switch"><input type="checkbox" data-bind="neutral"><span></span><em>text, eyes, outlines</em></label></div>
+        <div class="field" data-key="chroma_steady"><label title="The colour is averaged along the motion with the 3 frames before and after: colour that boils from frame to frame around outlines and in flat areas settles. Brightness is not touched; where the colour really moves the frame keeps its own. Measured on a laserdisc: colour flicker about halved.">Colour steadying</label>
+          <div class="seg" data-bind="chroma_steady"><button data-v="off">Off</button><button data-v="on">On</button></div></div>
       </div>
 
       <div class="group cs-group" data-gid="crop">
@@ -274,6 +287,14 @@
           <div class="slider" data-bind="tfix_strength" data-min="0" data-max="3" data-step="0.05" data-def="2"></div></div>
         <div class="field" data-key="stab_level" data-show="stab!off&stab!tfix_ai&ai_model!field"><label>Strength</label>
           <div class="seg" data-bind="stab_level"><button data-v="light">Light</button><button data-v="normal">Normal</button><button data-v="strong">Strong</button></div></div>
+        <div class="field" data-key="shimmer"><label title="Thin lines that shimmer in slow camera pans (the picture moves a fraction of a pixel a frame) are averaged along the move with the 3 frames before and after, only where the frames agree, so walking people are not ghosted. Pans + zooms also steadies outlines in slow zooms.">Pan shimmer</label>
+          <div class="seg" data-bind="shimmer"><button data-v="off">Off</button><button data-v="pan">Pans</button><button data-v="zoom">Pans + zooms</button></div></div>
+        <div class="field" data-key="grain_clean"><label title="Laserdisc / composite video noise has fixed patterns: every other line lighter or darker, a fine dot pattern, and rows that flicker. They are taken out of the grain only, in flat areas; the picture and film grain stay. Rows also removes the row flicker.">Video noise pattern</label>
+          <div class="seg" data-bind="grain_clean"><button data-v="off">Off</button><button data-v="pattern">Lines + dots</button><button data-v="rows">+ rows</button></div></div>
+        <div class="field" data-key="credit_text"><label title="Moving text on black (credits, captions) averaged along its motion with the 3 frames before and after: the letters stop shimmering.">Moving credits</label>
+          <div class="seg" data-bind="credit_text"><button data-v="off">Off</button><button data-v="on">Steady</button></div></div>
+        <div class="field" data-key="credit_rolls"><label title="A scrolling credit roll is rebuilt from one clean strip: every frame of the roll is lined up and averaged, then drawn back on an even path. Letter flicker about 4x lower, sharpness kept. Set the Timeline IN and OUT around the roll and press + Roll. The strip is built at the export (a few minutes) or with Build now.">Credit rolls</label>
+          <span class="rf-list" id="rollList"></span></div>
         <div class="note" data-show="ai_model=field">Built into FieldNet: after it, motion-compensated averaging, fine-detail and still-area smoothing and a long still-area lock run automatically (real Courage disc: door and rug flicker 1.1 -> 0.1, rug lettering shimmer 0.65 -> 0.03), so no separate stabilizer is needed.</div>
         <div id="stabNote" class="note" data-show="ai_model!field"></div>
       </div>
@@ -412,7 +433,7 @@
           </div>
 
           <div class="cp-scopes" data-fold="scopes" id="scopePop">
-            <div class="cp-scopes-head"><b>Scopes</b><span class="hint">frame shown, After</span><button class="link" id="btnScopesClose" title="Close the scopes">✕</button></div>
+            <div class="cp-scopes-head"><b>Scopes</b><span class="hint">frame shown, After</span><button class="link" id="btnScopesFloat">⧉</button><button class="link" id="btnScopesClose" title="Close the scopes">✕</button></div>
             <div class="seg scope-seg" id="scopeSeg"><button data-v="waveform">Waveform</button><button data-v="parade">Parade</button><button data-v="vectorscope">Vector</button><button data-v="histogram">Histogram</button></div>
             <div class="scope-box"><img id="scopeImg" alt=""><div id="scopeWait" class="scope-wait">open a source</div></div>
             <div id="scopeNote" class="note"></div>
@@ -489,6 +510,7 @@
           <span class="push"></span>
           <button id="tlxSnap" class="tog on" title="Snap to edits, the playhead, chapters, markers and layer ends (hold Shift for single frames)">Snap</button>
           <button id="tlxMarker" class="ghost" title="Add a marker at the playhead (M)">◆ Marker</button>
+          <button id="tlxReplace" class="ghost" title="Replace the frame shown by the next one: a combed, soft or rainbowed first frame of a shot (X; Shift+X: by the previous one; again: undo)">Replace frame</button>
           <button id="tlxReset" class="ghost" title="Remove every edit and cut of this episode">Clear edits</button>
           <button id="ltTrack" class="ghost" title="Add an adjustment layer track on top">+ Track</button>
           <button id="ltAdd" class="primary" title="New colour adjustment layer at the playhead (5 s, on the lowest track that is free there)">+ Colour adjustment layer</button>
@@ -514,7 +536,7 @@
           <span id="tlxZoomLab" class="mono muted"></span>
           <button id="tlxFitBtn" class="ghost" title="Show the whole episode (\\)">Fit</button>
         </div>
-        <div class="tlx-empty">Open a source: the episode, its sound and subtitles appear here.</div>
+        <div class="tlx-empty" id="tlxEmpty">Open a source: the episode, its sound and subtitles appear here.</div>
       </div>
       <div class="hidden"><input id="rngPos" type="range" min="0" max="1000" value="100"><span id="tpTime"></span><span id="tpEp"></span><div id="trimInfo"></div></div>
     </div>
@@ -596,6 +618,18 @@
     </div>
     <div class="upd-btns2"><button id="btnUpdNotes" class="link">What's new</button><span class="push"></span>
       <button id="btnUpdLater" class="ghost">Later</button><button id="btnUpdYes" class="primary">Update now</button></div>
+  </div>
+</div>
+
+<div id="expDlg" class="modal hidden">
+  <div class="dialog upd-dlg" role="dialog" aria-modal="true" aria-labelledby="expDlgTitle">
+    <header><h2 id="expDlgTitle">Check before export</h2></header>
+    <div class="upd-body">
+      <div id="expRows" class="exp-rows"></div>
+      <div id="expDrives" class="exp-rows"></div>
+    </div>
+    <div class="upd-btns2"><button id="btnExpCancel" class="ghost">Cancel</button><span class="push"></span>
+      <button id="btnExpReplace" class="ghost">Replace and start</button><button id="btnExpKeep" class="primary">Keep both</button></div>
   </div>
 </div>
 
@@ -737,6 +771,7 @@
 <script src="meters.js"></script>
 <script src="chainmode.js"></script>
 <script src="scriptmode.js"></script>
+<script src="nodes.js"></script>
 <script src="app.js"></script>
 <script src="report.js"></script>
 </body>

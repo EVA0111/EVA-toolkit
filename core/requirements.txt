@@ -22,6 +22,9 @@ cuda-bindings==13.4.3                # DUAL models: dual-convert (the dual-conve
 cuda-pathfinder==1.9.0
 onnxconverter-common==1.16.0        # your AI models (Repair -> VapourSynth filters): fp16 conversion for TensorRT
 spandrel==0.4.2                     # your AI models: .pth / .safetensors
+onnxruntime-directml==1.24.4        # your AI models: checks .onnx files, and runs the ones TensorRT can't build (all GPUs; the DirectML backend of AMD / Intel too)
+flatbuffers==26.12.11                # (onnxruntime needs it)
+msvc-runtime==14.51.36231           # Microsoft's Visual C++ runtime (msvcp140.dll ...) next to python.exe: PyTorch and the plugins fail to load on a Windows without it
 numpy==2.5.4
 scipy==1.18.1
 pillow==11.3.0

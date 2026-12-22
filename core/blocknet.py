@@ -6,6 +6,9 @@ went through a real MPEG encoder (ffmpeg mpeg2video / mpeg1video, quantiser 1.5-
 I/P/B frames, random quantiser matrices, a share as VCD 352x240). Target = the picture the encoder was
 given, grain included, so this is a de-compressor and not a denoiser. The block grid is found by the model
 itself (random patch positions and resized pictures in training), so resized captures work too.
+v3 (2026-12-22, models/blocknet3_train.py): the same network trained on with more live action and cartoon. Fine detail kept
+on a clean picture 96.9 / 95.2 / 92.7 -> 99.7 / 99.6 / 99.6 % (anime / cartoon / live action), texture kept on six real
+discs 80-90 -> 81-92 %, damage removed and block grid as before.
 """
 import os
 import threading

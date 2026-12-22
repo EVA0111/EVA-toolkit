@@ -13,14 +13,22 @@ import re
 import time
 
 import aiupscale
+import mixes
+import anymodel
 import nnbackend
 
 ENGINE_DIR = nnbackend.ENGINE_DIR
-NEW = re.compile(r"^user_(?P<stem>.+)_(?P<sha>[0-9a-f]{10})(?P<code>hc|bc|f)(?P<conv>\d*)o(?P<opt>\d)(?P<n>n?)(?P<sp>s?)(?P<til>t[123])?_(?P<shp>dyn_[\dx\-]+|[\dx]+)"
+NEW = re.compile(r"^user_(?P<stem>.+)_(?P<sha>[0-9a-f]{10})(?P<code>hc|bc|f)(?P<conv>\d*)(?P<mix>(?:m[bfx]\d+)?)o(?P<opt>\d)(?P<n>n?)(?P<sp>s?)(?P<til>t[123])?_(?P<shp>dyn_[\dx\-]+|[\dx]+)"
                  r"_trt(?P<trt>[\d.]+)_(?P<gpu>.+)\.engine$")
-OLD = re.compile(r"^user_(?P<stem>.+)_(?P<prec>fp16|bf16|fp32)_o(?P<opt>\d)_(?P<sha>[0-9a-f]{10})_(?P<shp>[\dx]+?)(?P<dt>float16|bfloat16|float32)?"
+OLD = re.compile(r"^user_(?P<stem>.+)_(?P<prec>fp16|bf16|fp32)(?P<mix>(?:m[bfx]?\d+)?)(?P<n>n?)_o(?P<opt>\d)_(?P<sha>[0-9a-f]{10})_(?P<shp>[\dx]+?)(?P<dt>float16|bfloat16|float32)?"
                  r"_trt(?P<trt>[\d.]+)_(?P<gpu>.+)\.engine$")
 CODE = {"hc": "fp16", "bc": "bf16", "f": "fp32"}
+MIX = {v: k for k, v in mixes.CODE.items()}
+
+
+def _mix(t):
+    """the mix in a file name -> (its name, made by this version of the conversion)"""
+    return MIX.get(t[:2], ""), not t or t[1 if t[1].isdigit() else 2:] == str(mixes.VERSION)
 _INFO = {}
 
 
@@ -38,25 +46,29 @@ def _env():
 
 
 def _info(path):
-    if path not in _INFO:
-        try:
-            _INFO[path] = aiupscale.info(path)
-        except Exception as e:                           # noqa: BLE001
-            _INFO[path] = {"error": f"{type(e).__name__}: {e}"}
-    return _INFO[path]
+    try:
+        key = (path, os.path.getmtime(path))             # (a file saved again under the same name is another model)
+        if key not in _INFO:
+            _INFO[key] = aiupscale.info(path)
+        return _INFO[key]
+    except Exception as e:                               # noqa: BLE001
+        return {"error": f"{type(e).__name__}: {e}"}
 
 
 def padded_shape(path, w, h, eng=None):
-    """what the model is given for a w x h picture (run_model: 16 px padding each side, multiples of 8; a fixed-size model its size)"""
+    """what the model is given for a w x h picture (aiupscale.geometry: padding, multiples, tiles; a fixed-size model its size)"""
     inf = _info(path)
-    if inf.get("error") or inf.get("vsr"):
+    if inf.get("error") or inf.get("problem"):
         return None
-    fx = inf.get("fixed") or (eng or {}).get("fixed_input")          # the model's own size, else the size typed in the command
-    if fx:
-        fw, fh = fx
-        return (1, int(inf.get("channels") or 3), int(fh), int(fw))
-    pw, ph = (int(w) + 32 + 7) // 8 * 8, (int(h) + 32 + 7) // 8 * 8
-    return (1, int(inf.get("channels") or 3), ph, pw)
+    return aiupscale.geometry(inf, int(w), int(h), eng)["shape"]
+
+
+def _built_from(path, eng=None):
+    """the file the engine is built from: the model, or its rewritten copy (anymodel.run_file)"""
+    inf = _info(path)
+    if inf.get("error") or inf.get("problem") or not _is_onnx(path):
+        return path
+    return anymodel.run_file(path, anymodel.with_choices(inf, eng))
 
 
 def _dims(s):
@@ -73,13 +85,17 @@ def parse(name):
         if shp.startswith("dyn_"):
             a, b, c = (_dims(x) for x in shp[4:].split("-"))
             dyn = {"min": a, "opt": b, "max": c}
-        return {"stem": d["stem"], "sha": d["sha"], "precision": CODE[d["code"]], "opt_level": int(d["opt"]), "tf32": d["n"] != "n", "sparse": d["sp"] == "s",
+        prec, (mix, now) = CODE[d["code"]], _mix(d["mix"])
+        now = now and d["conv"] in ({str(aiupscale.CONV_VERSION[prec])} | ({"1"} if prec == "fp32" else set()))
+        return {"stem": d["stem"], "sha": d["sha"], "precision": prec, "mix": mix, "now": now, "opt_level": int(d["opt"]), "tf32": d["n"] != "n", "sparse": d["sp"] == "s",
                 "tiling": {"t1": "fast", "t2": "moderate", "t3": "full"}.get(d["til"], "none"),
                 "shape": None if dyn else _dims(shp), "dynamic": dyn, "trt": d["trt"], "gpu": d["gpu"], "family": "onnx"}
     m = OLD.match(name)
     if m:
         d = m.groupdict()
-        return {"stem": d["stem"], "sha": d["sha"], "precision": d["prec"], "opt_level": int(d["opt"]), "tf32": True,
+        mix, now = _mix(d["mix"])
+        now = now and (d["prec"] != "bf16" or bool(d["mix"]))
+        return {"stem": d["stem"], "sha": d["sha"], "precision": d["prec"], "mix": mix, "now": now, "opt_level": int(d["opt"]), "tf32": d["n"] != "n",
                 "shape": _dims(d["shp"]), "dynamic": None, "trt": d["trt"], "gpu": d["gpu"], "family": "torch"}
     return None
 
@@ -110,6 +126,10 @@ def settings_of(parts, path):
          "shape": "dynamic" if parts["dynamic"] else "static", "frames": 0}
     if parts["precision"] == "fp32":
         e["tf32"] = parts["tf32"]
+    else:                                                # picked by hand: used as it is (only a broken picture is refused)
+        e["fast"] = True
+    if parts.get("mix"):
+        e["mix"] = parts["mix"]
     e["sparse"], e["tiling"] = bool(parts.get("sparse")), parts.get("tiling") or "none"
     e["args"] = _args_for(parts, inf.get("input_name") or "input") if parts["dynamic"] else ""
     if parts["family"] == "torch":                       # a PyTorch model: one engine per input size, no size range
@@ -132,14 +152,9 @@ def expected(path, eng, key):
         return None
     trt, gpu = _env()
     if not _is_onnx(path):                                # PyTorch model: nnbackend.TRTNet, one engine per input shape
-        prec = eng["precision"] if eng["precision"] in ("fp16", "bf16", "fp32") else "fp16"
-        dt = {"fp16": "float16", "bf16": "bfloat16", "fp32": "float32"}[prec]
-        return (f"user_{os.path.splitext(os.path.basename(path))[0][:40]}_{prec}_o{eng['opt_level']}_{aiupscale._sha(path)}_"
-                f"{'x'.join(map(str, key))}{dt}_trt{trt}_{gpu}.engine")
-    prec = eng["precision"] if eng["precision"] in ("fp16", "bf16", "fp32") else "fp16"
-    fp16 = prec != "fp32"
-    tag = aiupscale._sha(path) + {"fp16": "hc", "bf16": "bc", "fp32": "f"}[prec] + (f"{aiupscale.CONV_VERSION}" if fp16 else "") + \
-        f"o{eng['opt_level']}" + ("" if fp16 or eng["tf32"] else "n") + ("s" if eng.get("sparse") else "") +         {"fast": "t1", "moderate": "t2", "full": "t3"}.get(eng.get("tiling"), "")
+        name, dt = aiupscale.torch_engine(path, eng)
+        return f"{name}_{aiupscale._sha(path)}_{'x'.join(map(str, key))}{dt}_trt{trt}_{gpu}.engine"
+    tag = aiupscale.engine_tag(_built_from(path, eng), eng, _info(path).get("weights") or "fp32")
     prof = eng.get("profile") if eng.get("shape") == "dynamic" else None
     if _info(path).get("fixed"):
         prof = None
@@ -162,26 +177,26 @@ def write_meta(engine_path, seconds, eng, dyn_profile):
         trt, gpu = _env()
         with open(engine_path + ".json", "w", encoding="utf-8") as f:
             json.dump({"built": time.strftime("%Y-%m-%d %H:%M:%S"), "seconds": round(seconds, 1), "precision": eng.get("precision"),
-                       "opt_level": eng.get("opt_level"), "workspace": eng.get("workspace"), "tf32": eng.get("tf32"),
+                       "mix": eng.get("mix") or "", "opt_level": eng.get("opt_level"), "workspace": eng.get("workspace"), "tf32": eng.get("tf32"),
                        "sparse": bool(eng.get("sparse")), "tiling": eng.get("tiling") or "none",
                        "dynamic": [list(s) for s in dyn_profile] if dyn_profile else None, "trt": trt, "gpu": gpu}, f)
     except Exception:                                    # noqa: BLE001
         pass
 
 
-def listing(model, engine, w, h, preset_default):
-    """everything the model library shows for one model. engine: the node's engine settings or None; preset_default(path) -> the settings a
-    node without any uses."""
+def listing(model, engine, w, h, settings):
+    """everything the model library shows for one model. engine: the node's engine settings or None; settings(path, engine) -> the complete
+    ones the node uses (blocks.ai_engine)."""
     path = str(model or "").strip().strip('"')
     if not path or not os.path.isfile(path):
         return {"error": "model file not found"}
     inf = _info(path)
-    eng = aiupscale.engine_settings({"engine": engine}) if engine else preset_default(path)
+    eng = settings(path, engine)
     trt, gpu = _env()
     key = padded_shape(path, w, h, eng)
     exp = expected(path, eng, key)
     stem = os.path.splitext(os.path.basename(path))[0][:40]
-    sha = aiupscale._sha(path)
+    sha = aiupscale._sha(_built_from(path, eng))
     rows, total = [], 0
     try:
         names = sorted(os.listdir(ENGINE_DIR))
@@ -205,16 +220,19 @@ def listing(model, engine, w, h, preset_default):
             why = f"built with TensorRT {parts['trt']} (this is {trt})"
         elif parts["gpu"] != gpu:
             why = f"built for {parts['gpu'].replace('_', ' ')}"
+        elif not parts["now"]:
+            why = "made by an older version of this app"
         fits = bool(key) and ((parts["shape"] is not None and tuple(parts["shape"]) == tuple(key)) or _fits(parts, key))
         rows.append({"file": n, "mb": round(st.st_size / 1e6, 1), "built": time.strftime("%Y-%m-%d %H:%M", time.localtime(st.st_mtime)),
-                     "precision": parts["precision"], "opt_level": parts["opt_level"], "tf32": parts["tf32"],
+                     "precision": parts["precision"], "mix": parts["mix"], "option": mixes.option_of(dict(settings_of(parts, path), args="")), "opt_level": parts["opt_level"], "tf32": parts["tf32"],
                      "shape": list(parts["shape"]) if parts["shape"] else None,
                      "dynamic": {k: list(v) for k, v in parts["dynamic"].items()} if parts["dynamic"] else None,
                      "trt": parts["trt"], "gpu": parts["gpu"].replace("_", " "), "usable": not why, "why": why, "fits": fits and not why,
                      "current": n == exp, "meta": _meta(n)})
     rows.sort(key=lambda r: (not r["usable"], r["built"], r["file"]))      # a stable order: choosing an engine must not move its row
     return {"model": {"name": os.path.basename(path), "mb": round(os.path.getsize(path) / 1e6, 1), "info": inf}, "trt": trt, "gpu": gpu.replace("_", " "),
-            "settings": {k: eng[k] for k in ("precision", "opt_level", "workspace", "shape", "tf32", "type", "frames", "args")},
+            "settings": {k: eng[k] for k in ("precision", "mix", "opt_level", "workspace", "shape", "tf32", "type", "frames", "args", "range", "bgr", "big")},
+            "used": aiupscale.run_note(path).get("used"),
             "profile": [list(s) for s in eng["profile"]] if eng.get("profile") else None,
             "input": list(key) if key else None, "expected": exp, "engines": rows, "total_mb": round(total / 1e6, 1),
             "folder_mb": round(sum(os.path.getsize(os.path.join(ENGINE_DIR, n)) for n in names if os.path.isfile(os.path.join(ENGINE_DIR, n))) / 1e6)}
@@ -229,16 +247,67 @@ def pick(model, file):
     return {"engine": settings_of(parts, path)}
 
 
-def status(paths, w, h, preset_default):
-    """one line per model for the library table: {path: {"n": usable engines, "fits": one matches a w x h picture, "precision", "shape"}}"""
+def fit(path, w, h, eng):
+    """how a w x h picture goes through the model: {"in", "out", "how": whole / resize / tiles, "tile", "n"}"""
+    sp = _info(path)
+    g = aiupscale.geometry(sp, int(w), int(h), eng)
+    a, b = g["resize"] or (int(w), int(h))
+    s = sp.get("scale") or 1
+    r = {"in": [int(w), int(h)], "out": [round(a * s), round(b * s)] if sp.get("scale") else None, "how": "resize" if g["resize"] else "whole", "tile": None, "n": 1}
+    t = g["tile"]
+    if not t:                                            # tiles because of the memory, found when it ran
+        n = (aiupscale.run_note(path).get("tiles") or {}).get(f"{g['pw']}x{g['ph']}|{eng['precision']}")
+        t = n and n["tile"]
+        r["memory"] = bool(t)
+    if t:
+        r.update(how="tiles", tile=list(t), n=len(aiupscale.tile_starts(g["pw"], t[0])) * len(aiupscale.tile_starts(g["ph"], t[1])))
+    elif g["resize"]:
+        r["tile"] = list(g["resize"])
+    return r
+
+
+def _dual_status(path, w, h, eng):
+    """a DUAL model's line: its engines are dual-convert's, one per picture size (dualmodel.py)"""
+    import dualmodel
+    if path.lower().endswith(".engine"):
+        return {"n": 1, "fits": True, "current": True}
+    trt, gpu = _env()
+    g = aiupscale.geometry(_info(path), int(w), int(h), eng)
+    size = tuple(g["tile"] or (g["pw"], g["ph"]))
+    form = "routing-na" if str(eng.get("dual_routing") or "") == "routing-na" else "standard"
+    ok = [e for e in dualmodel.built(path, anymodel.sha(path), form) if (e[3], e[4]) == (trt, gpu)]
+    fits = any((e[1], e[2]) == size for e in ok)
+    return {"n": len(ok), "fits": fits, "current": fits}
+
+
+def status(paths, w, h, settings, chosen=None):
+    """one line per model for the library table: {path: {"n": usable engines, "fits": the one these settings use for a w x h picture is built, "precision", "shape"}}"""
     out = {}
     for p in paths or []:
         try:
-            r = listing(p, None, w, h, preset_default)
+            c = anymodel.kept(p)
+            if c is None:                                 # not checked yet: the window asks for the check first (reading every file here would block it)
+                out[p] = {"n": 0, "fits": False, "pending": True}
+                continue
+            if c.get("problem"):
+                out[p] = {"n": 0, "fits": False}
+                continue
+            e = (chosen or {}).get(p)
+            if c.get("kind") == "dual":
+                eng = settings(p, e)
+                out[p] = dict(_dual_status(p, w, h, eng), used=aiupscale.run_note(p).get("used"), fit=fit(p, w, h, eng), precision=None, shape=None, dynamic=False)
+                continue
+            if not mixes.option_of(e):                    # nothing chosen: the engine that is really used, which may not be the FP16 one
+                import enginetest
+                a = enginetest.auto(p, e, w, h, settings)
+                e = e if a in ("fast", "bf16") else {**(e or {}), **mixes.SETTINGS[a]}
+            r = listing(p, e, w, h, settings)
             ok = [e for e in r.get("engines") or [] if e.get("usable")]
-            fit = [e for e in ok if e.get("fits")]
-            best = (fit or ok or [None])[0]
-            out[p] = {"n": len(ok), "fits": bool(fit), "precision": best and best.get("precision"),
+            now, eng = [e for e in ok if e.get("current")], settings(p, e)
+            want = (eng["precision"], eng.get("mix") or "", eng["opt_level"], eng["precision"] != "fp32" or bool(eng["tf32"]))
+            fits = now or [e for e in ok if e.get("fits") and (e["precision"], e["mix"], e["opt_level"], e["precision"] != "fp32" or e["tf32"]) == want]      # (a size range TensorRT could not build: one size)
+            best = (fits or [e for e in ok if e.get("fits")] or ok or [None])[0]
+            out[p] = {"n": len(ok), "fits": bool(fits), "current": bool(now), "used": r.get("used"), "fit": fit(p, w, h, eng), "precision": best and best.get("precision"), "option": best and best.get("option"), "chosen": mixes.option_of((chosen or {}).get(p)),
                       "shape": best and (best.get("shape") if not best.get("dynamic") else None), "dynamic": bool(best and best.get("dynamic"))}
         except Exception as e:                            # noqa: BLE001 - one unreadable model must not hide the others
             out[p] = {"n": 0, "fits": False, "error": str(e)[:80]}

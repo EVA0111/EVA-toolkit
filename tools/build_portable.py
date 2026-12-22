@@ -26,9 +26,9 @@ FULL = "--full" in sys.argv
 ZIP = "--zip" in sys.argv
 import json as _json
 VERSION = _json.load(open(os.path.join(SRC, "app", "package.json"), encoding="utf-8"))["version"]     # the ONE place the version is typed
-NICE = "v" + ".".join(VERSION.split("-")[0].split(".")[:2]) + (" " + VERSION.split("-", 1)[1] if "-" in VERSION else "")    # package.json version -> the text shown in titles and the README
+NICE = "v" + ".".join(VERSION.split("-")[0].split(".")[:2]) + ("-" + VERSION.split("-", 1)[1] if "-" in VERSION else "")    # package.json version -> the text shown in titles and the README
 DEST = ARGS[0] if ARGS else os.path.join(SRC, "dist", "EVAtoolkit-" + NICE.replace(" ", "-"))
-BASE = "0.4"          # the heavy parts (models, plugins, Electron, runtime pins): bump it whenever one of them changes. A copy whose BASE equals the
+BASE = "0.47"         # the heavy parts (models, plugins, Electron, runtime pins): bump it whenever one of them changes. A copy whose BASE equals the
                        # release's takes the small "-code-b<BASE>.zip" update (app + engine code); otherwise it takes the full zip
 PY = os.path.dirname(sys.executable)                      # the Python this runs with (3.12 with everything installed)
 GITHUB = "https://github.com/EVA0111"
@@ -126,45 +126,28 @@ def python_runtime(dst):
 def readme(dst):
     open(os.path.join(dst, "README.md"), "w", encoding="utf-8").write(rf"""# EVA toolkit {NICE} (portable)
 
-Restores NTSC and PAL DVD video, other video files and still images - anime, cartoons and live action:
+Restores DVDs, laserdisc and tape captures, other video files and still images: anime, cartoons and live action.
 
-* **Inverse telecine** (VFR / CFR) and PAL field matching or deinterlacing. Progressive sources (23.976p, 24p, 25p,
-  50p, 60p, HD files) are recognised and left at their own frame rate.
-* **Dot crawl and rainbows** (composite artifacts): neural clean-up (Precise or Precise temporal)
-  or classic filters, optional composite re-decode.
-* **MPEG blocking**, **halos / ringing** (HaloNet), **colour bleed and colour shift** (ChromaNet), clean white / black.
-* **Temporal stabilizer "Universal"**: steadies flicker, boil and line wobble in every kind of shot - fades, cuts,
-  flashes and zooms are never dragged into the next frame.
-* Colour correction with adjustment layers, crop, resize (incl. EWA on the GPU), sharpening, line darkening.
-* Encode (x264 / x265 / SVT-AV1 / NVENC / ProRes / FFV1 / UT Video) and mux with all audio and subtitle tracks and a
-  sync check. A still image (PNG / JPEG / TIFF / BMP / WebP) is saved as a 16-bit PNG.
-* Opens .iso images and VIDEO_TS folders directly.
-
-Project page: {GITHUB}
+* Project page, guide and news: {GITHUB}/EVA-toolkit
+* Wiki: {GITHUB}/EVA-toolkit/wiki
 
 ## Run
 
-1. Unpack the zip anywhere - another drive or a USB disk is fine (a path without special characters is safest).
+1. Unpack the zip anywhere; another drive or a USB disk is fine.
 2. Start **`EVA toolkit.exe`**.
-3. **First start:** the *Dependencies* window lists what the engine still needs and installs it with one click into
-   `runtime\` next to the app: Python 3.12, PyTorch (CUDA 13), TensorRT, VapourSynth with its plugins, ffmpeg and
-   MKVToolNix - about **5.5 GB download, 9 GB on disk**, from their official download sites. Then press
-   *Start EVA toolkit*. Nothing is installed outside the folder: no registry, no PATH, no admin rights.
-4. Optional: **`Self-test.bat`** checks that this PC can run every stage (a few minutes; it makes its own test video).
+3. **First start:** the *Dependencies* window installs what the engine needs into `runtime\` next to the app: Python 3.12, PyTorch, TensorRT
+   (NVIDIA), VapourSynth with its plugins, ffmpeg and MKVToolNix. About **5.5 GB download, 9 GB on disk**, from their official download sites.
+   Nothing is installed outside the folder. Then press *Start EVA toolkit*.
+4. Optional: **`Self-test.bat`** checks that this PC can run every stage.
 
-The folder can be moved or copied at any time - everything is found relative to `EVA toolkit.exe`. On every start the
-app checks its folders: deleted cache folders are made again, and a missing or outdated part (for example after an
-update changed `core\requirements.txt`) opens the Dependencies window again. The *Dependencies* button in the
-sidebar opens it any time (repair, or add the optional vsview preview window).
+The folder can be moved or copied at any time. *Settings > Dependencies* opens the Dependencies window again (repair, optional parts).
 
 ## Needs
 
 * Windows 10 / 11, 64-bit, and an internet connection for the first start.
-* An **NVIDIA GPU** with a current driver (RTX 20-series or newer recommended; the CUDA 13 runtime comes with PyTorch).
-  Without a CUDA GPU the neural stages fall back to the CPU and are very slow.
+* An **NVIDIA** card (GTX 16 / RTX 20 or newer, driver 580 or newer) is fastest. **AMD and Intel** cards and older NVIDIA cards run the models
+  through DirectML. Without a graphics card the AI steps are very slow.
 * About 10 GB of disk space, more for the work folders of long episodes.
-* The first use of a model at a new frame size builds a TensorRT engine (a minute or two, once; kept in `engines\`).
-  PyTorch can be chosen instead in Settings.
 
 ## Folders
 
@@ -173,9 +156,10 @@ sidebar opens it any time (repair, or add the optional vsview preview window).
 | `EVA toolkit.exe` | starts the app |
 | `app\` | the window (Electron front-end) and the Dependencies window |
 | `core\` | the engine (Python + VapourSynth), `requirements.txt` = the exact package versions |
-| `models\` | the trained networks |
+| `models\` | the trained networks; `upscale\` = evana01's upscale models |
+| `my_filters\` | your own filters and plugins |
 | `runtime\` | `electron\` (comes with the zip); `python\`, `ffmpeg\`, `mkvtoolnix\` (installed on first start) |
-| `engines\`, `temp\` | made on first use (TensorRT engines, work files) - safe to delete while the app is closed |
+| `engines\`, `temp\` | made on first use (TensorRT engines, work files); safe to delete while the app is closed |
 | `settings.json` | your settings, made on first start |
 
 ## Licences

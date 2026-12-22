@@ -62,32 +62,51 @@ function readStamp(p) { try { return fs.readFileSync(p, "utf-8").trim(); } catch
 const GPU_KINDS = {
   cuda: "NVIDIA GeForce / RTX (CUDA + TensorRT)",
   rocm: "AMD Radeon RX 7000 / 9000 (AMD's PyTorch, ROCm)",
-  directml: "Other AMD or Intel graphics (DirectML)",
+  directml: "Other AMD, Intel or older NVIDIA graphics (DirectML)",
 };
 const NVIDIA_ONLY = ["torch", "torchvision", "triton-windows", "tensorrt-cu13", "tensorrt-cu13-bindings", "tensorrt-cu13-libs",
                      "vapoursynth-mlrt-trt", "cuda-bindings", "cuda-pathfinder"];
+// NVIDIA cards from before Turing (GeForce GTX 10 and older, TITAN X / Xp / V, Quadro K / M / P / GV ...): CUDA 13 dropped them, so neither this
+// PyTorch nor TensorRT runs there - they use DirectML
+const OLD_NVIDIA = /GTX\s*(TITAN|[4-9]\d\d|10\d\d)(?!\d)|\bGT\s*\d{3,4}|GeForce\s*\d{3}M|MX\s*[1-3]\d\d|TITAN\s*(X|V|Z|BLACK)|Quadro\s*(K|M|P|GV|GP)\s*\d|Tesla\s*[KMPV]\d|\bNVS\b/i;
+const MIN_DRIVER = 580;                                        // what CUDA 13 needs
 let _gpus = null;
-function gpus() {                                              // [{name, vendor}] of this PC's display adapters (once)
+function gpus() {                                              // [{name, vendor, old, driver}] of this PC's display adapters (once)
   if (_gpus) return _gpus;
   _gpus = [];
   try {
     const out = require("child_process").execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command",
-      "Get-CimInstance Win32_VideoController | ForEach-Object { $_.Name + '|' + $_.PNPDeviceID }"], { encoding: "utf-8", windowsHide: true, timeout: 15000 });
+      "Get-CimInstance Win32_VideoController | ForEach-Object { $_.Name + '|' + $_.PNPDeviceID + '|' + $_.DriverVersion }"], { encoding: "utf-8", windowsHide: true, timeout: 15000 });
     for (const l of out.split(/\r?\n/)) {
-      const [name, pnp] = l.split("|");
+      const [name, pnp, drv] = l.split("|");
       if (!name || !pnp) continue;
       const v = (pnp.match(/VEN_([0-9A-F]{4})/i) || [])[1] || "";
-      _gpus.push({ name: name.trim(), vendor: { "10DE": "nvidia", "1002": "amd", "8086": "intel" }[v.toUpperCase()] || "" });
+      const g = { name: name.trim(), vendor: { "10DE": "nvidia", "1002": "amd", "8086": "intel" }[v.toUpperCase()] || "" };
+      if (g.vendor === "nvidia") {
+        g.old = OLD_NVIDIA.test(g.name);
+        const d = (drv || "").replace(/\D/g, "").slice(-5);     // Windows says 32.0.15.8097 for driver 580.97
+        if (d.length === 5) g.driver = +d / 100;
+      }
+      _gpus.push(g);
     }
   } catch { /* unknown: NVIDIA is assumed below */ }
   return _gpus;
 }
 function suggestedGpu() {
   const g = gpus();
-  if (!g.length || g.some((x) => x.vendor === "nvidia")) return "cuda";
+  if (!g.length || g.some((x) => x.vendor === "nvidia" && !x.old)) return "cuda";
   // AMD's PyTorch runs on the Radeon RX 7000 / 9000 and Radeon AI PRO cards (RDNA 3 / 4), not on older ones or built-in graphics
   if (g.some((x) => x.vendor === "amd" && /RX\s*(7\d{3}|9\d{3})|AI PRO/i.test(x.name))) return "rocm";
   return "directml";
+}
+function gpuNote(kind) {                                       // what stands in the way of the chosen kind on this PC ("" = nothing)
+  const nv = gpus().filter((x) => x.vendor === "nvidia");
+  if (kind !== "cuda" || !nv.length) return "";
+  const ok = nv.filter((x) => !x.old);
+  if (!ok.length) return `${nv[0].name} is too old for this choice (NVIDIA's CUDA 13 needs a GTX 16 / RTX 20 or newer): nothing would run on it. Choose DirectML.`;
+  const d = ok.find((x) => x.driver);
+  if (d && d.driver < MIN_DRIVER) return `Your NVIDIA driver (${d.driver.toFixed(2)}) is too old: version ${MIN_DRIVER} or newer is needed. Update it first (nvidia.com/drivers), or the models run on the processor, very slowly.`;
+  return "";
 }
 function gpuChoice(L) {
   const k = readStamp(L.gpuChoice);
@@ -133,7 +152,7 @@ function check(root, pick = null) {
   }[gpu] || {};
   const list = COMPONENTS.map((c) => ({ id: c.id, name: c.name, what: c.what, size: c.size, required: c.required, state: st[c.id], ...(c.id === "packages" ? PKG : {}) }));
   const ready = list.every((c) => !c.required || c.state === "ok");
-  return { ready, list, folder: L.rt, gpu, gpuSuggested: suggestedGpu(), gpuKinds: GPU_KINDS, gpus: gpus() };
+  return { ready, list, folder: L.rt, gpu, gpuSuggested: suggestedGpu(), gpuKinds: GPU_KINDS, gpus: gpus(), gpuNote: gpuNote(gpu) };
 }
 
 // ---------------------------------------------------------------- helpers
@@ -259,6 +278,9 @@ function pipEnv(L) {
                 PIP_NO_WARN_SCRIPT_LOCATION: "1",
                 // a 2 GB wheel on a flaky route: long read timeout, many retries, and (pip 25.1+) resume a cut download
                 PIP_DEFAULT_TIMEOUT: "120", PIP_RETRIES: "10", PIP_RESUME_RETRIES: "20", PIP_CACHE_DIR: path.join(L.downloads, "pip") };
+  // pip puts every wheel (up to 3 GB) through the temp folder, usually on C: - use the app's drive, the one checked for free space
+  const tmp = path.join(L.downloads, "pip", "tmp");
+  try { fs.mkdirSync(tmp, { recursive: true }); env.TEMP = env.TMP = tmp; } catch { /* the usual temp folder */ }
   delete env.PYTHONPATH; delete env.PYTHONHOME; delete env.PIP_USER; delete env.PIP_TARGET; delete env.PIP_PREFIX;
   return env;
 }

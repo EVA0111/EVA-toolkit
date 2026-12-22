@@ -6,7 +6,7 @@
 const SCE = { api: null, ac: null, acSel: 0, acItems: [], err: null, info: null, built: false, rightWas: null };
 const PY_KW = new Set(("False None True and as assert async await break class continue def del elif else except finally for from global if " +
                        "import in is lambda nonlocal not or pass raise return try while with yield").split(" "));
-const SCRIPT_NAMES = ["clip", "job", "core", "vs", "dr", "ctx", "EPISODE", "vstools", "vsdenoise", "vsaa", "vsdehalo", "vsdeinterlace", "vsscale",
+const SCRIPT_NAMES = ["clip", "job", "core", "vs", "eva", "dr", "ctx", "EPISODE", "vstools", "vsdenoise", "vsaa", "vsdehalo", "vsdeinterlace", "vsscale",
                       "vsmasktools", "vsrgtools", "vsdeband", "vskernels", "vsexprtools"];
 const SNIPPETS = [
   ["AviSynth code", "clip = dr.avisynth(clip, job, \"\"\"\nlast.Blur(0.5)\n\"\"\")   # AviSynth+ 64-bit; `last` = the picture, plugins/.avsi from my_filters\\avisynth"],
@@ -92,7 +92,7 @@ function pyHighlight(src) {
       const w = m[4];
       if (PY_KW.has(w)) out += `<span class="k">${w}</span>`;
       else if (m[5]) out += `<span class="f">${w}</span>` + esc(m[5]);
-      else if (w === "clip" || w === "job" || w === "core" || w === "dr" || w === "vs") out += `<span class="v">${w}</span>`;
+      else if (w === "clip" || w === "job" || w === "core" || w === "dr" || w === "eva" || w === "vs") out += `<span class="v">${w}</span>`;
       else out += w;
       if (!m[5] && m[5] !== undefined) out += "";
     } else if (m[6]) out += `<span class="o">${esc(m[6])}</span>`;
@@ -144,6 +144,7 @@ function scedCandidates(word) {
   const out = [];
   const add = (label, insert, sig, doc, kind) => { if (label.toLowerCase().startsWith(part) || (part.length > 1 && label.toLowerCase().includes(part))) out.push({ label, insert, sig, doc, kind }); };
   if (base === "dr") for (const f of api.dr) add(f.name, f.name + "(", f.sig, f.doc, "app");
+  else if (base === "eva") for (const f of api.eva || []) add(f.name, f.name + "(", f.sig, f.doc, "app");
   else if (base === "core") {
     const ns = [...new Set(lib.filter((f) => f.kind === "vs").map((f) => f.call.split(".")[0]))].sort();
     for (const n of ns) add(n, n + ".", "", `${lib.filter((f) => f.kind === "vs" && f.call.startsWith(n + ".")).length} functions`, "plugin");
@@ -193,9 +194,13 @@ function scedAcDraw() {
   // place it under the cursor
   const before = box.value.slice(0, box.selectionStart), ln = before.split("\n").length - 1, col = before.length - before.lastIndexOf("\n") - 1;
   const lh = 20, cw = 7.5;
-  ac.style.top = Math.max(4, 8 + (ln + 1) * lh - box.scrollTop) + "px";
+  const top = Math.max(4, 8 + (ln + 1) * lh - box.scrollTop), below = box.clientHeight - top, above = top - lh - 8;
+  ac.style.maxHeight = "300px";
   ac.style.left = Math.min(Math.max(50, 52 + col * cw - box.scrollLeft), box.clientWidth - 300) + "px";
   ac.classList.remove("hidden");
+  const up = ac.offsetHeight > below && above > below;   // near the bottom of the editor: above the line instead
+  ac.style.maxHeight = Math.max(80, Math.min(300, up ? above : below)) + "px";
+  ac.style.top = (up ? Math.max(4, top - lh - 4 - ac.offsetHeight) : top) + "px";
   const on = ac.querySelector(".row.on"); if (on) on.scrollIntoView({ block: "nearest" });
 }
 function scedAcHide() { SCE.ac = null; const ac = $("scedAc"); if (ac) ac.classList.add("hidden"); }

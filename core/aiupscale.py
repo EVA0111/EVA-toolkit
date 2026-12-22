@@ -1,18 +1,17 @@
-"""AI upscaling step: run your own models (the ones you use in VapourKit) inside EVA toolkit.
+"""AI upscaling step: run your own models inside EVA toolkit.
 
-Formats
-  .onnx                       VapourKit / chaiNNer exports. Fixed-size models (e.g. ..._static_720x540.onnx)
-                              get the picture resized to exactly that size first (720x480 NTSC 4:3 -> 720x540
-                              square pixels, as VapourKit does); size-free models run at the picture's size.
-                              fp32, fp16 and bf16 models.
-  .pth / .safetensors         ESRGAN, Compact, SPAN, FDAT, DAT, ... anything spandrel can load.
-Where they run: the app's backend setting (Settings). TensorRT compiles each model once per size into
-./engines; PyTorch runs .pth models directly and ONNX models through onnxruntime (CUDA). bf16 ONNX models
-always use TensorRT (onnxruntime cannot feed bf16 from numpy).
+What a model wants is found out by anymodel.py (channels, value range, frames, noise level, second picture, sizes, scale); here it is run:
+  run_model   the picture in the model's form (colour, noise map, second picture), padded to a size it accepts, and back
+  _Model      which program runs it, in this order: TensorRT, then ONNX Runtime (DirectML, then the CPU) for .onnx files, PyTorch for .pth files.
+              What did not work is said and remembered (engines\\check\\<sha>.run.json), so the next run goes straight to what works. A
+              picture too big for the graphics memory, or for a fixed-size model, is done in overlapping tiles.
+Fixed-size models at least as big as the picture get the picture resized to exactly their size first (720x480 NTSC 4:3 -> 720x540 square
+pixels, as VapourKit does); size-free models run at the picture's size.
 Models are applied one after another (a 1x clean-up model, then a 2x upscaler, ...). Strength < 1 blends
 the model's result with a plain Spline36 resize of its input.
 """
 import hashlib
+import json
 import os
 import sys
 import threading
@@ -21,6 +20,8 @@ import time
 import numpy as np
 import vapoursynth as vs
 
+import anymodel
+import mixes
 import nnbackend
 import trtbuild
 
@@ -44,6 +45,11 @@ ENGINE = {
     "frames": 0,              # vsr: frames the model takes (0 = from the model / the command)
     "fixed_input": None,      # (W, H) typed in the command as --shapes=input:1x3xHxW with numbers: the engine's exact input size,
                               # the picture is resized to it first (like a fixed-size ONNX model); None = follows the picture
+    "range": "auto",          # values the model takes: auto (measured, anymodel.py) / 1 (0..1) / 255 (0..255) / -1 (-1..1)
+    "bgr": False,             # the model wants blue first
+    "mix": "",                # fp16 / bf16: which layers stay in fp32 (mixes.py): "" none / balanced / fine / xfine
+    "fast": False,            # picked in the library's list: also when it changes the picture a little (FP16_MAX_FAST)
+    "big": "auto",            # a fixed-size model smaller than the picture: auto = overlapping tiles / tile = always tiles / resize = shrink the picture
     "dual_routing": "standard",   # DUAL models (dualmodel.py): standard, or routing-na for a model trained with routing_na: true
     "args": "",               # TensorRT build parameters in trtexec syntax (the dialog writes them; they win)
 }
@@ -125,59 +131,40 @@ def engine_settings(m):
     e["workspace"] = 0 if int(e["workspace"]) <= 0 else int(max(512, min(65536, int(e["workspace"]))))
     e["tiling"] = e["tiling"] if e.get("tiling") in ("none", "fast", "moderate", "full") else "none"
     e["sparse"] = bool(e.get("sparse"))
+    e["mix"] = e["mix"] if e.get("mix") in mixes.MIXES and e["precision"] != "fp32" else ""
+    if e["mix"]:
+        e["tf32"] = True                                 # (the fp32 layers of a mix: measured with it)
     return e
 
 
-def _sha(path):
-    h = hashlib.sha1()
-    with open(path, "rb") as f:
-        for chunk in iter(lambda: f.read(1 << 20), b""):
-            h.update(chunk)
-    return h.hexdigest()[:10]
+_sha = anymodel.sha
 
 
 def info(path):
-    """What the model is: kind, scale (when known), fixed input size, precision. For the GUI."""
-    ext = os.path.splitext(path)[1].lower()
-    import dualmodel
-    if dualmodel.is_dual(path):                         # a DUAL checkpoint / engine (dualmodel.py)
-        d = dualmodel.spec(path)
-        return {"kind": "dual", "arch": "DUAL " + str(d.get("preset") or "?").capitalize(), "scale": d.get("scale"),
-                "fixed": d.get("fixed"), "precision": "fp32", "channels": 3, "input_name": "input_aligned_4", "layout": "image",
-                "frames": None, "vsr": False, "engine_file": d.get("engine"), "routing": d.get("routing")}
-    if ext == ".onnx":
-        import onnx
-        m = onnx.load(path, load_external_data=False)
-        i = m.graph.input[0]
-        dims = [d.dim_value or 0 for d in i.type.tensor_type.shape.dim]
-        el = {1: "fp32", 10: "fp16", 16: "bf16"}.get(i.type.tensor_type.elem_type, "?")
-        fixed = (dims[-1], dims[-2]) if len(dims) in (4, 5) and dims[-2] and dims[-1] else None
-        # video models: [1, T, 3, H, W], or the frames stacked in the channels [1, 3T, H, W]
-        frames, layout = None, "image"
-        if len(dims) == 5:
-            frames, layout = (dims[1] or None), "5d"
-        elif len(dims) == 4 and dims[1] > 3 and dims[1] % 3 == 0:
-            frames, layout = dims[1] // 3, "4d"
-        scale = None
-        name = os.path.basename(path).lower()
-        for s in (1, 2, 3, 4, 8):
-            if name.startswith(f"{s}x") or f"_{s}x" in name or f"{s}x_" in name[:4]:
-                scale = s
-                break
-        return {"kind": "onnx", "fixed": fixed, "precision": el, "scale": scale, "channels": dims[1] if len(dims) > 1 else 3,
-                "input_name": i.name, "layout": layout, "frames": frames, "vsr": layout != "image"}
-    import spandrel
-    d = spandrel.ModelLoader().load_from_file(path)
-    return {"kind": "pytorch", "arch": d.architecture.name, "scale": d.scale, "fixed": None,
-            "precision": "fp16" if d.supports_half else "fp32", "channels": d.input_channels}
+    """What the model is and wants (anymodel.spec), for the runners and the window."""
+    d = dict(anymodel.spec(path))
+    d["fixed"] = tuple(d["fixed"]) if d.get("fixed") else None
+    return d
 
 
 # ---------------------------------------------------------------- runners: [1,3,H,W] torch cuda float -> [1,3,h,w] float
 FP32_OPS = ["Softmax", "ReduceMean", "ReduceSum", "Pow", "Sqrt", "Reciprocal", "Exp", "Erf",
-            "ReduceL2", "ReduceSumSquare"]     # L2 norms (FDAT's cosine attention): a sum of squares overflows fp16 (7.4 levels off)
-# (normalisation layers cannot be kept fp32: TensorRT needs their input and scale in the same type)
-CONV_VERSION = 3            # fp16 / bf16 conversion: 3 = Clip limits follow the data, L2 norms fp32 (2026-11-22)
+            "ReduceL2", "ReduceSumSquare"]     # plain fp16: kept in fp32 where the file lists the type of every value. Most exports
+#             don't, and then the converter leaves them in fp16 without a word (found 2026-12-22) - mixes.py keeps its layers for real.
+#             Not changed here: the fp16 engines people have were built this way, and "Fastest" is measured as it is
+CONV_VERSION = {"fp16": 3, "bf16": 4, "fp32": ""}     # 3 = Clip limits follow the data (2026-11-22); bf16 4 = mixes.py (2026-12-22)
 FP16_MAX_DIFF = 0.75        # mean 8-bit levels: above this the fp16 engine is not used (see _fp16_check)
+FP16_MAX_FAST = 5.0         # the same for an option picked in the library: only a broken picture is refused
+
+
+def engine_tag(file, eng, weights="fp32"):
+    """what an engine is built from and how, for its file name (engines.py reads it back). file: the .onnx it is built from; weights: what
+    that file is saved in"""
+    p = eng["precision"] if eng["precision"] in ("fp16", "bf16", "fp32") else "fp16"
+    conv = 1 if p == "fp32" and weights == "fp16" else CONV_VERSION[p]      # (fp32 from an fp16 file: until 2026-12-22 it stayed fp16)
+    return (_sha(file) + {"fp16": "hc", "bf16": "bc", "fp32": "f"}[p] + f"{conv}{mixes.tag(eng.get('mix'))}o{eng['opt_level']}"
+            + ("n" if p == "fp32" and not eng["tf32"] else "") + ("s" if eng.get("sparse") else "")
+            + {"fast": "t1", "moderate": "t2", "full": "t3"}.get(eng.get("tiling"), ""))
 
 
 def _to_bf16(m):
@@ -287,124 +274,52 @@ def _fix_clip_types(m):
     return m
 
 
-def _fp32_island(m, keep):
-    """Nodes for which keep(node) is true run in fp32 inside the fp16 graph: Cast(float32) on every computed input,
-    their float16 weights back to float32 (copied if shared), Cast(float16) on every output. onnxconverter's own
-    op_block_list keeps the weights fp32 but leaves the input half, which TensorRT refuses ("INormalizationLayer
-    input and scale must have identical types", "IDeconvolutionLayer input and kernel_weights must have same type")."""
-    from onnx import TensorProto, helper, numpy_helper
-    init = {i.name: i for i in m.graph.initializer}
-    uses = {}
-    for n in m.graph.node:
-        for x in n.input:
-            uses[x] = uses.get(x, 0) + 1
-    consts = {o: n for n in m.graph.node if n.op_type == "Constant" for o in n.output}
-    nodes, k = [], 0
-    for n in m.graph.node:
-        if not keep(n):
-            nodes.append(n)
-            continue
-        k += 1
-        tag = f"_f32isl{k}"
-        for idx, x in enumerate(list(n.input)):
-            if not x:
-                continue
-            if x in init:
-                if init[x].data_type == TensorProto.FLOAT16:
-                    a = numpy_helper.to_array(init[x]).astype(np.float32)
-                    if uses.get(x, 0) > 1:
-                        nm = x + tag
-                        m.graph.initializer.append(numpy_helper.from_array(a, nm))
-                        n.input[idx] = nm
-                    else:
-                        init[x].CopyFrom(numpy_helper.from_array(a, x))
-                continue
-            if x in consts and n.op_type in ("Reshape", "Expand", "Slice", "Unsqueeze", "Squeeze", "Tile"):
-                continue                                 # shape inputs (int64) stay as they are
-            c = x + tag + f"_{idx}"
-            nodes.append(helper.make_node("Cast", [x], [c], to=TensorProto.FLOAT, name=c + "_cast"))
-            n.input[idx] = c
-        outs = list(n.output)
-        for idx, o in enumerate(outs):
-            o32 = o + tag + "_o"
-            n.output[idx] = o32
-        nodes.append(n)
-        for idx, o in enumerate(outs):
-            nodes.append(helper.make_node("Cast", [o + tag + "_o"], [o], to=TensorProto.FLOAT16, name=o + tag + "_ocast"))
-    del m.graph.node[:]
-    m.graph.node.extend(nodes)
-    return m
-
-
-def _prepared_onnx(path, fp16=True):
-    """TensorRT 11 builds strongly typed networks: an fp32 model runs in fp32 (slow), and bf16 models fail on
-    some layers (no bf16 ConvTranspose). Like VapourKit's fp16 engines, the model is converted once to fp16
-    inside (inputs / outputs stay as they were for fp32 models, bf16 becomes fp16) and cached in ./engines."""
+def _prepared_onnx(path, prec="fp16", mix="", size=None):
+    """TensorRT 11 builds strongly typed networks: the precision is written in the file, so the model is converted first (inputs and outputs
+    stay as they were). -> (file, None) or, for a mix and bf16, (None, the converted model). Plain copies are kept in ./engines.
+    size: (w, h) when the engine is for one picture size."""
     import onnx
-    from onnx import TensorProto, numpy_helper
     m = onnx.load(path)
-    has_bf16 = any(i.data_type == TensorProto.BFLOAT16 for i in m.graph.initializer) or \
-        any(v.type.tensor_type.elem_type == TensorProto.BFLOAT16 for v in list(m.graph.input) + list(m.graph.output))
-    prec = fp16 if isinstance(fp16, str) else ("fp16" if fp16 else "fp32")
-    fp16 = prec in ("fp16", "bf16")
-    if not fp16 and not has_bf16:
-        return path
-    n16 = sum(1 for i in m.graph.initializer if i.data_type == TensorProto.FLOAT16)
-    if prec == "fp16" and not has_bf16 and n16 > sum(1 for i in m.graph.initializer if i.data_type == TensorProto.FLOAT):
-        return path                                      # already an fp16 model (VapourKit's _fp16 exports): as it is
-    out = os.path.join(ENGINE_DIR, f"user_{os.path.splitext(os.path.basename(path))[0][:40]}_{_sha(path)}_{ {'fp16': 'fp16c4', 'bf16': 'bf16c6', 'fp32': 'fp32'}[prec]}.onnx")
+    saved = mixes.saved_in(m)
+    if prec == "bf16" or mix:
+        m, plan = mixes.convert(m, prec, mix, size)
+        mixes.keep_has(_sha(path), plan)
+        return None, m.SerializeToString()
+    if saved == prec and prec != "bf16":
+        return path, None                                # an fp32 model in fp32; an fp16 one (VapourKit's _fp16 exports) in fp16: as it is
+    out = os.path.join(ENGINE_DIR, f"user_{os.path.splitext(os.path.basename(path))[0][:40]}_{_sha(path)}_{ {'fp16': 'fp16c4', 'fp32': 'fp32'}[prec]}.onnx")
     if os.path.isfile(out):
-        return out
+        return out, None
     os.makedirs(ENGINE_DIR, exist_ok=True)
-    if has_bf16:                                         # bf16 -> fp32 everywhere first
-        for t in m.graph.initializer:
-            if t.data_type == TensorProto.BFLOAT16:
-                a = numpy_helper.to_array(t).astype(np.float32)
-                t.CopyFrom(numpy_helper.from_array(a, t.name))
-        for v in list(m.graph.input) + list(m.graph.output) + list(m.graph.value_info):
-            if v.type.tensor_type.elem_type == TensorProto.BFLOAT16:
-                v.type.tensor_type.elem_type = TensorProto.FLOAT
-        for n in m.graph.node:
-            for a in n.attribute:
-                if a.name == "to" and a.i == TensorProto.BFLOAT16:
-                    a.i = TensorProto.FLOAT
-                if a.name == "value" and a.t.data_type == TensorProto.BFLOAT16:
-                    a.t.CopyFrom(numpy_helper.from_array(numpy_helper.to_array(a.t).astype(np.float32), a.t.name))
-    if fp16:
+    if saved != "fp32":
+        m = mixes.to_fp32(m)
+    if prec == "fp16":
         from onnxconverter_common import float16
-        # layers that overflow or lose too much in fp16 stay fp32 (attention softmax, normalisation, powers):
-        # without this, transformer models (DAT / FDAT-style attention) went wrong by up to 144 levels
-        # bf16: TensorRT has no bf16 ConvTranspose (FDAT's upsampler: "Could not find any implementation"), so that
-        # layer stays fp32; bf16 keeps fp32's range, so attention models stay accurate (fp16 was 7.4 levels off)
         m = float16.convert_float_to_float16(m, keep_io_types=True, disable_shape_infer=True, op_block_list=FP32_OPS)
-        m = _fix_clip_types(m)
-        m = _fix_mixed_types(m)
-        if prec == "bf16":
-            m = _to_bf16(m)
+        m = _fix_mixed_types(_fix_clip_types(m))
     onnx.save(m, out + ".part.onnx")
     os.replace(out + ".part.onnx", out)
-    return out
+    return out, None
 
 
 class _TRTOnnx:
     """TensorRT engine from the ONNX file (strongly typed; converted to fp16 inside first, see above)."""
 
-    def __init__(self, path, eng=None):
+    def __init__(self, path, eng=None, fixed=None, weights="fp32"):
         self.eng = eng or dict(ENGINE)
-        prec = self.eng["precision"] if self.eng["precision"] in ("fp16", "bf16", "fp32") else "fp16"
-        fp16 = prec != "fp32"
+        self.fixed, self.weights = fixed, weights
         self.orig = path
-        self.path = _prepared_onnx(path, prec)
         # CONV_VERSION in the tag: engines and fp16 verdicts are cached by it, so a changed conversion is used (and
         # re-checked) instead of an engine built from the old one
-        self.tag = _sha(path) + {"fp16": "hc", "bf16": "bc", "fp32": "f"}[prec] + (f"{CONV_VERSION}" if fp16 else "") +             f"o{self.eng['opt_level']}" + ("" if fp16 or self.eng["tf32"] else "n") + ("s" if self.eng.get("sparse") else "") + {"fast": "t1", "moderate": "t2", "full": "t3"}.get(self.eng.get("tiling"), "")
+        self.tag = engine_tag(path, self.eng, weights)
         self.profile = self.eng.get("profile") if self.eng.get("shape") == "dynamic" else None
-        try:
-            if info(path)["fixed"]:                       # fixed-size model: one size only, no range
-                self.profile = None
-        except Exception:                                # noqa: BLE001
-            pass
+        if fixed:                                        # fixed-size model: one size only, no range
+            self.profile = None
         self.ctx = {}
+
+    def mark(self, shape, end=".nobuild"):
+        """the note next to the engines about this model, option and size"""
+        return os.path.join(ENGINE_DIR, f"user_{self.tag}_{'x'.join(map(str, shape))}{end}")
 
     def _fits(self, shape):
         p = self.profile
@@ -435,11 +350,13 @@ class _TRTOnnx:
         for attempt in (1, 2):
             if not (os.path.isfile(ep) and os.path.getsize(ep) > 512):
                 what = (f"sizes {p[0][-1]}x{p[0][-2]} to {p[2][-1]}x{p[2][-2]}" if dyn else f"{shape[-1]}x{shape[-2]}")
-                print(f"TensorRT: building an engine for {os.path.basename(self.path)}, {what} "
+                name = mixes.NAMES.get(mixes.option_of(self.eng), "")
+                print(f"TensorRT: building an engine for {os.path.basename(self.orig)}, {what}{', ' + name if name else ''} "
                       f"(once, up to a few minutes)...", file=sys.stderr, flush=True)
                 os.makedirs(ENGINE_DIR, exist_ok=True)
                 try:
-                    blob = trtbuild.build(self.path, label=os.path.basename(self.orig), workspace_mb=int(self.eng["workspace"]),
+                    src, data = _prepared_onnx(self.orig, self.eng["precision"], self.eng.get("mix") or "", None if dyn else (key[-1], key[-2]))
+                    blob = trtbuild.build(src, onnx_bytes=data, label=os.path.basename(self.orig), workspace_mb=int(self.eng["workspace"]),
                                           opt_level=int(self.eng["opt_level"]), tf32=bool(self.eng["tf32"]),
                                           sparse=bool(self.eng.get("sparse")), tiling=self.eng.get("tiling") or "none",
                                           profile=(p[0], p[1], p[2]) if dyn else None, fixed_shape=None if dyn else key,
@@ -475,6 +392,8 @@ class _TRTOnnx:
             raise trtbuild.BuildFailed("TensorRT cannot load the engine it just built (driver or TensorRT problem)")
         self._engines = getattr(self, "_engines", []) + [eng]
         ctx = eng.create_execution_context()
+        if ctx is None:
+            raise MemoryError("not enough graphics memory to run the engine")
         names = [eng.get_tensor_name(i) for i in range(eng.num_io_tensors)]
         iname = [n for n in names if eng.get_tensor_mode(n) == trt.TensorIOMode.INPUT][0]
         oname = [n for n in names if eng.get_tensor_mode(n) == trt.TensorIOMode.OUTPUT][0]
@@ -492,34 +411,47 @@ class _TRTOnnx:
         with nnbackend.TRT_LOCK:                          # see nnbackend.TRT_LOCK
             return self._call(x)
 
+    def _after(self, broken=False):
+        """the settings to go on with when this engine can't be built or, broken, changes the picture too much"""
+        e = self.eng
+        if broken:
+            try:
+                long = e["precision"] == "fp16" and not e.get("mix") and mixes.has(self.orig, _sha(self.orig))["long"]
+            except Exception:                            # noqa: BLE001 - its layers can't be read: full precision, as before
+                long = 0
+            return dict(e, mix="balanced", tf32=True) if long else dict(e, precision="fp32", mix="", tf32=False)
+        return dict(e, precision="fp16") if e["precision"] == "bf16" else dict(e, precision="fp32", mix="")
+
+    def _go_on(self, e, ref=None):
+        self.fallback = ref or _TRTOnnx(self.orig, e, self.fixed, self.weights)
+
     def _call(self, x):
         import torch
         if getattr(self, "fallback", None) is not None:
             return self.fallback(x)
         if self.eng["precision"] in ("fp16", "bf16") and not getattr(self, "checked", False):
-            nxt = "fp16" if self.eng["precision"] == "bf16" else "fp32"
+            nxt = self._after()
+            words = [mixes.NAMES.get(mixes.option_of(dict(e, args="")), e["precision"].upper()) for e in (self.eng, nxt)]
             # a precision that could not be built for this model and size is remembered next to the engines: the
             # next run goes straight on (1xGTv4.5s-FDAT: bf16 failed - and printed TensorRT's dump - on every run)
-            mark = os.path.join(ENGINE_DIR, f"user_{self.tag}_{'x'.join(map(str, x.shape))}.nobuild")
+            mark = self.mark(x.shape)
             if os.path.isfile(mark):
-                print(f"{os.path.basename(self.orig)}: no {self.eng['precision']} engine for this model (found before) - "
-                      f"using {nxt}", file=sys.stderr, flush=True)
+                print(f"{os.path.basename(self.orig)}: no {words[0]} engine for this model (found before) - using {words[1]}", file=sys.stderr, flush=True)
                 self.checked = True
-                self.fallback = _TRTOnnx(self.orig, dict(self.eng, precision=nxt))
+                self._go_on(nxt)
                 return self.fallback(x)
             try:
                 self._check(x)
             except RuntimeError as e:                    # e.g. a layer TensorRT has no bf16 version of
                 if getattr(e, "structural", False):      # the file itself cannot be built: another precision will not help
                     raise
-                print(f"{os.path.basename(self.orig)}: {self.eng['precision']} engine cannot be built ({str(e)[:120]}) - "
-                      f"using {nxt}", file=sys.stderr, flush=True)
+                print(f"{os.path.basename(self.orig)}: the {words[0]} engine cannot be built ({str(e)[:120]}) - using {words[1]}", file=sys.stderr, flush=True)
                 try:
                     with open(mark, "w", encoding="utf-8") as f:
                         f.write(str(e)[:500])
                 except OSError:
                     pass
-                self.fallback = _TRTOnnx(self.orig, dict(self.eng, precision=nxt))
+                self._go_on(nxt)
             if getattr(self, "fallback", None) is not None:
                 return self.fallback(x)
         ctx, iname, oname, idt, odt, oshape = self._engine(tuple(x.shape), x.dtype)
@@ -527,30 +459,27 @@ class _TRTOnnx:
         out = torch.empty(oshape, dtype=odt, device=x.device)
         ctx.set_tensor_address(iname, xi.data_ptr())
         ctx.set_tensor_address(oname, out.data_ptr())
-        ctx.execute_async_v3(torch.cuda.current_stream().cuda_stream)
+        if not ctx.execute_async_v3(torch.cuda.current_stream().cuda_stream):
+            raise RuntimeError("TensorRT could not run the engine (graphics memory?)")
         torch.cuda.current_stream().synchronize()
         return out.float()
 
 
 def _fp16_check(self, x):
-    """First frame of an fp16 engine: compare with the fp32 engine on that frame. Some models (attention,
+    """First frame of an fp16 engine (the drawing of _probe - until 2026-12-22 a black picture, which showed little): compare with the fp32 engine on that frame. Some models (attention,
     large activations) go wrong in fp16 - one of the user's models by up to 144 levels; then fp32 is used.
     The verdict is kept next to the engines, so the check (and the extra fp32 build) happens once."""
-    import json
     import torch
     self.checked = True
-    key = os.path.join(ENGINE_DIR, f"user_{self.tag}_{'x'.join(map(str, x.shape))}.fp16check.json")
+    key = self.mark(x.shape, ".drawn1.json" if self.weights == "fp16" else ".drawn.json")      # (1: against real fp32, see engine_tag)
     ref = None
     try:
         v = json.load(open(key))
     except Exception:                                    # noqa: BLE001
-        ref = _TRTOnnx(self.orig, dict(self.eng, precision="fp32", tf32=False))
+        ref = _TRTOnnx(self.orig, dict(self.eng, precision="fp32", mix="", tf32=False), self.fixed, self.weights)
         try:
             with torch.no_grad():
                 a = ref(x).clamp(0, 1)
-                b = self(x).clamp(0, 1)
-            d = float((a - b).abs().mean()) * 255
-            v = {"mean_diff": round(d, 3), "ok": d <= FP16_MAX_DIFF}
         except trtbuild.BuildFailed as e:
             if e.structural:
                 raise
@@ -560,102 +489,484 @@ def _fp16_check(self, x):
                   f"without the accuracy check", file=sys.stderr, flush=True)
             ref = None
             v = {"mean_diff": None, "ok": True, "unchecked": True}
+        else:
+            # this precision's own engine, outside the handler above: when IT cannot be built (bf16 on a layer TensorRT has
+            # no bf16 kernel for), the failure reaches _call, which goes on with the next precision - it is not the
+            # reference failing, and no verdict is written for an engine that does not exist (2xGTv6, 2026-12-15)
+            with torch.no_grad():
+                b = self(x).clamp(0, 1)
+            d = float((a - b).abs().mean()) * 255
+            v = {"mean_diff": round(d, 3), "ok": d <= FP16_MAX_DIFF}
         json.dump(v, open(key, "w"))
+    d = v.get("mean_diff")
+    v = dict(v, ok=v["ok"] if d is None else d <= (FP16_MAX_FAST if self.eng.get("fast") else FP16_MAX_DIFF))
     self.fp16_check = v
-    if not v["ok"] and v.get("mean_diff") is not None:
-        print(f"{os.path.basename(self.orig)}: {self.eng['precision']} changes the picture by {v['mean_diff']:.1f} levels on average - "
-              f"using fp32 for this model", file=sys.stderr, flush=True)
-        self.fallback = ref or _TRTOnnx(self.orig, dict(self.eng, precision="fp32", tf32=False))
+    if not v["ok"] and d is not None:
+        e = self._after(broken=True)
+        print(f"{os.path.basename(self.orig)}: {mixes.NAMES.get(mixes.option_of(dict(self.eng, args='')), self.eng['precision'])} changes the picture by "
+              f"{v['mean_diff']:.1f} levels on average - using {'Balanced (sensitive maths in FP32)' if e['mix'] else 'full precision (FP32)'} for this model",
+              file=sys.stderr, flush=True)
+        self._go_on(e, None if e["mix"] else ref)
 
 
 _TRTOnnx._check = _fp16_check
 
 
 class _ORT:
-    def __init__(self, path, dml=False):
+    """ONNX Runtime: on the graphics card through DirectML (any maker), else on the CPU"""
+
+    def __init__(self, path, where="dml"):
         import onnxruntime as ort
-        self.dml = dml
-        if dml:                                          # DirectML (AMD / Intel / any DirectX 12 GPU): the GPU chosen in Settings
-            self.s = nnbackend.dml_session(path)
+        self.dml = where == "dml"
+        self.lock = nnbackend.DML_LOCK if self.dml else threading.RLock()
+        src = path
+        import onnx
+        m = onnx.load(path, load_external_data=False)
+        if any(t.data_type == onnx.TensorProto.BFLOAT16 for t in m.graph.initializer):      # ONNX Runtime has no bf16 layers
+            src = anymodel.bf16_to_fp32(onnx.load(path)).SerializeToString()
+        del m
+        if self.dml:
+            self.s = nnbackend.dml_session(src)
         else:
             so = ort.SessionOptions()
-            self.s = ort.InferenceSession(path, so, providers=["CUDAExecutionProvider", "CPUExecutionProvider"])
+            so.log_severity_level = 3
+            have = ort.get_available_providers()
+            self.s = ort.InferenceSession(src, so, providers=[p for p in ("CUDAExecutionProvider", "ROCMExecutionProvider", "CPUExecutionProvider") if p in have])
         self.i = self.s.get_inputs()[0]
         self.fp16 = "float16" in self.i.type
 
     def __call__(self, x):
         import torch
         a = x.float().cpu().numpy().astype(np.float16 if self.fp16 else np.float32)
-        with (nnbackend.DML_LOCK if self.dml else threading.RLock()):
+        with self.lock:
             o = self.s.run(None, {self.i.name: a})[0]
         return torch.from_numpy(o.astype(np.float32)).to(x.device)
 
 
+def _plain_net(net, call):
+    """the network with the one result that is the picture (some return several, or need a last step: spandrel's call function)"""
+    import torch
+
+    class Plain(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.net = net
+
+        def forward(self, x):
+            o = call(self.net, x) if call else self.net(x)
+            return o[0] if isinstance(o, (tuple, list)) else o
+    return Plain()
+
+
+def torch_engine(path, eng):
+    """(the name, the input's type) of a PyTorch model's TensorRT engine: nnbackend.TRTNet's file name starts with it. bf16 and the mixes are
+    exported in fp32 and converted (mixes.py)"""
+    p, mix = eng["precision"], eng.get("mix") or ""
+    made = p == "bf16" or bool(mix)
+    how = (mixes.tag(mix) or f"m{mixes.VERSION}") if made else "n" if p == "fp32" and not eng["tf32"] else ""
+    return (f"user_{os.path.splitext(os.path.basename(path))[0][:40]}_{p}{how}_o{eng['opt_level']}",
+            "float32" if made or p == "fp32" else "float16")
+
+
 class _Torch:
-    def __init__(self, path, eng=None):
-        import spandrel
+    def __init__(self, path, eng=None, rg="1"):
+        """rg: the values the model works with (_Form.rg)"""
         import torch
-        self.eng = eng or dict(ENGINE)
-        d = spandrel.ModelLoader().load_from_file(path)
-        p = self.eng["precision"]
-        if p == "bf16" and not d.supports_bfloat16:
-            p = "fp16"
-        if p == "fp16" and not d.supports_half:
+        self.rg, (self.lo, self.hi) = rg, {"255": (0, 255), "-1": (-1, 1)}.get(rg, (0, 1))
+        self.eng = eng = dict(eng or ENGINE)
+        kind, net, d = anymodel.load_torch(path)
+        trt = kind != "torchscript" and nnbackend.backend() == "tensorrt" and nnbackend.tensorrt_available() and nnbackend.device().type == "cuda"
+        if not trt:                                      # a mix is a TensorRT engine; PyTorch itself is exact enough in fp16 (0.04 levels)
+            eng["mix"] = ""
+        self.made = trt and (eng["precision"] == "bf16" or bool(eng.get("mix")))
+        p = eng["precision"]
+        if kind == "torchscript":                        # nobody says which precision it stands: the one it was saved in
             p = "fp32"
-        self.dtype = {"fp16": torch.float16, "bf16": torch.bfloat16, "fp32": torch.float32}[p]
-        self.prec = p
-        self.half = p == "fp16"
+        elif not self.made:
+            if p == "bf16" and not d.supports_bfloat16:
+                p = "fp16"
+            if p == "fp16" and not d.supports_half:
+                p = "fp32"
         dev = nnbackend.device()
         if dev.type == "cpu":                            # no GPU PyTorch (DirectML / CPU): the network is kept in float32
-            p, self.dtype = "fp32", torch.float32
-            self.prec, self.half = p, False
-        self.net = d.model.eval().to(dev).to(self.dtype)
+            p = "fp32"
+        self.dtype = torch.float32 if self.made else {"fp16": torch.float16, "bf16": torch.bfloat16, "fp32": torch.float32}[p]
+        eng["precision"] = p
+        call = getattr(d, "_call_fn", None) if d is not None else None
+        if d is None or (d.architecture.id in ("FBCNN", "MMRealSR", "IPT", "MixDehazeNet", "RestoreFormer", "RetinexFormer", "DnCNN")):
+            net = _plain_net(net, call)                  # (DRUNet's call function only adds the noise map EVA gives itself)
+        self.net = net.eval().to(dev).to(self.dtype)
         self.path = path
+        self.no_trt = kind == "torchscript"
+        self.on_trt = False
+
+    def _convert(self, onnx_path):
+        """the exported file -> the option's network (None: as it is); what its layers are is kept for the library's list"""
+        import onnx
+        m = onnx.load(onnx_path)
+        if not self.made:
+            mixes.keep_has(_sha(self.path), mixes.plan(mixes.to_fp32(m))[1])
+            return None
+        m, plan = mixes.convert(m, self.eng["precision"], self.eng["mix"])
+        mixes.keep_has(_sha(self.path), plan)
+        return m.SerializeToString()
+
+    def engine(self):
+        """the network as a TensorRT engine (or as DirectML runs it), the network itself with PyTorch"""
+        e = self.eng
+        return nnbackend.wrap(torch_engine(self.path, e)[0], self.net, self.path, level=e["opt_level"], workspace=e["workspace"],
+                              tf32=e["precision"] != "fp32" or bool(e["tf32"]), convert=self._convert)
 
     def __call__(self, x):
-        e = self.eng
-        net = nnbackend.wrap("user_" + os.path.splitext(os.path.basename(self.path))[0][:40] + f"_{self.prec}"
-                             + f"_o{e['opt_level']}", self.net, self.path, level=e["opt_level"], workspace=e["workspace"])
+        if getattr(self, "fallback", None) is not None:
+            return self.fallback(x)
+        net = self.net if self.no_trt else self.engine()
         if net is not self.net and not getattr(self, "checked", False):
             # TensorRT engine vs the same model in PyTorch, first frame: one of the user's models (2x CelPrime V3)
             # came out 4 levels off in a TensorRT fp16 engine while PyTorch fp16 was exact to 0.04
             self.checked = True
             import torch
             with torch.no_grad():
-                a = self.net(x.to(self.dtype)).float().clamp(0, 1)
-                b = net(x.to(self.dtype)).float().clamp(0, 1)
-            d = float((a - b).abs().mean()) * 255
-            if d > FP16_MAX_DIFF:
+                a = self.net(x.to(self.dtype)).float().clamp(self.lo, self.hi)
+                b = net(x.to(self.dtype)).float().clamp(self.lo, self.hi)
+            d = float((a - b).abs().mean()) * 255 / (self.hi - self.lo)
+            if not d <= (FP16_MAX_FAST if self.eng.get("fast") else FP16_MAX_DIFF):
+                self.fp16_check = {"ok": False, "mean_diff": d}
+                if self.eng["precision"] == "fp16" and not self.eng["mix"] and nnbackend.backend() == "tensorrt":
+                    print(f"{os.path.basename(self.path)}: the FP16 engine differs from PyTorch by {d:.1f} levels on average - trying Balanced "
+                          f"(sensitive maths in FP32)", file=sys.stderr, flush=True)
+                    f = _Torch(self.path, dict(self.eng, mix="balanced", tf32=True), self.rg)
+                    o = f(x)
+                    if f.on_trt:
+                        self.fallback, self.on_trt = f, True
+                        return o
                 print(f"{os.path.basename(self.path)}: the {nnbackend.backend()} engine differs from PyTorch by {d:.1f} levels on "
                       f"average - running this model on PyTorch", file=sys.stderr, flush=True)
                 self.no_trt = True
-        if getattr(self, "no_trt", False):
-            net = self.net
+                net = self.net
+        self.on_trt = net is not self.net and not getattr(net, "failed", False)
         return net(x.to(self.dtype)).float()
+
+
+# ---------------------------------------------------------------- which program runs a model, and tiles
+OVERLAP, CUT = 32, 8                                     # tiles: shared pixels, and the outermost ones that are not used at all
+LABEL = {"trt": "TensorRT", "dml": "ONNX Runtime on the graphics card", "cpu": "ONNX Runtime on the processor (slow)", "torch": "PyTorch", "torch32": "PyTorch in full precision", "dual": "TensorRT (DUAL)"}
+
+
+def _is_memory(e):
+    t = f"{type(e).__name__} {e}".lower()
+    return isinstance(e, MemoryError) or any(k in t for k in ("out of memory", "outofmemory", "scratch memory", "insufficient memory", "not enough memory",
+                                                              "graphics memory", "8007000e", "bad_alloc", "failed to allocate"))
+
+
+def _plain_error(e):
+    t = " ".join(str(e).split())
+    return t[:200] if t else type(e).__name__
+
+
+def run_note(path, change=None):
+    """what is remembered about running a model on this PC: {"trt": why TensorRT is left out (per version and GPU), "tiles", "used"}"""
+    f = os.path.join(anymodel.CHECK_DIR, _sha(path) + ".run.json")
+    try:
+        with open(f, encoding="utf-8") as fh:
+            d = json.load(fh)
+    except (OSError, ValueError):
+        d = {}
+    if change:
+        change(d)
+        try:
+            os.makedirs(anymodel.CHECK_DIR, exist_ok=True)
+            tmp = f"{f}.{os.getpid()}.part"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(d, fh)
+            os.replace(tmp, f)
+        except OSError:
+            pass
+    return d
+
+
+def forget_notes(path):
+    """try everything again (Build engine in the library): after a driver update, with more memory free"""
+    run_note(path, lambda d: d.clear())
+    for k in [k for k in _CACHE if k[0] == path]:
+        del _CACHE[k]
+
+
+def _here():
+    import tensorrt as trt
+    import torch
+    return f"{trt.__version__}|{torch.cuda.get_device_name(0)}"
+
+
+def _free_mb():
+    import torch
+    return torch.cuda.mem_get_info()[0] >> 20 if torch.cuda.is_available() else 0
+
+
+def tile_starts(n, t, ov=OVERLAP):
+    """where tiles of size t start on n pixels: evenly spread, at least ov shared"""
+    if n <= t:
+        return [0]
+    k = -(-(n - ov) // (t - ov))
+    return [round(i * (n - t) / (k - 1)) for i in range(k)]
+
+
+def _tiled(fn, x, tw, th):
+    """fn on overlapping tw x th tiles of x, put back together without seams (a picture smaller than a tile is mirrored up to it)"""
+    import torch
+    F = torch.nn.functional
+    H, W = x.shape[-2:]
+    x0 = x
+    if H < th or W < tw:
+        x0 = _mirror(x, 0, max(0, tw - W), 0, max(0, th - H))
+    h, w = x0.shape[-2:]
+    xs, ys = tile_starts(w, tw), tile_starts(h, th)
+    out = wsum = None
+
+    def ramp(n, first, last, ov):                        # 0 at the cut, 1 past the overlap; full to the picture's own edge
+        d = torch.arange(n, dtype=torch.float32, device=x.device) + 0.5
+        cut, ov = CUT * n_scale, ov * n_scale
+        up = torch.ones_like(d) if first else ((d - cut) / max(1.0, ov - 2 * cut)).clamp(0, 1)
+        dn = torch.ones_like(d) if last else ((n - d - cut) / max(1.0, ov - 2 * cut)).clamp(0, 1)
+        return torch.minimum(up, dn)
+    for j, y in enumerate(ys):
+        for i, a in enumerate(xs):
+            o = fn(x0[..., y:y + th, a:a + tw].contiguous())
+            n_scale = o.shape[-1] / tw
+            if out is None:
+                out = torch.zeros(*o.shape[:-2], int(round(h * n_scale)), int(round(w * n_scale)), device=x.device)
+                wsum = torch.zeros(out.shape[-2:], device=x.device)
+            wy, wx = ramp(o.shape[-2], j == 0, j == len(ys) - 1, OVERLAP), ramp(o.shape[-1], i == 0, i == len(xs) - 1, OVERLAP)
+            m = (wy[:, None] * wx[None]).clamp_min(1e-6)
+            oy, ox = int(round(y * n_scale)), int(round(a * n_scale))
+            out[..., oy:oy + o.shape[-2], ox:ox + o.shape[-1]] += o * m
+            wsum[oy:oy + o.shape[-2], ox:ox + o.shape[-1]] += m
+    out /= wsum
+    return out[..., :int(round(H * n_scale)), :int(round(W * n_scale))]
+
+
+def _mirror(x, l, r, t, b):
+    """reflect padding of any amount (torch's stops at the picture's size) and any number of dimensions"""
+    import torch
+    F = torch.nn.functional
+    if not (l or r or t or b):
+        return x
+    shp = x.shape
+    x = x.reshape(-1, 1, *shp[-2:]) if x.dim() != 4 else x
+    while l or r or t or b:
+        h, w = x.shape[-2:]
+        p = [min(l, w - 1), min(r, w - 1), min(t, h - 1), min(b, h - 1)]
+        if not any(p):                                   # one pixel wide
+            x = F.pad(x, (l, r, t, b), mode="replicate")
+            break
+        x = F.pad(x, p, mode="reflect")
+        l, r, t, b = l - p[0], r - p[1], t - p[2], b - p[3]
+    return x if len(shp) == 4 else x.reshape(*shp[:-2], *x.shape[-2:])
+
+
+class _Model:
+    """one model with the program that runs it. Called with the padded input; gives the output for all of it."""
+
+    def __init__(self, path, eng, sp):
+        self.path, self.eng, self.sp = path, eng, sp
+        self.name = os.path.basename(path)
+        k, b = sp["kind"], nnbackend.backend()
+        if k == "dual":
+            if not nnbackend.tensorrt_available():
+                raise RuntimeError("DUAL models run only on an NVIDIA GPU with TensorRT (their layers are CUDA kernels): this PC's backend cannot run them.")
+            self.ways = ["dual"]
+        elif k == "onnx":
+            # TensorRT whenever it is there, also with the PyTorch backend: ONNX Runtime's CUDA part needs CUDA 12 libraries a CUDA 13
+            # PyTorch setup does not have
+            self.ways = (["trt"] if nnbackend.tensorrt_available() and b != "directml" else []) + (["dml"] if nnbackend.directml_available() else []) + ["cpu"]
+        else:
+            self.ways = ["torch"] + (["torch32"] if eng["precision"] != "fp32" else [])
+        self.run, self.why, self.told = None, "", None
+        self.tiles, self.at, self.shrunk, self.alone = {}, None, 0, False      # picture size -> tile size; the size being run
+
+    def _open(self, way):
+        f = anymodel.run_file(self.path, self.sp)
+        if way == "trt":
+            return _TRTOnnx(f, self.eng, self.sp.get("fixed"), self.sp.get("weights") or "fp32")
+        if way == "dual":
+            import dualmodel
+            return dualmodel.DualRunner(self.path, self.eng)
+        if way in ("torch", "torch32"):
+            return _Torch(self.path, self.eng if way == "torch" else dict(self.eng, precision="fp32", mix=""), self.sp.get("range") or "1")
+        return _ORT(f, way)
+
+    def _note_key(self, shape=None):
+        return _here() + (f"|{self.sp['range']}|{self.eng['precision']}|{'x'.join(map(str, shape))}" if shape else "")
+
+    def _skip(self, shape):
+        """TensorRT did not work with this model before (this version, this graphics card): straight to the next way"""
+        if self.ways[0] != "trt" or len(self.ways) < 2:
+            return
+        n = run_note(self.path).get("trt") or {}
+        why = n.get(self._note_key()) or n.get(self._note_key(shape))
+        if why:
+            self.why = why
+            self.ways.pop(0)
+            print(f"{self.name}: TensorRT can't build this model (found before) - using {LABEL[self.ways[0]]}", file=sys.stderr, flush=True)
+
+    def _one(self, x):
+        """one input through the first way that works"""
+        import torch
+        while True:
+            way = self.ways[0]
+            try:
+                if self.run is None:
+                    self._skip(tuple(x.shape))
+                    way = self.ways[0]
+                    self.run = self._open(way)
+                o = self.run(x)
+                if isinstance(o, (tuple, list)):
+                    o = o[0]
+                if self.told != way:
+                    if not bool(torch.isfinite(o).all()):
+                        raise RuntimeError("the result is not a picture (invalid values)")
+                    self._used(way)
+                return o
+            except nnbackend.BuildCancelled:
+                raise
+            except Exception as e:                       # noqa: BLE001 - said below, and the next way is tried
+                self.run = None
+                mem = _is_memory(e) and not (isinstance(e, trtbuild.BuildFailed) and self.shrunk >= 2)      # (a build that fails at any size is not about memory)
+                if mem and not self.alone:               # models of other nodes / earlier settings still hold memory: they load again when they are needed
+                    self.alone = True
+                    gone = [m for m in _CACHE.values() if m is not self and m.run is not None]
+                    for m in gone:
+                        m.run = None
+                    del e
+                    _clear()
+                    if gone:
+                        continue
+                    e = MemoryError("not enough graphics memory")
+                _clear()
+                if mem and way != "cpu" and self._smaller(x):
+                    raise _Smaller() from None
+                if len(self.ways) < 2:
+                    raise RuntimeError(f"{self.name} can't run here: {_plain_error(e)}") from e
+                self.why = _plain_error(e)
+                print(f"{self.name}: {LABEL[way]} can't run this model ({self.why}) - using {LABEL[self.ways[1]]}", file=sys.stderr, flush=True)
+                if way == "trt" and not mem:
+                    key = self._note_key(None if getattr(e, "structural", False) else tuple(x.shape))
+                    run_note(self.path, lambda d: d.setdefault("trt", {}).update({key: self.why}))
+                self.ways.pop(0)
+
+    def _used(self, way):
+        self.told = way
+        on = "TensorRT" if way.startswith("torch") and self.run.on_trt and nnbackend.backend() == "tensorrt" else LABEL[way]
+        t = self.tiles.get(self.at)
+        new = {"on": on, "why": self.why, "tiles": list(t) if t else None, "backend": nnbackend.backend()}
+        last = self.last()
+        if on == "TensorRT" and getattr(last, "eng", None):       # which option it is in the end, and by how much the one before changed the picture
+            new["option"] = mixes.option_of(dict(last.eng, args="", sparse=False, tiling="none", opt_level=3))
+            c = getattr(self.run, "fp16_check", None)
+            if last is not self.run and c and not c["ok"] and c.get("mean_diff") is not None:
+                new["off"] = round(c["mean_diff"], 1)
+        if (run_note(self.path).get("used") or {}) != new:
+            run_note(self.path, lambda d: d.update(used=new))
+
+    def last(self):
+        """the runner that does the work (one that could not be built, or was not exact enough, hands over to the next)"""
+        r = self.run
+        while getattr(r, "fallback", None) is not None:
+            r = r.fallback
+        return r
+
+    def _smaller(self, x):
+        """the next smaller tile after the graphics memory ran out; False = no smaller one"""
+        if self.sp.get("fixed") or (self.eng or {}).get("fixed_input"):
+            return False
+        m = max(8, int(self.sp.get("multiple") or 8))
+        h, w = x.shape[-2:]
+        least = max(128, 2 * OVERLAP + m, int(self.sp.get("minimum") or 0))
+        if max(h, w) <= least:
+            return False
+        up = lambda v: max(least, -(-int(v) // m) * m)
+        a, b = (up(w / 2 + OVERLAP / 2), h) if w >= h else (w, up(h / 2 + OVERLAP / 2))
+        if (a, b) == (w, h):
+            return False
+        if self.sp.get("square"):
+            a = b = min(a, b)
+        self.tiles[self.at] = (a, b)
+        self.shrunk += 1
+        return True
+
+    def __call__(self, x):
+        H, W = x.shape[-2:]
+        self.at = at = (W, H)
+        if at not in self.tiles:
+            t = None
+            if self.sp.get("fixed"):
+                t = tuple(self.sp["fixed"]) if tuple(self.sp["fixed"]) != at else None
+            else:                                        # tiles needed before, when no more memory was free than now
+                n = (run_note(self.path).get("tiles") or {}).get(f"{W}x{H}|{self.eng['precision']}")
+                t = tuple(n["tile"]) if n and _free_mb() < 1.15 * n["free"] else None
+            self.tiles[at] = t
+        while True:
+            t = self.tiles[at]
+            try:
+                return self._one(x) if t is None or t == at else _tiled(self._one, x, *t)
+            except _Smaller:
+                tw, th = self.tiles[at]
+                print(f"{self.name}: not enough graphics memory for the whole picture - using overlapping {tw}x{th} tiles", file=sys.stderr, flush=True)
+                note = {"tile": [tw, th], "free": _free_mb()}
+                run_note(self.path, lambda d: d.setdefault("tiles", {}).update({f"{W}x{H}|{self.eng['precision']}": note}))
+
+
+def _clear():
+    import gc
+    import torch
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+
+class _Smaller(Exception):
+    pass
 
 
 def _runner(path, eng=None):
     eng = eng or dict(ENGINE)
-    key = (path, nnbackend.backend(), tuple(sorted(eng.items())))
+    key = (path, nnbackend.backend(), tuple(sorted((k, str(v)) for k, v in eng.items())))
     if key not in _CACHE:
-        ext = os.path.splitext(path)[1].lower()
-        import dualmodel
-        if dualmodel.is_dual(path):
-            if not nnbackend.tensorrt_available():
-                raise RuntimeError("DUAL models run only on an NVIDIA GPU with TensorRT (their layers are CUDA kernels): "
-                                   "this PC's backend cannot run them.")
-            _CACHE[key] = dualmodel.DualRunner(path, eng)
-        elif ext != ".onnx":
-            _CACHE[key] = _Torch(path, eng)
-        elif nnbackend.backend() == "directml" and nnbackend.directml_available():
-            _CACHE[key] = _ORT(path, dml=True)
-        elif nnbackend.tensorrt_available():
-            # onnxruntime's CUDA provider needs CUDA 12 libraries that a CUDA 13 PyTorch setup does not
-            # have (it falls back to the CPU: 0.2 fps), so ONNX models always run on TensorRT when possible
-            _CACHE[key] = _TRTOnnx(path, eng)
-        else:
-            _CACHE[key] = _ORT(path)
+        _CACHE[key] = _Model(path, eng, anymodel.with_choices(anymodel.spec(path), eng))
     return _CACHE[key]
+
+
+def geometry(sp, w, h, eng=None):
+    """how a w x h picture is given to the model: {"resize": (w, h) or None, "pad", "pw", "ph": the padded picture, "tile": (w, h) or None (fixed-size
+    models), "shape": the input of one run}"""
+    eng = eng or {}
+    fixed = tuple(sp["fixed"]) if sp.get("fixed") else None
+    vsr = sp.get("vsr") or (eng.get("type") == "vsr" and not sp.get("checked"))
+    typed = eng.get("fixed_input") if not vsr and not fixed else None         # an exact size typed in the engine command
+    size, tile, pad = fixed or typed, None, 16
+    resize = None
+    if size:
+        small = size[0] < w or size[1] < h
+        if fixed and (eng.get("big") == "tile" or (small and eng.get("big") != "resize")) and (w, h) != fixed:
+            tile = fixed
+        else:
+            resize, pad = (tuple(size) if (w, h) != tuple(size) else None), 0
+            w, h = size
+    m = max(8, int(sp.get("multiple") or 8)) if not size else 1
+    if pad:
+        pw, ph = -(-(w + 2 * pad) // m) * m, -(-(h + 2 * pad) // m) * m
+        if sp.get("minimum") and not size:
+            pw, ph = max(pw, sp["minimum"]), max(ph, sp["minimum"])
+        if sp.get("square") and not size:
+            pw = ph = max(pw, ph)
+    else:
+        pw, ph = w, h
+    T = int(sp.get("frames") or eng.get("frames") or 5) if vsr else 1
+    lay = (sp.get("layout") if sp.get("layout") in ("5d", "4d") else "5d") if vsr else "image"
+    a, b = tile or (pw, ph)
+    c = int(sp.get("channels") or 3)
+    shape = (1, c, b, a) if not vsr else (1, T, c, b, a) if lay == "5d" else (1, c * T, b, a)
+    return {"resize": resize, "pad": pad, "pw": pw, "ph": ph, "tile": tile, "shape": shape, "vsr": (T, lay) if vsr else None}
 
 
 def _vsr_input(frames, layout):
@@ -673,38 +984,80 @@ def _vsr_output(o, T):
     return o
 
 
-def _probe_scale(path, w, h, eng=None, vsr=None):
-    """Output size of the model for a w x h input (one dummy run; builds the TensorRT engine if needed)."""
+def _luma(t):
+    return 0.299 * t[:, 0:1] + 0.587 * t[:, 1:2] + 0.114 * t[:, 2:3]
+
+
+class _Form:
+    """a padded RGB picture (0..1) -> the model's input, and the model's output -> RGB"""
+
+    def __init__(self, sp, eng, level=None):
+        self.sp, self.eng = sp, eng or {}
+        self.rg = sp["range"] if sp["kind"] in ("pytorch", "torchscript") else "1"       # (an .onnx has its range in the file, anymodel.run_file)
+        lv = sp.get("level") or {}
+        v = lv.get("default", 0) if level is None else level
+        self.level = max(0.0, min(1.0, float(v) / lv.get("unit", 255))) if sp.get("noise") else 0.0
+
+    def into(self, t, ref=None):
+        import torch
+        c = self.sp["colour"]
+        p = t.flip(1) if self.eng.get("bgr") else t
+        parts = [_luma(t)] if c == "gray" else [p, torch.ones_like(t[:, :1])] if c == "rgba" else [p]
+        if self.sp.get("noise"):
+            parts.append(torch.full_like(t[:, :1], self.level))
+        if self.sp.get("ref"):
+            q = t if ref is None else ref
+            parts.append(_luma(q) if c == "gray" else q.flip(1) if self.eng.get("bgr") else q)
+        x = torch.cat(parts, 1) if len(parts) > 1 else parts[0]
+        return x * 255 if self.rg == "255" else x * 2 - 1 if self.rg == "-1" else x
+
+    def back(self, o, t):
+        """t: the picture that went in (its colours, for a brightness model)"""
+        import torch
+        o = o / 255 if self.rg == "255" else (o + 1) / 2 if self.rg == "-1" else o
+        if o.shape[1] == 1:
+            if tuple(t.shape[-2:]) != tuple(o.shape[-2:]):
+                t = torch.nn.functional.interpolate(t, size=tuple(o.shape[-2:]), mode="bicubic", align_corners=False)
+            return t + (o.clamp(0, 1) - _luma(t))
+        o = o[:, :3]
+        return o.flip(1) if self.eng.get("bgr") else o
+
+
+def _probe(path, eng, g, form):
+    """The model's output size for the padded picture, from one run with a test picture (this builds the TensorRT engine if needed, and the
+    fp16 check compares on it - so it has to be a picture, not black)."""
     import torch
-    r = _runner(path, eng)
+    x = torch.from_numpy(anymodel.drawing(g["pw"], g["ph"]))[None].to(nnbackend.device())
+    x = form.into(x)
+    if g["vsr"]:
+        x = _vsr_input([x] * g["vsr"][0], g["vsr"][1])
     with _LOCK, torch.no_grad():
-        if vsr:
-            T, layout = vsr
-            o = _vsr_output(r(_vsr_input([torch.zeros(1, 3, h, w, device=nnbackend.device())] * T, layout)), T)
-        else:
-            o = r(torch.zeros(1, 3, h, w, device=nnbackend.device()))
+        o = _runner(path, eng)(x)
+        if g["vsr"]:
+            o = _vsr_output(o, g["vsr"][0])
+    if o.dim() != 4 or o.shape[1] not in (1, 3, 4):
+        raise RuntimeError(f"{os.path.basename(path)} doesn't give a picture (its result is {'x'.join(map(str, o.shape))})")
     return o.shape[-1], o.shape[-2]
 
 
-def run_model(rgb, path, strength=1.0, eng=None):
-    """rgb: RGBS clip. Returns RGBS at the model's output size."""
+def run_model(rgb, path, strength=1.0, eng=None, level=None, ref=None):
+    """rgb: RGBS clip. Returns RGBS at the model's output size. level: the noise level / strength of a model that takes one (None = its default);
+    ref: the second picture of a model that takes two (a clip of any size; None = the picture itself)."""
     import torch
-    inf = info(path)
-    fixed = inf["fixed"] or ((eng or {}).get("fixed_input") if not inf.get("vsr") else None)   # the model's own size, else one typed in the command
-    if fixed:
-        fw, fh = fixed
-        if (rgb.width, rgb.height) != (fw, fh):
-            rgb = core.resize.Spline36(rgb, fw, fh)
+    eng = eng or dict(ENGINE)
+    sp = anymodel.with_choices(anymodel.spec(path), eng)
+    if sp.get("problem"):
+        raise ValueError(f"{os.path.basename(path)} can't be used here. {sp['problem']} {sp.get('hint') or ''}".strip())
+    g = geometry(sp, rgb.width, rgb.height, eng)
+    if g["resize"]:
+        rgb = core.resize.Spline36(rgb, *g["resize"])
     w, h = rgb.width, rgb.height
-    h_ = h
-    pad = 0 if fixed else 16
-    pw, ph = (w + pad * 2 + 7) // 8 * 8 if pad else w, (h + pad * 2 + 7) // 8 * 8 if pad else h
-    es = eng or {}
-    vsr = None
-    if es.get("type") == "vsr" or inf.get("vsr"):
-        T = int(inf.get("frames") or es.get("frames") or 5)
-        vsr = (T, inf.get("layout") if inf.get("layout") in ("5d", "4d") else "5d")
-    ow, oh = _probe_scale(path, pw, ph, eng, vsr)
+    h_, pad, pw, ph, vsr = h, g["pad"], g["pw"], g["ph"], g["vsr"]
+    ref = ref if sp.get("ref") and not vsr else None
+    if ref is not None and (ref.width, ref.height) != (w, h):
+        ref = core.resize.Spline36(ref, w, h)
+    form = _Form(sp, eng, level)
+    ow, oh = _probe(path, eng, g, form)
     sx, sy = ow / pw, oh / ph
     out_w, out_h = int(round(w * sx)), int(round(h * sy))
     base = core.std.BlankClip(rgb, width=out_w, height=out_h, format=vs.RGBS)
@@ -719,7 +1072,8 @@ def run_model(rgb, path, strength=1.0, eng=None):
         if k > 0:
             return rgb[k:] + rgb[-1] * k
         return rgb
-    srcs = [shifted(k) for k in range(-r, r + 1)] if vsr else [rgb]
+    offs = list(range(-r, -r + T))                      # (an even number of frames: one more before than after; the output's frame T // 2 is the current one)
+    srcs = [shifted(k) for k in offs] if vsr else [rgb] + ([ref] if ref is not None else [])
 
     # Only the GPU work holds the lock: the frames are put together and the result copied into the output frame by
     # the calling thread (VapourSynth runs several at once), so the GPU is not idle while the CPU copies. Video models
@@ -738,7 +1092,7 @@ def run_model(rgb, path, strength=1.0, eng=None):
             gpu_cache.move_to_end(key)
             return gpu_cache[key]
         t = torch.from_numpy(h)[None].to(dev).clamp_(0, 1)
-        t = torch.nn.functional.pad(t, (pad, pw - w - pad, pad, ph - h_ - pad), mode="reflect") if pad else t
+        t = _mirror(t, pad, pw - w - pad, pad, ph - h_ - pad) if pad else t
         if key is not None:
             gpu_cache[key] = t
             while len(gpu_cache) > 2 * T + 2:
@@ -752,14 +1106,17 @@ def run_model(rgb, path, strength=1.0, eng=None):
         return b
 
     def proc(n, f):
-        hs = [host(x) for x in f[:T]] if vsr else [host(f[0])]
-        keys = [min(max(n + k, 0), n_fr - 1) for k in range(-r, r + 1)] if vsr else [None]
+        hs = [host(x) for x in f[:len(srcs)]]
+        keys = [min(max(n + k, 0), n_fr - 1) for k in offs] if vsr else [None] * len(hs)
         with _LOCK, torch.no_grad():
             ts = [to_gpu(hh, k) for hh, k in zip(hs, keys)]
             if vsr:
-                o = _vsr_output(_runner(path, eng)(_vsr_input(ts, vsr[1])), T)
+                mid = ts[r]
+                o = _vsr_output(_runner(path, eng)(_vsr_input([form.into(t) for t in ts], vsr[1])), T)
             else:
-                o = _runner(path, eng)(ts[0])
+                mid = ts[0]
+                o = _runner(path, eng)(form.into(mid, ts[1] if len(ts) > 1 else None))
+            o = form.back(o, mid)
             if pad:
                 o = o[..., int(pad * sy):int(pad * sy) + out_h, int(pad * sx):int(pad * sx) + out_w]
             o = o.clamp(0, 1)[0]

@@ -1,0 +1,30 @@
+name: Release notes
+
+# What is new in a version is written in docs/releases/<tag>.md. When one of these files changes on main, the text of that release on
+# the Releases page is replaced with it. A version that has no release yet is left out (the release job uses the file when it is built).
+on:
+  push:
+    branches: [main]
+    paths: ["docs/releases/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  notes:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Put each file on its release
+        run: |
+          for f in docs/releases/v*.md; do
+            tag=$(basename "$f" .md)
+            if gh release view "$tag" > /dev/null 2>&1; then
+              gh release edit "$tag" --notes-file "$f" && echo "$tag: updated"
+            else
+              echo "$tag: no release yet"
+            fi
+          done

@@ -20,6 +20,7 @@ function renderGpu() {
   $("gpuFound").textContent = (names ? "Found: " + names + ". " : "") +
     (state.gpu !== state.gpuSuggested ? "Suggested for this PC: " + (state.gpuKinds || {})[state.gpuSuggested] + ". " : "") +
     ({ rocm: "Needs the AMD graphics driver 26.2.2 or newer.", directml: "Runs on any DirectX 12 GPU; slower than TensorRT on NVIDIA. DUAL models need NVIDIA." }[state.gpu] || "");
+  $("gpuWarn").textContent = state.gpuNote || "";
 }
 
 function render() {

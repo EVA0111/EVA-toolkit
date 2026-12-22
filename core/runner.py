@@ -109,6 +109,22 @@ def _run(args, **kw):
                           creationflags=NO_WINDOW, **kw)
 
 
+def place(tmp, out, log):
+    """the finished file tmp takes the name out (an earlier export of that name is replaced only now). If that file is held
+    open - a player on Windows - the new one gets a free name beside it instead of being lost. Returns the final path."""
+    tmp, out = Path(tmp), Path(out)
+    try:
+        os.replace(tmp, out)
+        return out
+    except PermissionError:
+        n = 2
+        while (alt := out.with_name(f"{out.stem} ({n}){out.suffix}")).exists():
+            n += 1
+        os.replace(tmp, alt)
+        log(f"WARNING: {out.name} is open in another program and could not be replaced - saved as {alt.name}")
+        return alt
+
+
 # ---------------------------------------------------------------- probing
 
 IMAGE_EXT = (".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp", ".webp")
@@ -449,19 +465,20 @@ def audio_lag(src, src_t, out, out_t, sr=48000, window=4.0, search=1.0):
     return (pre - k / sr) * 1000, match
 
 
-def cut_audio(src, start_s, dur_s, out_path):
+def cut_audio(src, start_s, dur_s, out_path, run=None):
     """Stream-copy the episode's audio (bit-exact, no re-encode).
     -ss AFTER -i (output seeking): ffmpeg keeps the AC3 blocks from the episode start and gives the
     first block its true offset (0-32 ms), so the audio lands on the right millisecond when muxed.
     (-ss before -i jumps to an index point and was ~0.5 s early on DVD rips.)"""
     out_path = Path(out_path)
+    run = run or _run
     out_path.unlink(missing_ok=True)
     # all audio tracks + all subtitle tracks, original codecs, original languages/titles
-    r = _run([TOOLS["ffmpeg"], "-hide_banner", "-v", "error", "-y", "-i", src, "-ss", f"{start_s:.6f}",
+    r = run([TOOLS["ffmpeg"], "-hide_banner", "-v", "error", "-y", "-i", src, "-ss", f"{start_s:.6f}",
               "-t", f"{dur_s:.6f}", "-map", "0:a?", "-map", "0:s?", "-c", "copy",
               str(out_path)])
     if r.returncode != 0:     # some subtitle formats refuse to be cut -> retry with audio only
-        r = _run([TOOLS["ffmpeg"], "-hide_banner", "-v", "error", "-y", "-i", src, "-ss", f"{start_s:.6f}",
+        r = run([TOOLS["ffmpeg"], "-hide_banner", "-v", "error", "-y", "-i", src, "-ss", f"{start_s:.6f}",
                   "-t", f"{dur_s:.6f}", "-map", "0:a?", "-c", "copy", str(out_path)])
     return r.returncode == 0 and out_path.exists() and out_path.stat().st_size > 0
 
@@ -734,6 +751,22 @@ class JobRunner:
         if self.cancelled:
             raise Cancelled()
 
+    def _add(self, *procs):
+        """processes Stop has to end; Stop pressed while they were starting ends them at once (they ran on to the end)"""
+        self.proc = [p for p in self.proc if p.poll() is None] + list(procs)
+        if self.cancelled:
+            self.cancel()
+
+    def tool(self, args):
+        """run a tool to its end like _run, but Stop ends it"""
+        self._check()
+        p = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                             encoding="utf-8", errors="replace", creationflags=NO_WINDOW)
+        self._add(p)
+        text = p.communicate()[0]
+        self._check()
+        return subprocess.CompletedProcess(args, p.returncode, text, "")
+
     def _stream(self, p, pattern):
         """Read a process stream (split on \\r and \\n) and report progress lines."""
         buf = ""
@@ -763,10 +796,11 @@ class JobRunner:
         return None
 
     def _py(self, cmd, job_path):
+        self._check()
         p = subprocess.Popen([python_exe(), "-I", "-W", "ignore", str(APP_DIR / "vsgraph.py"), cmd, job_path],
                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                              encoding="utf-8", errors="replace", creationflags=NO_WINDOW)
-        self.proc.append(p)
+        self._add(p)
         res = self._stream(p, "py")
         if p.wait() != 0:
             self._check()
@@ -997,7 +1031,7 @@ class JobRunner:
             if not out_png.is_file() or out_png.stat().st_size == 0:
                 raise RuntimeError("The image was not written")
             self.log(f"Done: {out_png}")
-            return
+            return str(out_png)
         pal = job_is_pal(job)
         # the probe estimates the frame count from the container's duration; a VOB's audio can run past the last
         # picture (VTS_02_1: 66392 estimated, 66348 decoded = 1.47 s): an episode ending "at the end" is clamped to
@@ -1053,6 +1087,7 @@ class JobRunner:
         import encoding
         enc = encoding.video_args(job)
         self.log("Encoder: " + encoding.describe(job))
+        self._check()
         vs_p = subprocess.Popen([TOOLS["vspipe"], "-c", "y4m", "-p", str(vpy), "-"],
                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=NO_WINDOW)
         ff_log = work / "ffmpeg.log"                      # to a file: a full stderr pipe could stall the encode
@@ -1063,7 +1098,7 @@ class JobRunner:
                                    "-an", str(video)],
                                   stdin=vs_p.stdout, stderr=ff_err_f, creationflags=NO_WINDOW)
             vs_p.stdout.close()
-            self.proc += [vs_p, ff]
+            self._add(vs_p, ff)
             import io
             vs_p.stderr = io.TextIOWrapper(vs_p.stderr, encoding="utf-8", errors="replace")
             self._stream(vs_p, "vspipe")
@@ -1123,14 +1158,14 @@ class JobRunner:
             segs.append((cur, end_src - cur))
             parts = []
             for i, (s0, ln) in enumerate(segs):
-                if ln > 0.02 and cut_audio(job["source"], s0, ln, work / f"audio_{i}.mka"):
+                if ln > 0.02 and cut_audio(job["source"], s0, ln, work / f"audio_{i}.mka", run=self.tool):
                     parts.append(work / f"audio_{i}.mka")
             has_audio = bool(parts)
             if len(parts) > 1:
                 args = [TOOLS["mkvmerge"], "-q", "-o", str(audio)]
                 for i, pth in enumerate(parts):
                     args += (["+"] if i else []) + [str(pth)]
-                rr = _run(args)
+                rr = self.tool(args)
                 has_audio = rr.returncode in (0, 1) and audio.exists()
             elif parts:
                 parts[0].replace(audio)
@@ -1138,13 +1173,14 @@ class JobRunner:
                 self.log("Clock jump in the source closed in every stream (" + ", ".join(f"{d:.3f} s at {tj:.1f} s" for tj, d in inside)
                          + "): sound and subtitles are cut there and joined")
         else:
-            has_audio = cut_audio(job["source"], start_s, dur_s, audio)
+            has_audio = cut_audio(job["source"], start_s, dur_s, audio, run=self.tool)
+        self._check()
         import encoding
         aa = encoding.audio_args(job)
         if has_audio and aa:
             self.log("Re-encoding audio: " + " ".join(aa))
             re_out = work / "audio_re.mka"
-            r = _run([TOOLS["ffmpeg"], "-hide_banner", "-v", "error", "-y", "-i", str(audio), "-map", "0", "-c", "copy", *aa, str(re_out)])
+            r = self.tool([TOOLS["ffmpeg"], "-hide_banner", "-v", "error", "-y", "-i", str(audio), "-map", "0", "-c", "copy", *aa, str(re_out)])
             if r.returncode == 0 and re_out.exists() and re_out.stat().st_size > 0:
                 os.replace(re_out, audio)
             else:
@@ -1223,7 +1259,8 @@ class JobRunner:
 
         # 4. mux
         self.log("Muxing...")
-        m = [TOOLS["mkvmerge"], "-q", "-o", str(out)]
+        part = out.with_name(out.stem + ".part" + out.suffix)      # an earlier export stays until the new one is complete
+        m = [TOOLS["mkvmerge"], "-q", "-o", str(part)]
         if job["mode"] == "vfr":
             m += ["--timestamps", f"0:{work / 'timecodes.txt'}"]
         elif src_tc is not None:
@@ -1253,9 +1290,13 @@ class JobRunner:
             m += [str(audio)]                                   # keeps each track's language/title
         # fonts and other attachments (e.g. for ASS subtitles), chapters are not copied (episode cut)
         m += ["-A", "-D", "-S", "-B", "-T", "--no-chapters", "--no-global-tags", job["source"]]
-        r = _run(m)
-        if r.returncode not in (0, 1):
-            raise RuntimeError("mkvmerge failed: " + r.stdout[-500:])
+        try:
+            r = self.tool(m)
+            if r.returncode not in (0, 1):
+                raise RuntimeError("mkvmerge failed: " + r.stdout[-500:])
+            out = place(part, out, self.log)
+        finally:
+            part.unlink(missing_ok=True)
         if has_audio:
             lags = verify_sync(job["source"], start_s, str(out), dur_s, tmap)
             if lags:

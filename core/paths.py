@@ -4,10 +4,16 @@
     runtime/   portable version only: python/, ffmpeg/, mkvtoolnix/   temp/  work folders (cache)
 Bundled tools in runtime/ are used first, so a portable copy runs without anything installed."""
 import os
+import sys
 
 CORE = os.path.dirname(os.path.abspath(__file__))
-ROOT = os.path.dirname(CORE)
-MODELS = os.path.join(ROOT, "models")
+PACKAGED = os.path.basename(CORE) == "_core"         # inside the installed `eva` package (tools/build_package.py)
+if PACKAGED:                                         # nothing is ever written into site-packages
+    _base = os.environ.get("LOCALAPPDATA") or os.environ.get("XDG_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache")
+    ROOT = os.environ.get("EVA_HOME") or os.path.join(_base, "eva-toolkit")
+else:
+    ROOT = os.path.dirname(CORE)
+MODELS = os.environ.get("EVA_MODELS") or (os.path.join(os.path.dirname(CORE), "models") if PACKAGED else os.path.join(ROOT, "models"))
 ENGINES = os.path.join(ROOT, "engines")
 TEMP = os.path.join(ROOT, "temp")
 RUNTIME = os.path.join(ROOT, "runtime")
@@ -26,10 +32,14 @@ def tool(*parts):
 
 
 # libraries some plugins need (FFTW, Visual C++ runtime): on PATH for this process too (the app's engine gets the same from main.js)
+# Both ways, always: Python and VapourSynth do not look at PATH for the libraries of a .pyd / plugin, only at registered folders (vspipe.exe has
+# its own folder, so python.exe's - where the msvc-runtime package puts the Visual C++ runtime - is registered too)
 _LIBS = os.path.join(MY_FILTERS, "plugins", "_libs")
-if os.path.isdir(_LIBS) and _LIBS.lower() not in os.environ.get("PATH", "").lower():
-    os.environ["PATH"] = _LIBS + os.pathsep + os.environ.get("PATH", "")
-    try:
-        os.add_dll_directory(_LIBS)
-    except (AttributeError, OSError):
-        pass
+for _d in (_LIBS, sys.prefix) if os.name == "nt" else ():
+    if os.path.isdir(_d):
+        if _d.lower() not in os.environ.get("PATH", "").lower().split(os.pathsep):
+            os.environ["PATH"] = _d + os.pathsep + os.environ.get("PATH", "")
+        try:
+            os.add_dll_directory(_d)
+        except (AttributeError, OSError):
+            pass

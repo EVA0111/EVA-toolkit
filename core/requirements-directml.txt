@@ -1,10 +1,9 @@
 # EVA toolkit for AMD and Intel GPUs through DirectML (any DirectX 12 GPU; Settings > Run on > DirectML).
 # The Dependencies window installs requirements.txt WITHOUT its NVIDIA lines (PyTorch for CUDA, TensorRT, Triton,
 # CUDA bindings, vapoursynth-mlrt-trt) and WITH the lines below: PyTorch for the CPU (it only prepares the frames;
-# the networks run in ONNX Runtime's DirectML provider on the GPU). Keep the versions in step with requirements.txt.
+# the networks run in ONNX Runtime's DirectML provider on the GPU: onnxruntime-directml in requirements.txt). Keep the versions in step with requirements.txt.
 --extra-index-url https://download.pytorch.org/whl/cpu
 --only-binary :all:
 
 torch==2.13.0+cpu
 torchvision==0.28.0+cpu
-onnxruntime-directml==1.24.4

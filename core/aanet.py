@@ -4,6 +4,9 @@ from the other) and resizing without a filter leave on outlines. Luma only, sing
 Trained (models/aanet_train.py) on clean HD anime / cartoon frames at DVD size whose second field was thrown
 away and rebuilt the way deinterlacers do it (line doubling, line average, cubic, edge-directed ELA; whole
 frame or only inside a soft mask), or which were resized without a low-pass. Target = the clean picture.
+v3 (2026-12-22): 75 % of v2's weights + 25 % of a network trained on from them with more live action and cartoon
+(models/aanet2_data.py, aanet2_train.py); alone that one was better on anime and live action but worse on cartoon, the
+mix is as good or better on all three (+0.1-0.2 dB).
 """
 import os
 import threading

@@ -539,7 +539,7 @@ body.busy .busy-dot { background: var(--accent); animation: pulse 1s ease-in-out
 .dialog.vsf-dlg { width: min(1180px, 95vw); height: 86vh; max-height: 86vh; overflow: hidden; }
 .vsf-dlg header { gap: 10px; }
 .vsf-dlg-for { color: var(--muted); font-size: 12.5px; }
-#vsfDlgSearch { height: 34px; background: var(--field); border: 1px solid var(--accent2); border-radius: var(--r); padding: 0 12px; font-size: 13.5px; flex: none; }
+#vsfDlgSearch { height: 34px; background: var(--field); border: 1px solid var(--accent2); border-radius: var(--r); padding: 0 12px 0 40px; font-size: 13.5px; flex: none; }
 .vsf-dlg-body { flex: 1; min-height: 0; display: grid; grid-template-columns: 220px 1fr; gap: 12px; }
 .vsf-cats { overflow-y: auto; display: flex; flex-direction: column; gap: 2px; padding-right: 4px; }
 .vsf-cat { display: flex; justify-content: space-between; align-items: center; gap: 8px; height: auto; min-height: 30px; padding: 4px 10px;
@@ -578,6 +578,10 @@ body.busy .busy-dot { background: var(--accent); animation: pulse 1s ease-in-out
 .vsf-args-table th { text-align: left; color: var(--muted); font-weight: 500; padding: 2px 16px 2px 0; }
 .vsf-args-table td { padding: 2px 16px 2px 0; }
 .vsf-warn { color: var(--warn); }
+.rf-list { display: flex; flex-wrap: wrap; gap: 4px 6px; align-items: center; min-width: 0; }
+.rf-chip { display: inline-flex; align-items: center; gap: 2px; padding: 1px 2px 1px 6px; border: 1px solid var(--line, #333); border-radius: 6px; font-size: 12px; }
+.rf-chip .rf-x { opacity: .6; padding: 0 4px; }
+.rf-chip .rf-x:hover { opacity: 1; }
 .vsf-args-table tr.clip-arg td:first-child { color: var(--accent); }
 .vsf-ai-bar { flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .vsf-ai-bar > button { height: 28px; padding: 0 10px; font-size: 12.5px; }

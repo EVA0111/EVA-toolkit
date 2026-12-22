@@ -1,10 +1,12 @@
 """RepairNet in the app: halos / ringing / echoes + colour bleed in ONE pass, in place of HaloNet + ChromaNet.
-(models/repairnet_core.py, trained by models/repairnet_train.py on models/repairnet_gen.py data.)
+(v3, 2026-12-22: models/repairnet_core.py RepairNet3, trained by models/repairnet3_train.py; v1 weights still load, they
+are told apart by the number of inputs.)
 
-The network also repairs MPEG damage, but on real discs BlockNet does that better (Shin Hakkenden grid 1.18 vs 1.34),
-so the chain is: BlockNet (MPEG repair step) -> ... -> colour shift -> RepairNet (halos + bleed, dials).
-Measured on real frames (Simpsons S1, Shin Hakkenden, Bleach 190) against BlockNet + HaloNet + ChromaNet: rims beside
-ink lines 1.5 -> 1.0 levels, line darkness kept (116 = DVD), block grid 1.13 -> 1.08 / 1.18 -> 1.15, one pass fewer.
+MPEG damage is BlockNet's job, RepairNet leaves it alone: BlockNet (MPEG repair step) -> ... -> colour shift -> RepairNet
+(halos + tertiary lines + bleed, dials).
+Measured v1 -> v3: fine detail kept on a clean picture 98.8 / 74.0 / 95.1 -> 99.9 / 99.1 / 98.8 % (anime / cartoon / live
+action), colour bleed removed 37 / 33 / 27 -> 48 / 46 / 45 %, fine texture kept on six real discs 80-93 -> 93-99.6 %, third
+line beside the outlines of a badly affected disc (-2.1 % on the disc) -1.6 -> -1.2 %, drawn screentones kept 98.5 -> 98.9 %.
 Its luma goes through halonet._guard (ink-line cores keep their darkness, small highlights their brightness).
 
 Dials: halo 0..1 (0 = leave halos), bleed 0..1 (0 = leave the colour smear). Input: any YUV clip; output YUV444P16
@@ -38,7 +40,7 @@ def _gpu():
 
 
 def available():
-    if not os.path.isfile(MODEL) or not os.path.isfile(os.path.join(paths.MODELS, "repairnet_core.py")):
+    if not os.path.isfile(MODEL) or not (paths.PACKAGED or os.path.isfile(os.path.join(paths.MODELS, "repairnet_core.py"))):
         return False
     try:
         import torch  # noqa: F401
@@ -53,15 +55,21 @@ def _net():
         import torch
         if paths.MODELS not in sys.path:
             sys.path.insert(0, paths.MODELS)
-        from repairnet_core import RepairNet
+        from repairnet_core import RepairNet, RepairNet3
         dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        net = RepairNet()
-        net.load_state_dict(torch.load(MODEL, map_location="cpu", weights_only=True))
+        sd = torch.load(MODEL, map_location="cpu", weights_only=True)
+        net = RepairNet3() if sd["inp.weight"].shape[1] == 14 else RepairNet()
+        net.load_state_dict(sd)
         net = net.to(dev).eval()
         if dev.type == "cuda":
             net = net.half()
         _NET = (net, dev)
     return _NET
+
+
+def _full_colour():
+    """True for v3 weights (RepairNet3: colour folded 2x2 into 8 input channels instead of 2 planes at half size)"""
+    return hasattr(_net()[0], "full_colour")
 
 
 def repairnet(clip, halo=1.0, bleed=1.0):
@@ -72,9 +80,10 @@ def repairnet(clip, halo=1.0, bleed=1.0):
     W, H = c.width, c.height
     Hp, Wp = -(-H // 16) * 16, -(-W // 16) * 16                  # the U-Net needs multiples of 16
     yf = core.std.ShufflePlanes(c, 0, vs.GRAY)
-    # 4:2:0 colour for the network (the DVD's own resolution; training averaged 2x2)
-    uf = core.resize.Bilinear(core.std.ShufflePlanes(c, 1, vs.GRAY), W // 2, H // 2)
-    vf = core.resize.Bilinear(core.std.ShufflePlanes(c, 2, vs.GRAY), W // 2, H // 2)
+    uf, vf = core.std.ShufflePlanes(c, 1, vs.GRAY), core.std.ShufflePlanes(c, 2, vs.GRAY)
+    k = 1 if _full_colour() else 2                               # v3: colour at full resolution; v1: at the DVD's own 4:2:0
+    if k == 2:                                                   # (training averaged 2x2)
+        uf, vf = (core.resize.Bilinear(p, W // 2, H // 2) for p in (uf, vf))
     cache, clock, busy = OrderedDict(), threading.Lock(), {}
 
     def run(n, fy, fu, fv):
@@ -105,11 +114,11 @@ def repairnet(clip, halo=1.0, bleed=1.0):
                     uv = (torch.stack([g(au), g(av)]) - 128) / 224
                     if (Hp, Wp) != (H, W):
                         y = torch.nn.functional.pad(y[None, None], (0, Wp - W, 0, Hp - H), mode="reflect")[0, 0]
-                        uv = torch.nn.functional.pad(uv[None], (0, (Wp - W) // 2, 0, (Hp - H) // 2), mode="reflect")[0]
+                        uv = torch.nn.functional.pad(uv[None], (0, Wp // k - uv.shape[2], 0, Hp // k - uv.shape[1]), mode="reflect")[0]
                     ty = y[None, None]
                     oy, oc = net_(ty.to(dt), uv[None].to(dt), torch.tensor([[halo, bleed]], device=dev, dtype=dt))
                     oy = halonet._guard(ty, oy.float().clamp(-0.1, 1.1))[0, 0, :H, :W] * 219 + 16
-                    oc = oc.float()[0, :, :H // 2, :W // 2] * 224 + 128
+                    oc = oc.float()[0, :, :H // k, :W // k] * 224 + 128
                     q = lambda a: (a * 256).round().clamp(0, 65535).to(torch.int32).cpu().numpy().astype(np.uint16)
                     return q(oy), q(oc[0]), q(oc[1])
             res = _gpu().submit(work).result()
@@ -131,7 +140,8 @@ def repairnet(clip, halo=1.0, bleed=1.0):
         return core.std.ModifyFrame(base, clips=[base, yf, uf, vf], selector=sel)
 
     yo = plane(0, yf)
-    uo = core.resize.Spline36(plane(1, uf), W, H)                 # back to 4:4:4 for the rest of the chain
-    vo = core.resize.Spline36(plane(2, vf), W, H)
+    uo, vo = plane(1, uf), plane(2, vf)
+    if k == 2:                                                   # back to 4:4:4 for the rest of the chain
+        uo, vo = (core.resize.Spline36(p, W, H) for p in (uo, vo))
     out = core.std.ShufflePlanes([yo, uo, vo], [0, 0, 0], vs.YUV)
     return core.std.CopyFrameProps(out, c)

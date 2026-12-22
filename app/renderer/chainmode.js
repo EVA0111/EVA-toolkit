@@ -43,8 +43,9 @@ function initRepairModes() {
 const STEPS = {
   telecine: { name: "Telecine & interlacing", main: ["scan", "mode", "order"] },
   composite: { name: "Dots & rainbows", main: ["ai_model", "crawl", "rainbow"],
-    isOn: () => [S.crawl, S.rainbow, S.composite, S.ai_model].some((v) => v && v !== "off"),
-    off: { crawl: "off", rainbow: "off", composite: "off", ai_model: "off" }, on: { ai_model: "precise", crawl: "normal", rainbow: "normal" } },
+    // the model alone does nothing: it takes its strength from Dot crawl / Rainbows. It is your choice for every source, so the switch leaves it
+    isOn: () => [S.crawl, S.rainbow, S.composite].some((v) => v && v !== "off"),
+    off: { crawl: "off", rainbow: "off", composite: "off" }, on: () => ({ ...(S.ai_model === "off" ? { ai_model: "precise" } : {}), crawl: "normal", rainbow: "normal" }) },
   compression: { name: "MPEG blocks", main: ["deblock"], isOn: () => S.deblock && S.deblock !== "off", off: { deblock: "off" }, on: { deblock: "normal" } },
   halos: { name: "Halos", main: ["ghost", "halo_method", "ghost_strength"], isOn: () => S.ghost && S.ghost !== "off", off: { ghost: "off" }, on: { ghost: "auto" } },
   colour: { name: "Colour fix", main: ["sx", "sy", "bleed"],
@@ -77,7 +78,7 @@ function stepSwitch(gid, on) {
     for (const [k, v] of Object.entries(st.off)) changed(k, structuredClone(v));
   } else {
     const back = S.stepSaved[gid];
-    const vals = back && Object.keys(back).length ? back : st.on;
+    const vals = back && Object.keys(back).length ? back : typeof st.on === "function" ? st.on() : st.on;
     for (const [k, v] of Object.entries(vals)) changed(k, k === "sharp" ? { ...(S.sharp || {}), ...v } : structuredClone(v));
     delete S.stepSaved[gid];
   }
@@ -90,8 +91,6 @@ function simpleDecorate() {
     const gid = g.dataset.gid, st = STEPS[gid], head = g.querySelector(".group-head");
     if (!head) continue;
     if (st) {
-      const h3 = head.querySelector("h3");
-      if (h3 && h3.textContent !== st.name) h3.textContent = st.name;
       // the main settings stay, the rest is "more"
       for (const f of g.querySelectorAll(".field")) {
         if (f.closest(".rng-box")) continue;

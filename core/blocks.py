@@ -554,8 +554,8 @@ _def("output", "Output", "Output", run_output, [],
 _def("vs", "VapourSynth filter", "VapourSynth", run_vs, [], desc="A plugin function.")
 
 
-AI_EXT = (".onnx",)                                   # what the model library lists (+ DUAL .safetensors / .engine, see ai_models)
-AI_EXT_ALL = (".onnx", ".pth", ".safetensors", ".engine")           # what a saved workflow may still run
+AI_EXT = (".onnx", ".pth", ".safetensors", ".pt", ".ckpt")           # what the model library lists (+ .engine: DUAL ones, or a file you added yourself)
+AI_EXT_ALL = AI_EXT + (".engine",)
 
 
 def _ai_preset(path, preset):
@@ -572,65 +572,74 @@ def _ai_preset(path, preset):
     return aiupscale.engine_settings({"engine": eng})
 
 
+def ai_engine(path, engine=None, preset="auto"):
+    """the engine settings of a model node: the ones chosen (precision left open = the model's own), else a preset"""
+    import aiupscale
+    if not isinstance(engine, dict) or not engine:
+        return _ai_preset(path, preset)
+    if not engine.get("precision") and not engine.get("args"):
+        engine = {k: v for k, v in engine.items() if k != "mix"}
+        engine = {**{k: v for k, v in _ai_preset(path, "auto").items() if k in ("precision", "opt_level", "tf32")}, **engine}
+    return aiupscale.engine_settings({"engine": engine})
+
+
 def build_ai_engine(path, engine, w, h, backend="tensorrt", dml_device=None):
     """build (and check) the TensorRT engine of a model now, for a w x h picture - as the first frame would"""
     import aiupscale
     import nnbackend
     nnbackend.set_backend(backend or "tensorrt", dml_device)
-    eng = aiupscale.engine_settings({"engine": engine or {}})
-    import time
-    t0 = time.time() - 2
+    eng = ai_engine(path, engine)
+    aiupscale.forget_notes(path)                          # asked for by hand: also what did not work before is tried again
     rgb = core.std.BlankClip(format=vs.RGBS, width=int(w), height=int(h), length=8, color=[0.5, 0.5, 0.5])
     out = aiupscale.run_model(rgb, path, 1.0, eng)
     out.get_frame(3)
     res = {"w": out.width, "h": out.height, "precision": eng.get("precision")}
-    r = aiupscale._runner(path, eng)                      # a precision TensorRT could not build is replaced by the next one (bf16 -> fp16 -> fp32)
-    while getattr(r, "fallback", None) is not None and hasattr(r.fallback, "eng"):
-        r = r.fallback
-    used = getattr(r, "eng", {}).get("precision") or res["precision"]
-    res["used_precision"] = used
-    if used != res["precision"]:
-        res["note"] = (f"{str(res['precision']).upper()} could not be built for {os.path.basename(path)}: an {used.upper()} engine is used instead"
-                       + (" (an FP32 engine was built next to it to check the FP16 one)." if used == "fp16" else "."))
-    import dualmodel
-    if dualmodel.is_dual(path):                           # its engine was built by dual-convert (an error would have stopped above)
-        res["built"] = True
-    elif (backend or "tensorrt") == "tensorrt":          # did TensorRT really make an engine? (a failed build falls back to PyTorch without a word)
-        import engines
-        stem = "user_" + os.path.splitext(os.path.basename(path))[0][:40]
-        try:
-            res["built"] = any(n.startswith(stem) and n.endswith(".engine") and os.path.getmtime(os.path.join(engines.ENGINE_DIR, n)) >= t0
-                               for n in os.listdir(engines.ENGINE_DIR))
-        except OSError:
-            res["built"] = False
+    m = aiupscale._runner(path, eng)
+    first, last = m.run, m.last()                         # an option that could not be built, or was not exact enough, hands over to the next one
+    res["used_precision"] = (getattr(last, "eng", None) or {}).get("precision") or res["precision"]
+    if last is not first:
+        import mixes
+        name = lambda x: mixes.NAMES.get(mixes.option_of(dict(x.eng, args="", opt_level=3)), x.eng["precision"].upper())
+        c = getattr(first, "fp16_check", None) or {}
+        res["note"] = (f"{name(first)} would change the picture by {c['mean_diff']:.1f} levels, so {name(last)} is used" if c.get("ok") is False and c.get("mean_diff") is not None
+                       else f"{name(first)} could not be built for {os.path.basename(path)}, so {name(last)} is used")
+    u = aiupscale.run_note(path).get("used") or {}        # which program runs it now (TensorRT failed: the next one took over)
+    res.update(on=u.get("on") or "", why=u.get("why") or "", tiles=u.get("tiles"), built=(u.get("on") or "").startswith("TensorRT"))
     return res
 
 
 def run_ai(clip, job, p, ctx):
-    """Your own AI model (aiupscale.py): ONNX from VapourKit / chaiNNer (TensorRT), .pth / .safetensors (spandrel,
-    PyTorch). Upscalers make the picture bigger (the chain continues at that size; Crop follows), 1x models restore.
+    """Your own AI model (aiupscale.py): .onnx, .pth, .safetensors, .pt, .ckpt. What it wants is found out by anymodel.py. Upscalers make the picture bigger (the chain continues at that size; Crop follows), 1x models restore.
     Settings: model (path), strength 0..1 (blend with a plain resize), preset (auto = the model's own precision, or
     an aiupscale.PRESETS name: balanced, max_speed, quick_build, safe_speed, exact), colour_fix (wavelet:
-    the model's detail with the colour / brightness of its input)."""
+    the model's detail with the colour / brightness of its input), noise (models with a noise level: 0..255, or 0..100 for a
+    strength; empty = the model's default), reference (models that take a second picture: @self, @node, @place, @group or @prev)."""
     import os
     import aiupscale
+    import anymodel
     import nnbackend
     a = dict(p.get("args") or {})
     path = str(a.get("model") or "").strip().strip('"')
     if not path or not os.path.isfile(path):
         raise FileNotFoundError(f"AI model not found: {path or '(no model chosen)'}")
     if os.path.splitext(path)[1].lower() not in AI_EXT_ALL:
-        raise ValueError("AI model: .onnx, .pth, .safetensors or a DUAL .engine")
+        raise ValueError("AI model: .onnx, .pth, .safetensors, .pt or .ckpt")
     nnbackend.set_backend(_v().opt(job, "backend"))
-    if isinstance(p.get("engine"), dict):              # the engine dialog (VapourKit-style): switches + trtexec command
-        eng = aiupscale.engine_settings({"engine": p["engine"]})
-    else:
-        eng = _ai_preset(path, str(a.get("preset") or "auto"))
+    eng = ai_engine(path, p.get("engine"), str(a.get("preset") or "auto"))       # the library's choices, or the engine dialog's trtexec command
     fmt = clip.format
     matrix = "709" if clip.height > 576 else "170m"
     yuv = fmt.color_family == vs.YUV
     rgb = core.resize.Bicubic(clip, format=vs.RGBS, matrix_in_s=matrix) if yuv else core.resize.Bicubic(clip, format=vs.RGBS)
-    out = aiupscale.run_model(rgb, path, max(0.0, min(1.0, float(a.get("strength") or 1.0))), eng)
+    sp = anymodel.spec(path)
+    lv = str(a.get("noise") or "").strip()
+    ref = None
+    if sp.get("ref"):
+        name = CLIP_REFS.get(str(a.get("reference") or "@group").strip())
+        if name is None:
+            raise ValueError("AI model: reference is @self (the same picture), @node (before the node above), @place (before all nodes here), @group or @prev")
+        rc = _ref_clip(name, clip, ctx)
+        ref = core.resize.Bicubic(rc, format=vs.RGBS, matrix_in_s=matrix) if rc.format.color_family == vs.YUV else core.resize.Bicubic(rc, format=vs.RGBS)
+    out = aiupscale.run_model(rgb, path, max(0.0, min(1.0, float(a.get("strength") or 1.0))), eng, float(lv) if lv else None, ref)
     if str(a.get("colour_fix") or "off").lower() in ("on", "1", "true", "yes"):
         out = core.std.Expr(aiupscale.wavelet_colour_fix(out, rgb, 5, 1.0), "x 0 max 1 min")   # (the model's own result is clamped on the GPU)
     res = core.resize.Bicubic(out, format=vs.YUV444P16, matrix_s=matrix, dither_type="error_diffusion") if yuv else out
@@ -638,35 +647,37 @@ def run_ai(clip, job, p, ctx):
 
 
 def ai_models(dirs=(), files=()):
-    """the model files in the given folders (not their subfolders) and the single files, for the filter window"""
+    """the model files in the given folders (not their subfolders) and the single files, for the model library. check = what an earlier check
+    found (None: not checked yet, the window asks for it: ai_model_check)"""
     import os
+    import anymodel
+    import dualmodel
     seen, out = set(), []
-    def add(path, src):
+
+    def add(path, src, single=False):
         k = os.path.normcase(os.path.abspath(path))
         if k in seen or not os.path.isfile(path):
             return
-        if not path.lower().endswith(AI_EXT):             # DUAL checkpoints and the engines of dual-convert (dualmodel.py) are models too
-            import dualmodel
-            if not dualmodel.is_dual(path):
-                return
+        if path.lower().endswith(".engine") and not single and not dualmodel.is_dual(path):
+            return                                       # a folder of another program's finished engines: they load nowhere else
         seen.add(k)
         name = os.path.basename(path)
-        m = re.match(r"(\d+)x", name.lower())
+        c = anymodel.kept(path)
         out.append({"path": path, "file": name, "folder": src, "mb": round(os.path.getsize(path) / 2 ** 20, 1),
-                    "scale": int(m.group(1)) if m else None})
+                    "scale": c["scale"] if c else anymodel.name_scale(path), "check": dict(c, words=anymodel.words(c)) if c else None})
     for d in dirs or ():
         try:
             for n in sorted(os.listdir(d), key=str.lower):
-                if n.lower().endswith(AI_EXT + (".safetensors", ".engine")):
+                if n.lower().endswith(AI_EXT_ALL):
                     add(os.path.join(d, n), d)
         except OSError:
             pass
     for f in files or ():
-        add(f, os.path.dirname(f))
+        add(f, os.path.dirname(f), True)
     return out
 
 
-_def("ai", "AI model", "AI", run_ai, [], desc="Your own AI upscale / restore model (ONNX, .pth, .safetensors).")
+_def("ai", "AI model", "AI", run_ai, [], desc="Your own AI upscale / restore model (.onnx, .pth, .safetensors, .pt, .ckpt).")
 
 # ---------------------------------------------------------------- your own filters (my_filters\)
 # Every function in my_filters\*.py whose first argument is the clip is a filter of the window's "Your own filters"
@@ -821,7 +832,7 @@ def vs_catalogue():
     return res
 
 
-CLIP_REFS = {"@group": "group", "@prev": "prev", "@self": "current"}
+CLIP_REFS = {"@group": "group", "@prev": "prev", "@self": "current", "@node": "node", "@place": "place"}
 
 
 def _tokens(x, c):
@@ -851,9 +862,10 @@ def _match(ref, c):
 
 
 def _ref_clip(name, c, ctx):
-    """group = the picture as it entered the filter group, prev = before the previous filter, current = this filter's input"""
+    """group = the picture as it entered the filter group, prev = before the previous filter, current = this filter's input,
+    node = before the node above (also when that is a node of its own), place = before all nodes at this place"""
     ctx = ctx or {}
-    r = {"group": ctx.get("group_in"), "prev": ctx.get("prev_in"), "current": c}[name] or c
+    r = {"group": ctx.get("group_in"), "prev": ctx.get("prev_in"), "current": c, "node": ctx.get("node_in"), "place": ctx.get("place_in")}[name] or c
     return _match(r, c)
 
 

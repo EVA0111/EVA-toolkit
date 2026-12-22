@@ -6,7 +6,7 @@
 "use strict";
 
 const PICK = { items: [], cats: [], cat: "all", chip: "all", sel: null, showUntested: false, added: 0, host: null,
-               eng: {}, engOpen: {}, building: null, src: {} };     // eng: model path -> the engine settings chosen in the library (used when the model is added)
+               eng: {}, engOpen: {}, building: null, src: {} };     // eng: model path -> the settings chosen in the library (used when the model is added), src: entry -> file; both kept (mlKeep)
 // app stages that make sense as an extra step anywhere (the ones every chain has - source, IVTC, output, the grade,
 // crop / size - stay in their Guided panels)
 const PICK_EVA_OK = new Set(["deblend_ai", "aa", "cleanup", "xtalk", "deblock", "halos", "chroma", "neutral", "stab", "still_lock",
@@ -27,6 +27,7 @@ const PICK_ICON = { eva: ["◆", "#5b6cf0"], tpl: ["{ }", "#7a6a2c"], ai: ["✦"
   mask: ["◧", "#8a5fbf"], meas: ["▥", "#555e74"], txt: ["T", "#555e74"], adv: ["ƒ", "#555e74"], dist: ["∿", "#b4566a"], tile: ["▦", "#7a6a2c"] };
 function pickStore(k, d) { try { return JSON.parse(localStorage.getItem(k) || "null") || d; } catch { return d; } }
 function pickSave(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch { /* no storage */ } }
+PICK.eng = pickStore("mlEng", {}); PICK.src = pickStore("mlSrc", {});
 function pickId(f) { return f.pickId || `${f.kind}:${f.call || ""}:${f.path || f.id || ""}`; }
 function pickSrc(f) {
   return { eva: "EVA stage", tpl: "Code template", ai: f.fmts || (f.path ? (f.path.split(".").pop() || "").toUpperCase() : "AI model"), my: "Your filter", node: "Your custom filter", code: "Python", jet: "vs-jetpack" }[f.kind]
@@ -37,7 +38,7 @@ function aiResolve(f) {
   if (f.kind !== "ai" || !f.variants) return f;
   const w = S.info ? S.info.width : 0, h = S.info ? S.info.height : 0;
   const v = (PICK.src[f.pickId] && f.variants.find((x) => x.path === PICK.src[f.pickId])) || aiAuto(f, w, h);
-  return { ...f, path: v.path, file: v.file, mb: v.mb, defaults: { ...(f.defaults || {}), model: v.path } };
+  return { ...f, path: v.path, file: v.file, mb: v.mb, check: v.check, defaults: { ...(f.defaults || {}), model: v.path } };
 }
 function pickDesc(f) { return (f.doc || f.note || "").trim() || (["eva", "tpl"].includes(f.kind) ? "" : vsfCatInfo(f.group)[1]); }
 function pickText(f) { return `${f.name} ${f.call || ""} ${pickDesc(f)} ${(f.args || []).map((a) => a.name).join(" ")}`; }
@@ -285,39 +286,11 @@ async function pickEnginesDraw(f, host) {
   if (!PICK.sel || PICK.sel.pickId !== f.pickId) return;                      // another model was picked meanwhile
   host.textContent = "";
   if (r.error) { host.appendChild(el("div", "dim small", r.error)); return; }
-  if (typeof ML !== "undefined") { ML.status[f.path] = mlSummary(r.engines); mlBadges(); }      // the library table shows what this pane found
   const head = el("div", "pe-sec"); head.append(el("span", null, "ENGINE"), el("i"), el("span", "dim", `TensorRT · ${r.gpu} · ${r.trt}`)); host.appendChild(head);
-  const mi = r.model.info || {}, chips0 = el("div", "pe-chips");
-  for (const t of [mi.kind === "onnx" ? "ONNX" : `PyTorch${mi.arch ? " · " + mi.arch : ""}`, mi.scale ? `${mi.scale}x` : null, mi.fixed ? `fixed input ${mi.fixed[0]}×${mi.fixed[1]}` : "any input size",
-                   mi.vsr ? `video model: ${mi.frames || "?"} frames in` : null, `model file: ${mi.precision || "?"}`, `${r.model.mb} MB`]) if (t) chips0.appendChild(el("span", "bd", t));
-  if (r.input) chips0.appendChild(el("span", "bd ok", `for this video: input ${r.input.join("×")}`));
-  host.appendChild(chips0);
-  if (S.backend && S.backend !== "tensorrt") host.appendChild(el("div", "dim small", "Engines are used with the TensorRT backend (Settings)."));
+  const mi = r.model.info || {};
   const refresh = () => pickEngines(f, host);
   const eng = r.engines, anyCurrent = eng.some((e) => e.current);
   const B = PICK.building;
-  if (B && B.path === f.path) {                     // a build asked for here is running: its progress
-    const bx = el("div", "pe-build");
-    const top = el("div", "pe-build-top");
-    const stop = el("button", "pe-stop", "Stop"); stop.title = "Stop the build"; stop.onclick = () => rpc("cancel", {}).catch(() => {});
-    top.append(el("b", null, "⚒ Building the engine…"), stop);
-    const bar = el("div", "pe-bar big"), fill = el("i"); fill.id = "peBuildFill"; bar.appendChild(fill);
-    const txt = el("div", "pe-s"); txt.id = "peBuildText";
-    bx.append(top, bar, txt); host.appendChild(bx);
-    pickEngineProgressUi();
-  }
-  if (!(B && B.path === f.path) && !(S.backend && S.backend !== "tensorrt")) {      // the one thing most people come here for
-    const fit = eng.find((e) => e.usable && e.fits), bar2 = el("div", "pe-now");
-    if (fit) {
-      bar2.append(el("span", "bd ok", "✓ Engine ready for this video"), el("span", "dim small", `${fit.precision.toUpperCase()} · ${engShape(fit)} · ${fit.mb} MB`));
-    } else {
-      const go = el("button", "primary", `⚒ Build the engine for this video${r.input ? " (" + (mi.fixed ? r.input[3] + "×" + r.input[2] : r.input[3] - 32 + "×" + (r.input[2] - 32)) + ")" : ""}`);
-      go.title = "Builds it now with the build settings below, so nothing waits when you export or play (once, up to a few minutes; Stop is on the bar)";
-      go.onclick = () => pickEngineChosen(f, PICK.eng[f.path] || { ...r.settings, profile: undefined }, true, refresh, true);
-      bar2.append(go, el("span", "dim small", "or pick one that is built, below"));
-    }
-    host.appendChild(bar2);
-  }
   // Automatic
   const auto = el("div", "pe-opt" + (anyCurrent ? "" : " sel"));
   auto.append(el("span", "pe-r"));
@@ -328,7 +301,7 @@ async function pickEnginesDraw(f, host) {
   edit.onclick = (e) => { e.stopPropagation(); vsfEnginePending(f.path, f.name, { ...r.settings, profile: undefined }, (e2, build) => pickEngineChosen(f, e2, build, refresh)); };
   set.appendChild(edit); am.appendChild(set);
   auto.append(am, el("span", "bd", "default"));
-  auto.onclick = () => { delete PICK.eng[f.path]; refresh(); };
+  auto.onclick = () => { delete PICK.eng[f.path]; mlKeep(); mlAfterBuild(); };
   host.appendChild(auto);
   if (!eng.length) host.appendChild(el("div", "pe-s", "No engine of this model is built yet."));
   // the built ones
@@ -341,7 +314,7 @@ async function pickEnginesDraw(f, host) {
     const chip = (t, c) => chips.appendChild(el("span", "bd" + (c ? " " + c : ""), t));
     if (e.current) chip("in use", "ac"); else if (e.fits) chip("matches this video", "ok"); else if (e.usable && !e.dynamic) chip("for another picture size");
     if (!e.usable) chip(e.why, "wa");
-    chip(e.precision); chip(engShape(e)); chip(`level ${e.opt_level}`); chip(`${e.mb} MB`); chip(`built ${e.built}`);
+    chip(ML.names[e.option] || e.precision); chip(engShape(e)); chip(`level ${e.opt_level}`); chip(`${e.mb} MB`); chip(`built ${e.built}`);
     if (e.meta && e.meta.seconds) chip(`${Math.floor(e.meta.seconds / 60)} min ${Math.round(e.meta.seconds % 60)} s to build`);
     m.appendChild(chips);
     const btns = el("span", "pe-btns");
@@ -358,14 +331,14 @@ It is built again the next time it is needed.`)) return;
     row.append(m, btns);
     if (e.usable) row.onclick = async () => {
       const p = await rpc("ai_engine_pick", { model: f.path, file: e.file });
-      if (p.engine) { PICK.eng[f.path] = p.engine; refresh(); }
+      if (p.engine) { PICK.eng[f.path] = p.engine; mlKeep(); mlAfterBuild(); }
       if (!e.dynamic && !e.fits) status(`That engine is for ${mi.fixed ? e.shape[3] : e.shape[3] - 32} × ${mi.fixed ? e.shape[2] : e.shape[2] - 32} pictures: its settings are used, and each picture size gets the engine that matches it.`);
     };
     host.appendChild(row);
     if (PICK.engOpen[e.file]) {
       const d = el("div", "pe-detail");
       const L = (k, v) => d.append(el("span", "dim", k), el("span", "mono", String(v)));
-      L("file", e.file); L("precision", e.precision + (e.precision === "fp32" ? (e.tf32 ? " (TF32 on)" : " (TF32 off)") : "")); L("optimisation level", e.opt_level);
+      L("file", e.file); L("precision", (ML.names[e.option] ? ML.names[e.option] + ", " : "") + e.precision + (e.mix ? " with FP32 layers" : "") + (e.precision === "fp32" ? (e.tf32 ? " (TF32 on)" : " (TF32 off)") : "")); L("optimisation level", e.opt_level);
       if (e.meta && e.meta.workspace) L("workspace", `${e.meta.workspace} MB`);
       if (e.dynamic) L("sizes (min / opt / max)", `${e.dynamic.min.join("×")} / ${e.dynamic.opt.join("×")} / ${e.dynamic.max.join("×")}`); else L("input", (e.shape || []).join("×"));
       L("TensorRT", e.trt); L("GPU", e.gpu); L("size", `${e.mb} MB`); L("built", e.built + (e.meta && e.meta.seconds ? ` · ${e.meta.seconds} s` : " · build time not recorded"));
@@ -439,37 +412,27 @@ function aiGroupSection(f) {                         // the side pane: which gro
   else { const n = el("button", "pick-gchip add", "+ New group"); n.onclick = () => { PICK.newGroupFor = f.name; pickSide(); }; row.appendChild(n); }
   box.appendChild(row); return box;
 }
-function aiSourceSection(f) {                      // which file of this model is used: one row per file, you choose (the best fit is only the one shown chosen first)
-  const box = el("div", "pe-src"), w = S.info ? S.info.width : 0, h = S.info ? S.info.height : 0;
-  const cur = PICK.src[f.pickId] && f.variants.some((v) => v.path === PICK.src[f.pickId]) ? PICK.src[f.pickId] : aiAuto(f, w, h).path;
-  box.appendChild(el("div", "pe-sec", "SOURCE"));
-  const row = (sel, title, sub, click) => {
-    const r = el("div", "pe-opt" + (sel ? " sel" : "")); r.append(el("span", "pe-r"));
-    const m = el("div"); m.append(el("b", null, title), el("div", "pe-s", sub)); r.append(m); r.onclick = click; box.appendChild(r);
-  };
-  const pick = (path) => { PICK.src[f.pickId] = path; if (typeof ML !== "undefined") ML.statusKey = ""; pickRender(); };
-  for (const v of f.variants) row(cur === v.path, aiVariantLabel(v), `${v.file} · ${v.mb} MB`, () => pick(v.path));
-  return box;
-}
 function aiHide(f) {
   const paths = (f.variants || [f]).map((v) => v.path);
   S.ai_files = (S.ai_files || []).filter((q) => !paths.includes(q));
   S.ai_hidden = [...new Set([...(S.ai_hidden || []), ...paths])];
   if (PICK.sel && PICK.sel.pickId === f.pickId) PICK.sel = null;
-  vsfAiReload(); status(`${f.name} removed from the library (the files are still on disk). "Show hidden" in the bar brings it back.`, "ok");
+  vsfAiReload(); status(`${f.name} removed from the library (the files are still on disk). "Manage models" (top right) brings it back.`, "ok");
 }
 async function pickEngineChosen(f, e2, doBuild, refresh, force) {     // the engine window was saved (and maybe "Save & build now")
-  PICK.eng[f.path] = e2;
+  if (e2) PICK.eng[f.path] = e2; else delete PICK.eng[f.path];
+  mlKeep();
   if (!doBuild) { refresh(); return; }
-  const [w, h] = buildSize(e2);
+  const [w, h] = buildSize(e2 || {});
   PICK.building = { path: f.path, frac: 0, phase: "Starting", t0: Date.now(), n: 1 };
   PICK.building.timer = setInterval(pickEngineProgressUi, 1000);
-  refresh();
+  refresh(); mlSee(".pe-build");
   status(`Building the engine of ${f.name} (${w}x${h}) - see the bar in the library`);
   try {
     const r = await rpc("build_ai_engine", { model: f.path, engine: e2, w, h, backend: S.backend, dml_device: S.dml_device ?? "" });
-    if (r && r.error) { status(r.error, "err"); log(r.error, "err"); }
-    else { status(r && r.note ? `${f.name}: ${r.note}` : `Engine ready: ${f.name}`, "ok"); if (r && r.note) log(r.note); }
+    if (r && r.stopped) status("The build was stopped.");
+    else if (r && r.error) { status(r.error, "err"); log(r.error, "err"); }
+    else { status(r && r.note ? `${f.name}: ${r.note}` : `Engine ready: ${f.name}`, r && r.built === false && S.backend === "tensorrt" ? "err" : "ok"); if (r && r.note) log(r.note); }
   } catch { /* logged */ }
   clearInterval(PICK.building.timer); PICK.building = null;
   refresh();
@@ -484,8 +447,15 @@ function pickEngineProgressUi() {
   const B = PICK.building, fill = $("peBuildFill"), txt = $("peBuildText");
   if (!B || !fill || !txt) return;
   const sec = Math.round((Date.now() - B.t0) / 1000);
+  const time = `${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, "0")}`, st = B.step;
+  if (st) {                                             // one of several options (modellib.js mlMeasure)
+    const all = Math.min(1, (st.n - 1 + (B.frac || 0)) / st.of);
+    fill.style.width = Math.round(100 * all) + "%";
+    txt.textContent = [st.name && `${st.name} (${st.n} of ${st.of})`, B.phase, time].filter(Boolean).join("  ·  ");
+    return;
+  }
   fill.style.width = Math.round(100 * (B.frac || 0)) + "%";
-  txt.textContent = `${Math.round(100 * (B.frac || 0))} %  ·  ${B.phase}  ·  ${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, "0")}` + (B.n > 1 ? `  ·  engine ${B.n} (the model is also checked against another precision)` : "");
+  txt.textContent = `${Math.round(100 * (B.frac || 0))} %  ·  ${B.phase}  ·  ${time}` + (B.n > 1 ? `  ·  engine ${B.n} (the model is also checked against another precision)` : "");
 }
 function pickAdd(f) {
   if (f.kind === "ai" && typeof mlTouch === "function") mlTouch(f.name);
@@ -497,7 +467,7 @@ function pickAdd(f) {
   if (VSFB.replace) { vsfReplaceDo(VSFB.replace, f); return; }
   let g = VSFB.g && S.vs_groups.find((x) => x.id === VSFB.g.id);           // the live group (adding replaces S.vs_groups with copies)
   if (!g) { g = vsfNewGroup("colour"); S.vs_groups.push(g); VSFB.g = g; const dl = $("vsfDlgFor"); if (dl) dl.textContent = "→ " + vsfWhere(g); }
-  if (VSFB.newEach && g.filters.length) {               // opened by "+ Add a filter": every filter is a step of its own (one node each), in the order added
+  if (g.filters.length) {                               // every filter and model is a node of its own, in the order added
     const ng = vsfNewGroup(g.after, []); ng.own_ivtc = g.own_ivtc;
     S.vs_groups.push(ng); vsgChanged(); g = S.vs_groups.find((x) => x.id === ng.id) || ng;
   }
@@ -720,7 +690,7 @@ async function vsfBrowser(g, onAdd, opts = {}) {
   if (pf && !pf.filters.length && !(g && g.id === pf.id)) { S.vs_groups = S.vs_groups.filter((x) => x !== pf); vsgChanged(); }
   VSFB.g = g; VSFB.sel = null; VSFB.onAdd = onAdd || null; VSFB.fresh = opts.fresh && g ? g.id : null; VSFB.replace = opts.replace || null; VSFB.newEach = !!opts.fresh;
   PICK.only = opts.only || null; PICK.added = 0; PICK.host = null;
-  if (typeof ML !== "undefined") { ML.view = "all"; ML.checked.clear(); ML.tab = "overview"; ML.newGroup = false; ML.statusKey = ""; }
+  if (typeof ML !== "undefined") { ML.view = "all"; ML.checked.clear(); ML.more = ""; ML.newGroup = false; ML.statusKey = ""; }
   PICK.sel = null; PICK.grp = null; PICK.newGroup = false; PICK.newGroupFor = null; PICK.cat = PICK.only || opts.cat || "suggest"; VSFB.cat = PICK.cat;
   $("vsfDlgFor").textContent = opts.where || (g ? "→ " + vsfWhere(g) : "");
   pickTabsUi();
@@ -771,8 +741,7 @@ async function pickTab(only) {
 function pickManageMenu(anchor) {                       // where the models come from: folders and files
   const short = (p) => p.split(/[\\/]/).filter(Boolean).slice(-2).join("/");
   const items = [
-    ["Add a model folder…", async () => { const d = await window.api.openFolder("Folder with your ONNX models (.onnx)"); if (d && !S.ai_dirs.includes(d)) { S.ai_dirs = [...S.ai_dirs, d]; vsfAiReload(); } }],
-    ["Add model files…", async () => { const fs = await window.api.openModel(); const add = (fs || []).filter((f) => !S.ai_files.includes(f)); if (add.length) { S.ai_files = [...S.ai_files, ...add]; vsfAiReload(); } }],
+    ["Open the engine folder", async () => { const d = await rpc("engines_dir", {}); if (d && d.path) window.api.showPath(d.path); }],
   ];
   if ((S.ai_hidden || []).length) items.push([`Show ${S.ai_hidden.length} removed model${S.ai_hidden.length > 1 ? "s" : ""} again`, () => { S.ai_hidden = []; vsfAiReload(); }]);
   for (const p of S.ai_dirs || []) items.push([`Stop using folder ${short(p)}`, () => { S.ai_dirs = S.ai_dirs.filter((q) => q !== p); vsfAiReload(); }, true]);
@@ -845,6 +814,7 @@ function libPopOut() {                                            // move the li
   for (const l of document.querySelectorAll('link[rel="stylesheet"]')) { const c = doc.createElement("link"); c.rel = "stylesheet"; c.href = new URL(l.getAttribute("href"), document.baseURI).href; doc.head.appendChild(c); }
   doc.body.className = document.body.className; doc.body.style.margin = "0"; doc.body.style.background = "#15171c";
   doc.body.appendChild(dlg); dlg.classList.add("popped"); POP.w = w;
+  w.addEventListener("dragover", (e) => e.preventDefault()); w.addEventListener("drop", (e) => { e.preventDefault(); mlDrop(e); });      // models dropped on the library window
   $("vsfDlgPop").textContent = "⇲"; $("vsfDlgPop").title = "Bring it back into the app window";
   w.addEventListener("pagehide", () => { if (POP.w === w) libDock(false); });                 // closed from its own title bar: the library goes with it
   w.focus();

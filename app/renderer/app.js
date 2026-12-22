@@ -13,8 +13,11 @@ const S = {
   uni_crawl: 1, uni_rainbow: 1, uni_mpeg: 1, uni_halo: 1, uni_chroma: 1, uni_grain: 0, uni_detail: 1,
   crawl: "off", rainbow: "off", composite: "off",
   ghost: "off", ghost_strength: 1, ghost_taps: [], halo_rx: 0, halo_method: "ai", deblock: "off",
-  ivtc_repair: "ai", chroma_unmix: "off", deblend: "off", aa: "off", rainbow_fill: false,
-  sx: 0, sy: 0, bleed: "ai|normal", warp: 7, neutral: true,
+  // a new source starts with every repair off and no AI model running, so nothing is built until you ask for it: combed frames are
+  // repaired without AI ("masked"), the colour fix is off. Auto / Analyze switch on what the disc needs, the AI repairs included
+  ivtc_repair: "masked", chroma_unmix: "off", deblend: "off", aa: "off", rainbow_fill: false,
+  sx: 0, sy: 0, bleed: "off|normal", warp: 7, neutral: false,
+  chroma_steady: "off", shimmer: "off", grain_clean: "off", credit_text: "off", replace_frames: [], credit_rolls: [], field_align: "off", dropout_fix: "off", comb_small: "off", overlay_ranges: [],
   crop: { l: 0, r: 0, t: 0, b: 0 },
   grade: { black: 16, white: 235, shadows: 0, gamma: 1, contrast: 1, sat: 1, dark_sat: 0, temp: 0, tint: 0, gamut: "off",
            vibrance: 0, hue: 0, lift: [0, 0, 0], gamma_w: [0, 0, 0], gain_w: [0, 0, 0], curves: {}, luts: [] },
@@ -47,7 +50,7 @@ const SAVED = ["auto_update", "upd_later", "temp_dir", "stage_order", "backend",
 // Picture settings: Repair, Colour (with its adjustment layers), Crop & size, and what Auto measured.
 // Every episode has its own (S.epSet[k]); a new episode starts from the defaults.
 const PICTURE = ["ranges", "range_only", "scan", "mode", "order", "pal_mode", "comb", "ivtc_repair", "chroma_unmix", "aa", "deblend", "crawl", "rainbow", "composite", "rainbow_fill",
-                 "deblock", "ghost", "ghost_strength", "ghost_taps", "halo_rx", "halo_method", "sx", "sy", "bleed", "warp", "neutral",
+                 "deblock", "ghost", "ghost_strength", "ghost_taps", "halo_rx", "halo_method", "sx", "sy", "bleed", "warp", "neutral", "chroma_steady", "shimmer", "grain_clean", "credit_text", "replace_frames", "credit_rolls", "field_align", "dropout_fix", "comb_small", "overlay_ranges",
                  "stab", "stab_level", "stab_pos", "repair_order", "removed_steps", "tfix_strength", "crop", "aspect", "aspect_custom", "size", "custom_w", "custom_h", "custom_lock",
                  "uni_crawl", "uni_rainbow", "uni_mpeg", "uni_halo", "uni_chroma", "uni_grain", "uni_detail",
                  "kernel", "kernel_b", "kernel_c", "sharp", "upscale", "gradeAll", "layers", "tracks", "trackOff", "auto", "levels", "autoStrength", "autoUse", "colourRef",
@@ -66,6 +69,7 @@ const PICTURE0 = {};                             // the defaults, taken before a
 for (const k of PICTURE) PICTURE0[k] = structuredClone(S[k] ?? null);
 function pictureSnap() { const o = {}; for (const k of PICTURE) o[k] = structuredClone(S[k] ?? null); return o; }
 function pictureLoad(o) {
+  S.rollStart = S.overlayStart = null;             // a half-marked roll / overlay belongs to the episode it was started in
   for (const k of PICTURE) S[k] = structuredClone(o[k] ?? PICTURE0[k]);
   S.layerSel = -1;
 }
@@ -177,7 +181,10 @@ function backendState(selected) {
     ghost: S.ghost, ghost_strength: S.ghost_strength, ghost_taps: S.ghost_taps, halo_rx: S.halo_rx, halo_method: S.halo_method, deblock: S.deblock,
     ivtc_repair: S.ivtc_repair, chroma_unmix: S.chroma_unmix, deblend: S.deblend, aa: S.aa, rainbow_fill: S.rainbow_fill,
     ranges: S.ranges || [], range_only: S.range_only || {},
-    sx: S.sx, sy: S.sy, bleed: S.bleed, warp: S.warp, neutral: S.neutral, vs_filters: S.vs_filters, vs_filters_pos: S.vs_filters_pos, vs_groups: S.vs_groups,
+    sx: S.sx, sy: S.sy, bleed: S.bleed, warp: S.warp, neutral: S.neutral,
+    chroma_steady: S.chroma_steady, shimmer: S.shimmer, grain_clean: S.grain_clean, credit_text: S.credit_text,
+    field_align: S.field_align, dropout_fix: S.dropout_fix, comb_small: S.comb_small, overlay_ranges: S.overlay_ranges || [],
+    replace_frames: S.replace_frames || [], credit_rolls: S.credit_rolls || [], vs_filters: S.vs_filters, vs_filters_pos: S.vs_filters_pos, vs_groups: S.vs_groups,
     crop: S.crop, size: S.size, kernel: S.kernel, kernel_b: S.kernel_b, kernel_c: S.kernel_c, encoder: S.encoder, crf: S.crf,
     enc_rate: S.enc_rate, enc_bitrate: S.enc_bitrate, enc_preset: S.enc_preset, enc_tune: S.enc_tune, enc_depth: S.enc_depth,
     enc_chroma: S.enc_chroma, enc_keyint: S.enc_keyint, enc_extra: S.enc_extra, audio_codec: S.audio_codec, audio_bitrate: S.audio_bitrate,
@@ -218,7 +225,7 @@ function autosaveTick() {
   try {
     epSetAlign();
     const cur = pictureSnap(), eps = S.epSet.map((x, k) => (k === S.current ? cur : x));
-    const data = { path: S.info.path, frames: S.info.frames, episodes: S.episodes, checked: [...S.checked], current: S.current, eps, t: Date.now() };
+    const data = { v: 2, path: S.info.path, frames: S.info.frames, episodes: S.episodes, checked: [...S.checked], current: S.current, eps, t: Date.now() };
     const json = JSON.stringify(data);
     if (json === AUTOSAVE.last) return;
     AUTOSAVE.last = json;
@@ -230,11 +237,20 @@ function autosaveTick() {
     localStorage.setItem("autosaveIndex", JSON.stringify(idx));
   } catch { /* storage full or unavailable: nothing is lost that was not already unsaved */ }
 }
+// Settings kept before 2026-12-22 (no "v") hold the old start settings: ChromaNet, clean white / black and the AI comb repair were on
+// for every source. Where nobody chose them (not measured by Auto, not moved, no ranges) they go off like in a new source.
+function autosaveOldStart(o) {
+  if (!o) return o;
+  const auto = o.auto || {}, ranged = (o.ranges || []).some((r) => r.step === "colour");
+  if (o.bleed === "ai|normal" && !+o.sx && !+o.sy && o.neutral !== false && !("bleed" in auto) && !ranged) { o.bleed = "off|normal"; o.neutral = false; }
+  if (o.ivtc_repair === "ai" && !("ivtc_repair" in auto)) o.ivtc_repair = "masked";
+  return o;
+}
 function autosaveRestore(path, frames) {           // called while a source opens; true = settings came back
   if (!AUTOSAVE.on) return false;
   let d; try { d = JSON.parse(localStorage.getItem(asKey(path)) || "null"); } catch { return false; }
   if (!d || !Array.isArray(d.eps) || !d.eps.length || (d.frames && frames && d.frames !== frames)) return false;
-  S.episodes = d.episodes.map((e) => e.slice()); S.epSet = d.eps.map((x) => (x ? structuredClone(x) : null));
+  S.episodes = d.episodes.map((e) => e.slice()); S.epSet = d.eps.map((x) => (x ? (d.v ? structuredClone(x) : autosaveOldStart(structuredClone(x))) : null));
   S.checked = new Set(d.checked || S.episodes.map((_, k) => k)); S.current = Math.min(d.current || 0, S.episodes.length - 1);
   pictureLoad(S.epSet[S.current] || pictureFresh());
   AUTOSAVE.last = "";
@@ -596,20 +612,21 @@ function vsfMyBar() {
   bar.append(add, open, re, el("span", "dim", "A function's first argument is the clip, the others are its settings; its docstring is the help."));
 }
 const VSF_AI_GROUP = ["ai", "AI upscale & restore models",
-  "Your own ONNX models (VapourKit, chaiNNer, OpenModelDB), run on TensorRT. Upscalers make the picture bigger - best in a group after the stabilizer, so the slow steps run at DVD size."];
+  "Your own models (.onnx, .pth, .safetensors, .pt, .ckpt from VapourKit, chaiNNer, OpenModelDB). Upscalers make the picture bigger - best in a group after the stabilizer, so the slow steps run at DVD size."];
 const VSF_AI_ARGS = [{ name: "model", type: "file", opt: false }, { name: "strength", type: "float", opt: true },
                      { name: "colour_fix", type: "off / on", opt: true }];
 // one model can come as several files (a .safetensors and static ONNX sizes): one library entry per model name, its files are "variants"
-const aiBase = (file) => file.replace(/\.(onnx|pth|safetensors|engine)$/i, "").replace(/[_-](static|dynamic|dyn)[_-]?\w*$/i, "").replace(/[_-](fp32|32fp|fp16)$/i, "");
+const aiBase = (file) => file.replace(/\.(onnx|pth|safetensors|pt|ckpt|engine)$/i, "").replace(/[_-](static|dynamic|dyn)[_-]?\w*$/i, "").replace(/[_-](fp32|32fp|fp16)$/i, "");
 function aiVariantInfo(m) {
   const ext = m.file.split(".").pop().toLowerCase(), st = m.file.match(/_static_(\d+)x(\d+)/i);
-  return { ...m, ext, size: st ? [+st[1], +st[2]] : null, dynamic: ext === "onnx" && !st };
+  const size = m.check ? m.check.fixed || null : st ? [+st[1], +st[2]] : null;           // (some names say height x width: the check knows)
+  return { ...m, ext, size, dynamic: ext === "onnx" && !size };
 }
 function aiVariantLabel(v) {
-  return v.ext === "onnx" ? (v.size ? `ONNX ${v.size[0]}×${v.size[1]}` : v.dynamic ? "ONNX dynamic" : "ONNX") : v.ext === "pth" ? "PTH" : v.ext === "engine" ? "DUAL ENGINE" : "SAFETENSORS";
+  return v.ext === "onnx" ? (v.size ? `ONNX ${v.size[0]}×${v.size[1]}` : v.dynamic ? "ONNX dynamic" : "ONNX") : v.ext === "engine" ? "ENGINE" : v.ext.toUpperCase();
 }
 function aiAuto(f, w, h) {                         // the file "Automatic" uses: the PyTorch weights (any picture size), else the ONNX that fits the video best
-  const vs = f.variants || [];
+  const vs = (f.variants || []).some((v) => !(v.check && v.check.problem)) ? f.variants.filter((v) => !(v.check && v.check.problem)) : f.variants || [];
   const torch = vs.find((v) => v.ext !== "onnx"); if (torch) return torch;
   const dyn = vs.find((v) => v.dynamic); if (dyn) return dyn;
   const st = vs.filter((v) => v.size);
@@ -629,7 +646,7 @@ async function vsfAiModels() {
   return [...groups.values()].map((vs) => {
     const rank = (v) => (v.ext !== "onnx" ? 0 : v.dynamic ? 1 : 2);
     vs.sort((a, b) => rank(a) - rank(b) || (a.size ? a.size[0] * a.size[1] : 0) - (b.size ? b.size[0] * b.size[1] : 0));
-    const m = vs[0], fmts = [...new Set(vs.map((v) => (v.ext === "onnx" ? "ONNX" : v.ext === "pth" ? "PTH" : "SAFETENSORS")))];
+    const m = vs[0], fmts = [...new Set(vs.map((v) => v.ext.toUpperCase()))];
     const onnxN = vs.filter((v) => v.ext === "onnx").length;
     return { kind: "ai", call: "ai.model", variants: vs, shown: fmts.join(" · ") + (m.scale ? ` · ${m.scale}x` : ""),
       fmts: fmts.map((x) => (x === "ONNX" && onnxN > 1 ? `ONNX ×${onnxN}` : x)).join(" · "),
@@ -644,6 +661,14 @@ async function vsfAiReload() {
   VSF_LIB = [...(await vsfAiModels()), ...VSF_LIB.filter((f) => f.kind !== "ai")];
   VSFB.cat = "ai"; vsfBrowserRender();
 }
+const AI_SPEC = {};                                  // model path -> what it wants (its card shows a noise level or a second picture)
+function aiSpec(path) {
+  if (AI_SPEC[path] === undefined && path) {
+    AI_SPEC[path] = null;
+    rpc("model_info", { path }).then((r) => { AI_SPEC[path] = r; renderVsGroups(); }).catch(() => {});
+  }
+  return AI_SPEC[path] || {};
+}
 function vsfAiBar() { const bar = $("vsfAiBar"); if (bar) bar.classList.add("hidden"); }   // the folders and files are in the Manage models menu of the library
 function vsgChanged() {
   for (const g of S.vs_groups) g.pos = vsfPoint(g);
@@ -651,7 +676,7 @@ function vsgChanged() {
 }
 function vsfArgsOf(f) {                          // [{name, hint}] for the settings form
   if (f.kind === "code") return [{ name: "code", hint: "Python: change `clip`" }];
-  if (f.kind === "ai") return [{ name: "model", hint: "model file (.onnx)" }, { name: "strength", hint: "0-1, default 1 (less = blend with a plain resize)" },
+  if (f.kind === "ai") return [{ name: "model", hint: "model file" }, { name: "strength", hint: "0-1, default 1 (less = blend with a plain resize)" },
     { name: "colour_fix", hint: "off / on (keep the colours of the picture before the model)" }];
   if (f.kind === "vs") return (f.args || []).map((a) => ({ name: a.name, hint: !a.type.startsWith("vnode") ? a.type + (a.opt ? "" : " (required)")
     : a.auto ? "clip - made automatically (or @group / @prev / @self)" : "clip: @group, @prev or @self" + (a.opt ? "" : " (required)") }));
@@ -668,6 +693,11 @@ function vsfMigrate() {                           // the earlier single list -> 
     S.vs_filters = [];
   }
   if (!Array.isArray(S.vs_groups)) S.vs_groups = [];
+  if (S.vs_groups.some((g) => (g.filters || []).length > 1)) S.vs_groups = S.vs_groups.flatMap(vsfSplit);
+}
+function vsfSplit(g) {                             // a group of several (older projects): each one a node of its own. "from" keeps them running as that group
+  if ((g.filters || []).length < 2) return [g];
+  return g.filters.map((f, i) => { const t = i ? "-" + i : ""; return { ...structuredClone(g), id: g.id + t, from: g.from || g.id, filters: [structuredClone(f)], ranges: (g.ranges || []).map((r) => ({ ...r, id: r.id + t })) }; });
 }
 function vsfStaticGroups() {                      // the Repair step's own groups, in order (the drop slots between them)
   return [...document.querySelectorAll('[data-panel="adjust"] > .group:not(.vsf-group)')];   // incl. Crop, Shape and size, Sharpen
@@ -721,7 +751,6 @@ const VK_ICON = {
   dup: '<svg viewBox="0 0 16 16"><rect x="5" y="5" width="9" height="9" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M11 3.5V2H2v9h1.5" fill="none" stroke="currentColor" stroke-width="1.3"/></svg>',
   lib: '<svg viewBox="0 0 16 16"><path d="M2 3h12l-4.5 5.5V13l-3 1.5v-6z" fill="none" stroke="currentColor" stroke-width="1.3"/></svg>',
 };
-let VK_DRAG = null;                                 // {gid, i} of the card being dragged
 // ---- replace: the library opened on a chain item; "Use this instead" swaps it in place (position, on / off and group stay;
 // a model keeps its strength and colour fix, a filter starts with the new filter's own settings)
 function vsfReplace(g, i) {
@@ -737,9 +766,10 @@ function vsfReplaceDo(rp, f) {
   const g = S.vs_groups.find((x) => x.id === rp.gid), old = g && g.filters[rp.i];
   if (!old) { status("That item is not in the chain any more.", "err"); VSFB.replace = null; return; }
   const keep = old.type === "ai" && f.kind === "ai" && old.p.args ? { strength: old.p.args.strength, colour_fix: old.p.args.colour_fix } : null, wasOn = old.on !== false;
-  if (f.kind === "eva" || f.kind === "tpl" || f.kind === "node") vsfAddBlock(g, f); else vsfAddTo(g, f);      // they add at the end of the group
-  const G = S.vs_groups.find((x) => x.id === rp.gid), nf = G.filters.pop();
-  G.filters[rp.i] = nf; nf.on = wasOn;
+  const tmp = vsfNewGroup(vsfAfter(g)); S.vs_groups.push(tmp);                          // made in a node of its own, then put in the old one's place
+  if (f.kind === "eva" || f.kind === "tpl" || f.kind === "node") vsfAddBlock(tmp, f); else vsfAddTo(tmp, f);
+  const nf = S.vs_groups.find((x) => x.id === tmp.id).filters[0]; S.vs_groups = S.vs_groups.filter((x) => x.id !== tmp.id);
+  const G = S.vs_groups.find((x) => x.id === rp.gid); G.filters[rp.i] = nf; nf.on = wasOn; vsfOpenOnly(G.id);
   if (keep && nf.p && nf.p.args) { if (keep.strength !== undefined) nf.p.args.strength = keep.strength; if (keep.colour_fix !== undefined) nf.p.args.colour_fix = keep.colour_fix; }
   vsgChanged();
   status(`${old.label || old.p.call} replaced by ${nf.label || nf.p.call}.`, "ok");
@@ -754,154 +784,6 @@ function vkMenu(anchor, items) {                      // a small popup under a b
   m.style.left = Math.max(8, Math.min(r.right - m.offsetWidth, window.innerWidth - m.offsetWidth - 8)) + "px";   // never past the window edge
   setTimeout(() => document.addEventListener("click", () => m.remove(), { once: true }), 0);
 }
-const vsfDescOpen = {};
-function vsfFilterRow(g, i) {
-  const f = g.filters[i], open = vsfOpen[g.id] === i, isCode = f.type === "code";
-  const card = el("div", "vk-card" + (f.on === false ? " off" : "") + (open ? " open" : ""));
-  const ib = (svg, tip, fn, cls = "") => { const b = el("button", "vk-ib " + cls); b.innerHTML = svg; b.title = tip; b.onclick = (e) => { e.stopPropagation(); fn(); }; return b; };
-  const toggle = () => { vsfOpen[g.id] = open ? -1 : i; renderVsGroups(); };
-  // ---- the head
-  const head = el("div", "vk-head");
-  const num = el("span", "vk-num", String(i + 1));
-  const grip = el("span", "vk-grip", "⠿"); grip.title = "Drag to change the order"; grip.draggable = true;
-  const startDrag = (e) => { VK_DRAG = { gid: g.id, i }; e.dataTransfer.setData("application/x-vsf-filter", String(i)); e.dataTransfer.setData("application/x-eva-vsf", `${g.id}|${i}`); e.dataTransfer.effectAllowed = "copyMove"; card.classList.add("dragging"); };
-  const endDrag = () => { VK_DRAG = null; card.classList.remove("dragging"); for (const c of $$(".vk-card.drop-a, .vk-card.drop-b")) c.classList.remove("drop-a", "drop-b"); };
-  grip.ondragstart = (e) => { e.stopPropagation(); startDrag(e); };
-  head.draggable = true;                             // grab the card anywhere on its header: the dots are no longer the only handle
-  head.addEventListener("dragstart", (e) => { if (e.target === head) startDrag(e); });
-  head.addEventListener("dragend", endDrag);
-  grip.title = "Drag to change the order - or onto the Timeline to run it only there (1/30 of the video long, from where you drop it)";
-  grip.ondragend = () => { VK_DRAG = null; card.classList.remove("dragging"); for (const c of $$(".vk-card.drop-a, .vk-card.drop-b")) c.classList.remove("drop-a", "drop-b"); };
-  card.addEventListener("dragover", (e) => {
-    if (!VK_DRAG || VK_DRAG.gid !== g.id) return;
-    e.preventDefault(); e.stopPropagation(); e.dataTransfer.dropEffect = "move";
-    const r = card.getBoundingClientRect(), below = e.clientY > r.top + r.height / 2;
-    card.classList.toggle("drop-a", !below); card.classList.toggle("drop-b", below);
-  });
-  card.addEventListener("dragleave", () => card.classList.remove("drop-a", "drop-b"));
-  card.addEventListener("drop", (e) => {
-    if (!VK_DRAG || VK_DRAG.gid !== g.id) return;
-    e.preventDefault(); e.stopPropagation();
-    const below = card.classList.contains("drop-b"), from = VK_DRAG.i;
-    card.classList.remove("drop-a", "drop-b"); VK_DRAG = null;
-    let to = i + (below ? 1 : 0); if (from < to) to--;
-    if (to === from) return;
-    const [m] = g.filters.splice(from, 1); g.filters.splice(to, 0, m);
-    vsfOpen[g.id] = vsfOpen[g.id] === from ? to : -1;
-    vsgChanged();
-  });
-  const title = el("b", "vk-title", f.label || f.p.call); title.title = (f.from || f.p.call || "") + " · click to show / hide";
-  title.onclick = () => vsfReplace(g, i);              // the name opens the library on this item: pick another to replace it (the arrow opens its settings)
-  const chev = el("button", "vk-ib vk-chev"); chev.innerHTML = `<svg viewBox="0 0 16 16"><path d="${open ? "M4 10l4-4 4 4" : "M4 6l4 4 4-4"}" fill="none" stroke="currentColor" stroke-width="1.7"/></svg>`; chev.title = open ? "Close" : "Open"; chev.onclick = (e) => { e.stopPropagation(); toggle(); };
-  const on = el("label", "switch vk-sw"), onCb = document.createElement("input");      // the same switch as the group's
-  onCb.type = "checkbox"; onCb.checked = f.on !== false; on.title = "On / off";
-  onCb.onchange = () => { f.on = onCb.checked; vsgChanged(); };
-  on.append(onCb, el("span"));
-  if (f.type === "ai" && f.p.args && f.p.args.model) title.title = f.p.args.model + " · click to show / hide";   // the file is the tooltip; the engine was chosen in the model library
-  // ---- the head: name with a quiet subtitle, the kind as a small badge, on / off, one menu for the rest
-  const KIND = isCode ? ["code", "#7f77dd"] : f.type === "ai" ? ["model", "#d85a30"] : f.type === "jet" || String(f.type).startsWith("jet_") ? ["vs-jetpack", "#1d9e75"] : f.type === "vs" ? ["plugin", "#378add"] : ["app step", "#888780"];
-  card.style.setProperty("--kc", KIND[1]);
-  const codeLine = () => { const ls = String((f.p.args && f.p.args.code) || f.p.code || "").split("\n").map((x) => x.trim()).filter((x) => x && !x.startsWith("#")); return (ls[ls.length - 1] || "").slice(0, 90); };
-  const subText = isCode ? (f.doc ? f.doc.split("\n")[0] : codeLine() || "Your own code")
-    : f.type === "ai" ? "AI model" + (f.p.args && f.p.args.model ? " · " + String(f.p.args.model).split(/[\\/]/).pop() : "")
-    : f.eva ? ((f.doc || "").replace(/^[^:]*:\s*/, "").split(/\.\s|\.$/)[0] || f.p.call || f.type)
-    : (f.p.call || f.type);
-  const tt = el("div", "vk-tt"); const sub = el("div", "vk-sub", subText); if (f.doc && f.type !== "ai") sub.title = f.doc; tt.append(title, sub);
-  const badge = el("span", "vk-kind", KIND[0]);
-  const doDup = () => {
-    if (g.filters.length === 1) {                // alone in its group: the copy is a group of its own, right after it
-      const c = structuredClone(g); c.id = vsfNewGroup().id; if (c.filters[0]) delete c.filters[0].node;
-      const at = S.vs_groups.findIndex((x) => x.id === g.id); S.vs_groups.splice(at + 1, 0, c); vsgChanged(); return;
-    }
-    g.filters.splice(i + 1, 0, Object.assign(structuredClone(f), { node: undefined })); vsfOpen[g.id] = i + 1; vsgChanged();
-  };
-  const doDel = () => {
-    g.filters.splice(i, 1); vsfOpen[g.id] = -1;
-    if (!g.filters.length) S.vs_groups = S.vs_groups.filter((x) => x.id !== g.id);   // an empty group is nothing
-    vsgChanged();
-  };
-  const dupB = ib('<svg viewBox="0 0 16 16"><rect x="5.5" y="5.5" width="8" height="8" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M10.5 3.5v-.5A1.5 1.5 0 0 0 9 1.5H3.5A1.5 1.5 0 0 0 2 3v5.5A1.5 1.5 0 0 0 3.5 10H4" fill="none" stroke="currentColor" stroke-width="1.4"/></svg>', "Duplicate this filter", doDup, "vk-dup");
-  const delB = ib('<svg viewBox="0 0 16 16"><path d="M4 4l8 8M12 4l-8 8" fill="none" stroke="currentColor" stroke-width="1.7"/></svg>', "Delete this filter from the chain", doDel, "vk-del");
-  const more = el("button", "vk-ib vk-more", "⋯"); more.title = "More: rename, description, save, export";
-  more.onclick = (e) => {
-    e.stopPropagation();
-    const items = [
-      ["Rename", () => { const inp = el("input", "vk-rename"); inp.value = f.label || f.p.call || ""; title.replaceWith(inp); inp.focus(); inp.select();
-        const done = () => { f.label = inp.value.trim() || f.label; vsgChanged(); }; inp.onblur = done; inp.onkeydown = (ev) => { if (ev.key === "Enter") inp.blur(); if (ev.key === "Escape") { inp.value = f.label || ""; inp.blur(); } }; }],
-    ];
-    if (isCode) {
-      items.splice(1, 0, [f.doc ? "Edit description…" : "Add a description…", () => { vsfDescOpen[g.id + ":" + i] = true; vsfOpen[g.id] = i; renderVsGroups(); }]);
-      items.push([f.node ? `Save changes to "${f.node}"` : "Save as my filter", () => vsfNodeSave(g, f)]);
-      items.push(["Export as a file…", () => vsfNodeExport(f)]);
-      if (f.node) items.push([`Delete "${f.node}" from my filters`, () => vsfNodeDelete(g, f), true]);
-    }
-    vkMenu(more, items);
-  };
-  head.append(num, grip, tt, badge, chev, on, dupB, delB, more);
-  head.ondblclick = (e) => { if (e.target === head) toggle(); };
-  card.appendChild(head);
-  if (!open) return card;
-  // ---- open
-  const body = el("div", "vk-body");
-  // ---- what it does (yours: write it, it is shown in the library)
-  if (isCode) {                                      // the description lives in the subtitle; the field shows only while it is being edited (⋯ menu)
-    if (vsfDescOpen[g.id + ":" + i]) {
-      const d = el("input", "vk-desc edit one"); d.type = "text"; d.value = f.doc || ""; d.spellcheck = false;
-      d.placeholder = "What it does (shown under the name and in the library when you save it)";
-      d.onchange = () => { f.doc = d.value.trim(); };
-      d.onblur = () => { f.doc = d.value.trim(); delete vsfDescOpen[g.id + ":" + i]; vsgChanged(); };
-      d.onkeydown = (ev) => { ev.stopPropagation(); if (ev.key === "Enter" || ev.key === "Escape") d.blur(); };
-      body.appendChild(d); setTimeout(() => d.focus(), 0);
-    }
-  } else if (f.doc && f.type !== "ai" && !f.eva) body.appendChild(el("div", "vk-desc", f.doc));
-  // ---- the code, or the settings
-  if (isCode) {
-    const ed = codeEditor((f.p.args && f.p.args.code) || f.p.code || "clip = clip", (v) => { f.p.args = { ...(f.p.args || {}), code: v }; vsgChanged(); }, true, "node:" + g.id + ":" + i, 190);
-    const wrap = el("div", "vk-codewrap"), ap = el("button", "vk-apply chip", "Apply ⏎");      // appears only while there is something to apply
-    ap.title = "Apply the code (Ctrl+Enter). The code gets `clip` in and sets `clip` out."; ap.onmousedown = (ev) => ev.preventDefault();
-    ap.onclick = () => { const ta = ed.querySelector("textarea"); ta.dispatchEvent(new Event("change")); ap.classList.remove("show"); };
-    ed.querySelector("textarea").addEventListener("input", () => ap.classList.add("show"));
-    ed.querySelector("textarea").addEventListener("change", () => ap.classList.remove("show"));
-    wrap.append(ed, ap); body.appendChild(wrap);
-  } else if (f.eva) body.appendChild(blockForm(f.type, f.p, () => vsgChanged()));
-  else if (f.type === "ai") {                        // a model node: strength as a slider, colour fix as a switch (no model path, no engine button)
-    const form = el("div", "vsf-args ai-args"), A = f.p.args || (f.p.args = {});
-    const sv = Math.max(0, Math.min(1, parseFloat(A.strength ?? "1"))); const s0 = Number.isNaN(sv) ? 1 : sv;
-    const sl = el("input"); sl.type = "range"; sl.min = "0"; sl.max = "1"; sl.step = "0.05"; sl.value = String(s0);
-    const val = el("span", "ai-val", s0.toFixed(2));
-    sl.oninput = () => { val.textContent = (+sl.value).toFixed(2); };
-    sl.onchange = () => { f.p.args = { ...f.p.args, strength: String(+(+sl.value).toFixed(2)) }; vsgChanged(); };
-    const sw = el("label", "switch"), cb = document.createElement("input"); cb.type = "checkbox";
-    cb.checked = /^(on|1|true|yes)$/i.test(String(A.colour_fix ?? "off"));
-    cb.onchange = () => { f.p.args = { ...f.p.args, colour_fix: cb.checked ? "on" : "off" }; vsgChanged(); };
-    sw.append(cb, el("span"));
-    const wrap = el("div", "ai-sl"); wrap.append(sl, val);
-    const cap = el("div", "ai-cap"); cap.append(sw, el("span", "dim", "Keep the input's colour and brightness"));
-    const l1 = el("label", null, "Strength"), l2 = el("label", null, "Colour fix");
-    l1.title = "0 = a plain resize, 1 = the model's full result"; l2.title = "Wavelet colour fix: the model's detail with the colour and brightness of its input";
-    const l3 = el("label", null, "Engine"), eng = el("div", "ai-cap"), eb = el("button", "ghost vk-engbtn", "Engine settings…");
-    eb.onclick = () => vsfEngineOpen(g, i, false);
-    eng.append(el("span", "vk-kind vk-eng", "TensorRT · " + (f.p.engine ? "your settings" : "automatic")), el("span", "push"), eb);
-    form.append(l1, wrap, l2, cap, l3, eng);
-    body.appendChild(form);
-  } else {
-    const form = el("div", "vsf-args"), spec = f.argspec || [];
-    if (!spec.length) form.appendChild(el("div", "vsf-doc", "No settings."));
-    for (const a of spec) {
-      const lab = el("label", null, a.name); lab.title = a.name;
-      const inp = el("input"); inp.type = "text"; inp.spellcheck = false;
-      inp.value = f.p.args && f.p.args[a.name] !== undefined ? f.p.args[a.name] : ""; inp.placeholder = a.hint || "";
-      inp.onchange = () => { f.p.args = { ...(f.p.args || {}), [a.name]: inp.value }; vsgChanged(); };
-      form.append(lab, inp);
-    }
-    if (f.type !== "ai" && spec.length) form.appendChild(el("div", "vsf-doc", f.type === "vs" ? "Empty = the plugin's default. Lists: comma separated (e.g. 1,0,0)." : "Empty = the default. Values are Python (e.g. 2.0, True, [1, 2], 'text')."));
-    body.appendChild(form);
-  }
-  card.appendChild(body);
-  return card;
-}
-
-
 // ---- TensorRT engine dialog (VapourKit-style) for AI model filters: the switches write a trtexec-style command, and
 // the command is what is built (aiupscale.engine_settings / parse_args). Stored on the filter: f.p.engine.
 const ENG = { gid: null, i: -1, info: {}, e: null, isNew: false, strength: 1 };   // the group by id: saving replaces S.vs_groups with copies
@@ -912,7 +794,8 @@ function engTarget() {
 function engineArgs(e, i) {
   const nm = i.input_name || "input";
   const vsr = e.type === "vsr", T = e.frames || i.frames || 5;
-  const dims = (h, w) => (vsr ? (i.layout === "4d" ? `1x${3 * T}x${h}x${w}` : `1x${T}x3x${h}x${w}`) : `1x3x${h}x${w}`);
+  const m = Math.max(8, i.multiple || 8), c = i.vsr ? 3 : i.channels || 3, up = (v) => (typeof v === "number" ? Math.ceil(v / m) * m : v);      // sizes the model accepts
+  const dims = (h0, w0) => ((h, w) => (vsr ? (i.layout === "4d" ? `1x${3 * T}x${h}x${w}` : `1x${T}x3x${h}x${w}`) : `1x${c}x${h}x${w}`))(up(h0), up(w0));
   let s;
   if (i.fixed) s = `--shapes=${nm}:${dims(i.fixed[1], i.fixed[0])}`;                       // the model has one size
   else if (e.shape === "static") s = `--shapes=${nm}:${dims("H", "W")}`;                   // one engine per picture size
@@ -938,6 +821,7 @@ function parseEngineArgs(text) {
     o.shape = shapes["--shapes"] ? "static" : "dynamic";
     const d = shapes["--optShapes"] || shapes["--shapes"];
     if (d) { o.type = d.length === 5 || (d.length === 4 && +d[1] > 3) ? "vsr" : "image"; if (o.type === "vsr") o.frames = d.length === 5 ? +d[1] : (+d[1]) / 3; }
+    if (ENG.info && ENG.info.checked && !ENG.info.vsr) { o.type = "image"; delete o.frames; }      // 4 or 6 channels, but one picture: the check of the file knows
   }
   const sh = shapes && shapes["--shapes"];
   if (sh && sh.length === 4 && /^\d+$/.test(sh[2]) && /^\d+$/.test(sh[3])) o.fixedSize = [Math.ceil(+sh[3] / 8) * 8, Math.ceil(+sh[2] / 8) * 8];   // [W, H], multiples of 8
@@ -947,7 +831,7 @@ function parseEngineArgs(text) {
 async function vsfEnginePending(path, label, settings, cb) {       // the same window, for a model in the library: Save gives the settings back
   let info = {};
   try { info = await rpc("model_info", { path }); } catch { /* shown below */ }
-  if (info.error) { status(info.error, "err"); return; }
+  if (info.error || info.problem) { status(info.error || `${info.problem} ${info.hint || ""}`, "err"); return; }
   Object.assign(ENG, { gid: null, i: -1, info, isNew: false, label, strength: 1, cb });
   const e = { type: info.vsr ? "vsr" : "image", shape: info.fixed ? "static" : "dynamic", precision: info.precision === "bf16" ? "bf16" : "fp16",
               opt_level: 3, workspace: 0, frames: info.frames || 0, ...(settings || {}) };
@@ -959,7 +843,7 @@ async function vsfEnginePending(path, label, settings, cb) {       // the same w
   add(info.kind === "onnx" ? "ONNX" : info.kind === "dual" ? info.arch : `PyTorch · ${info.arch}`); if (info.scale) add(`${info.scale}x`);
   add(info.fixed ? `fixed input ${info.fixed[0]}x${info.fixed[1]}` : "any input size");
   if (info.vsr) add(`video model: ${info.frames || "?"} frames in`);
-  add(`model file: ${info.precision}`);
+  add(`model file: ${info.weights || info.precision}`);
   engineUi();
   $("engineDlg").classList.remove("hidden");
 }
@@ -980,7 +864,7 @@ async function vsfEngineOpen(g, i, isNew) {
   add(info.kind === "onnx" ? "ONNX" : info.kind === "dual" ? info.arch : `PyTorch · ${info.arch}`); if (info.scale) add(`${info.scale}x`);
   add(info.fixed ? `fixed input ${info.fixed[0]}x${info.fixed[1]}` : "any input size");
   if (info.vsr) add(`video model: ${info.frames || "?"} frames in`);
-  add(`model file: ${info.precision}`);
+  add(`model file: ${info.weights || info.precision}`);
   engineUi();
   $("engineDlg").classList.remove("hidden");
 }
@@ -1000,6 +884,7 @@ function engineUi(fillText = true) {
   $("engTypeTxt").textContent = e.type === "vsr" ? `VSR (${e.frames || i.frames || 5} frames in, the middle one out)` : "Image (single frame)";
   $("engShapeTxt").textContent = i.fixed ? `Static (the model has one size: ${i.fixed[0]}x${i.fixed[1]})` : e.shape === "dynamic" ? "Dynamic (multiple resolutions)" : "Static (one engine per picture size)";
   $("engPrecTxt").textContent = { fp16: "FP16 (build + inference, recommended)", bf16: "BF16 (fp32's number range: no overflow)", fp32: "FP32 (exact, slower)" }[e.precision] || "";
+  if (e.mix && typeof ML !== "undefined" && ML.names[e.mix]) $("engPrecTxt").textContent = `${ML.names[e.mix]} (${e.precision.toUpperCase()} with some layers in FP32, chosen in the model library)`;
   if (fillText && document.activeElement !== $("engArgs")) $("engArgs").value = e.args || "";
 
   const p = parseEngineArgs($("engArgs").value);
@@ -1009,9 +894,8 @@ function engineUi(fillText = true) {
   seg("engSizeMode", mine ? "mine" : "video"); $("engSizeBox").classList.toggle("hidden", !mine);
   if (mine) { if (document.activeElement !== $("engW")) $("engW").value = e.build_w; if (document.activeElement !== $("engH")) $("engH").value = e.build_h; }
   { const [bw, bh] = buildSize(e); $("engSizeTxt").textContent = mine ? (+e.build_w >= 64 && +e.build_h >= 64 ? `Builds a ${bw}×${bh} engine (used when the picture has that size)` : "Type a width and height of at least 64") : `${bw}×${bh}, the picture of the loaded video`; }
-  $("engNote").textContent = (e.precision === "bf16" && i.kind !== "onnx" ? "Warning: TensorRT may not be able to build BF16 for this kind of PyTorch model (FDAT / pixel-shuffle upsamplers fail): the build then reports it and the model runs on PyTorch. FP16 is the safe choice. " : "")
-    + (p.fixedSize && !i.fixed ? `Typed size: the engine is built for exactly ${p.fixedSize[0]}×${p.fixedSize[1]} (W×H, rounded up to multiples of 8). The picture is resized to it before the model, as fixed-size models do, so its shape changes if it differs; write H and W as letters (1x3xHxW) to follow the picture. ` : "")
-    + (e.precision !== "fp32" ? `The first frame checks the ${e.precision} engine against fp32; if the picture differs by more than 0.75 levels on average, fp32 is used for this model. ` : "")
+  $("engNote").textContent = (p.fixedSize && !i.fixed ? `Typed size: the engine is built for exactly ${p.fixedSize[0]}×${p.fixedSize[1]} (W×H, rounded up to multiples of 8). The picture is resized to it before the model, as fixed-size models do, so its shape changes if it differs; write H and W as letters (1x3xHxW) to follow the picture. ` : "")
+    + (e.precision !== "fp32" ? `The first run checks the ${e.precision} engine against fp32; if the picture differs by more than ${e.fast ? 5 : 0.75} levels on average, a more exact option is used for this model. ` : "")
     + (e.shape === "dynamic" && !i.fixed ? "Dynamic: one engine for every picture size in the range (no rebuild when the size changes); if TensorRT cannot build the whole range, a static engine per size is used. " : "")
     + (i.kind === "dual" ? "DUAL model: EVA builds its engine for each picture size with the DUAL converter (dual-convert, found next to the model; a few minutes, once). Choose Per position only if the model was trained with routing_na: true (the file does not say). " : "")
     + (i.kind !== "onnx" && i.kind !== "dual" ? "PyTorch models (.pth / .safetensors): the engine is built per picture size; the precision applies. " : "")
@@ -1039,7 +923,7 @@ function engineDone(save, build) {
     const [w, h] = buildSize(f.p.engine);
     status(`Building the ${S.backend === "directml" ? "DirectML model" : "TensorRT engine"} for ${f.label} (${w}x${h}) - see the log`);
     rpc("build_ai_engine", { model: f.p.args.model, engine: f.p.engine, w, h, backend: S.backend, dml_device: S.dml_device ?? "" })
-      .then((r) => { if (r && r.error) { status(r.error, "err"); log(r.error, "err"); } else status(`Engine ready: ${f.label}`, "ok"); })
+      .then((r) => { if (r && r.stopped) status("The build was stopped."); else if (r && r.error) { status(r.error, "err"); log(r.error, "err"); } else if (r && r.note) { status(`${f.label}: ${r.note}`, r.built === false && S.backend === "tensorrt" ? "err" : "ok"); log(r.note); } else status(`Engine ready: ${f.label}`, "ok"); })
       .catch(() => {});
   }
 }
@@ -1047,6 +931,7 @@ function initEngineDialog() {
   const pick = (id, key, num) => { for (const b of $(id).children) b.onclick = () => {
     if (b.disabled) return;
     ENG.e[key] = num ? +b.dataset.v : b.dataset.v;
+    if (key === "precision") { delete ENG.e.mix; delete ENG.e.tf32; }                       // a plain precision instead of the option of the library
     if (key === "type" && ENG.e.type === "vsr" && !ENG.e.frames) ENG.e.frames = ENG.info.frames || 5;
     ENG.e.args = engineArgs(ENG.e, ENG.info); engineUi(); }; };
   pick("engType", "type"); pick("engShape", "shape"); pick("engPrecision", "precision");
@@ -1076,21 +961,21 @@ function vsfAddTo(g, f, onAdd) {
   if (f.kind === "code") {                         // + Custom / new filter: a blank filter of your own, to write and save
     g.filters.push({ type: "code", on: true, label: "New filter", doc: "", argspec: [{ name: "code", hint: "Python: change `clip`" }],
                      p: { call: "code", args: { code: VSF_NEW_CODE } } });
-    vsfOpen[g.id] = g.filters.length - 1;
+    vsfOpenOnly(g.id);
     vsgChanged();
     return;
   }
   if (f.kind === "vs" || f.kind === "jet" || f.kind === "my") {     // it comes in as code: its settings as variables with defaults
     g.filters.push({ type: "code", on: true, label: f.name || f.call, from: f.call, doc: (f.doc || f.note || "").slice(0, 300),
                      argspec: [{ name: "code", hint: "Python: change `clip`" }], p: { call: "code", args: { code: filterTemplate(f) } } });
-    vsfOpen[g.id] = g.filters.length - 1;
+    vsfOpenOnly(g.id);
     vsgChanged();
     return;
   }
   const p = { call: f.call, args: { ...(f.defaults || {}) } };
   for (const k of ["formats", "adapt", "prep"]) if (f[k] !== undefined) p[k] = structuredClone(f[k]);
   g.filters.push({ type: f.kind, on: true, label: f.name || f.call, doc: (f.doc || f.note || vsfCatInfo(f.group)[1] || "").slice(0, 300), argspec: vsfArgsOf(f), p });
-  vsfOpen[g.id] = g.filters.length - 1;
+  vsfOpenOnly(g.id);
   const chosen = f.kind === "ai" && PICK.eng && PICK.eng[f.path];   // the engine chosen in the model library (Automatic / a built one / Edit…): nothing more to ask
   if (chosen) g.filters[g.filters.length - 1].p.engine = structuredClone(chosen);
   vsgChanged();
@@ -1101,7 +986,7 @@ function vsfAddBlock(g, f) {                       // the library's EVA stages a
   else if (f.kind === "tpl") g.filters.push({ type: "code", on: true, label: f.name.split(" (")[0], doc: f.doc, argspec: [{ name: "code", hint: /^\s*#\s*avisynth/i.test(f.code || "") ? "AviSynth script: `last` is the picture" : "Python: change `clip`" }],
                                           p: { call: "code", args: { code: f.code } } });
   else g.filters.push({ type: f.id, eva: true, on: true, label: f.name, doc: (f.doc || "").slice(0, 300), p: {} });
-  vsfOpen[g.id] = g.filters.length - 1;
+  vsfOpenOnly(g.id);
   vsgChanged();
 }
 function vsfRequired(f) {
@@ -1115,60 +1000,6 @@ function vsfMatches(f, words) {
   const [cn, cd] = vsfCatInfo(f.group);
   const t = `${f.name} ${f.call} ${f.plugin || ""} ${cn} ${cd} ${f.doc || ""} ${f.note || ""} ${(f.args || []).map((a) => a.name).join(" ")}`.toLowerCase();
   return words.every((w) => t.includes(w));
-}
-
-function vsfGroupEl(g, gi) {
-  if (g.filters.length === 1 && g.on === false) { g.filters[0].on = false; g.on = true; }   // one filter: its own switch is the only one
-  const box = el("div", "group vsf-group" + (g.on === false ? " off" : ""));
-  box.dataset.gid = g.id;
-  const head = el("div", "group-head");
-  const grip = el("span", "vsf-grip", "⠿"); grip.title = "Drag to where this group should run";
-  grip.draggable = true;
-  grip.ondragstart = (e) => { e.dataTransfer.setData("text/plain", g.id); e.dataTransfer.setData("application/x-eva-vsf", `${g.id}|`); e.dataTransfer.effectAllowed = "copyMove"; box.classList.add("dragging"); };
-  grip.ondragend = () => { box.classList.remove("dragging"); vsfDropMark(null); };
-  const title = el("h3", null, "VapourSynth filters");
-  const where = el("div", "vsf-where", vsfPoint(g) === "ivtc" ? "Runs instead of the app's IVTC" : "Runs " + vsfWhere(g));
-  const sw = el("label", "switch"); const cb = document.createElement("input"); cb.type = "checkbox"; cb.checked = g.on !== false;
-  cb.onchange = () => { g.on = cb.checked; vsgChanged(); }; sw.append(cb, el("span")); sw.title = "This group on / off";
-  const btn = (t, tip, fn) => { const b = el("button", "ghost vsf-gbtn", t); b.title = tip; b.onclick = fn; return b; };
-  const add = btn("+ Add filter", "Browse and search every installed VapourSynth plugin and vs-jetpack function",
-    () => vsfBrowser(g));
-  const dup = btn("⧉", "Duplicate this group (with its filters)", () => {
-    const c = structuredClone(g); c.id = vsfNewGroup().id;
-    S.vs_groups.splice(gi + 1, 0, c); vsgChanged();
-  });
-  const del = btn("✕", "Delete this group", () => { S.vs_groups.splice(gi, 1); vsgChanged(); });
-  const tools = el("span", "vsf-gtools"); tools.append(sw, dup, del);   // adding is the top "+ Add a filter" (a new group runs after the last one here)
-  head.append(grip, title, tools);
-  box.append(head, where);
-  if (vsfIvtcSpot(g)) {                          // next to Telecine: this group can do the IVTC itself
-    const f = el("div", "field");
-    const lab = el("label", null, "IVTC"); lab.title = "Replace the app's IVTC / PAL handling with this group";
-    const s2 = el("label", "switch"); const c2 = document.createElement("input"); c2.type = "checkbox"; c2.checked = !!g.own_ivtc;
-    c2.onchange = () => { g.own_ivtc = c2.checked; vsgChanged(); };
-    s2.append(c2, el("span"), el("em", null, "do the IVTC myself (replaces the app's)"));
-    f.append(lab, s2); box.appendChild(f);
-    if (g.own_ivtc) box.appendChild(el("div", "note", "This group gets the raw interlaced picture and must give progressive frames, e.g. vivtc.VFM (order 1) + vivtc.VDecimate, or tivtc.TFM + tivtc.TDecimate, or bwdif.Bwdif. The export uses its frame rate (constant), not the app's VFR."));
-  }
-  const list = el("div", "vsf-list");
-  g.filters.forEach((_, i) => list.appendChild(vsfFilterRow(g, i)));
-  if (g.filters.length === 1) {                  // one filter: its card is the whole thing (no header above it saying the same)
-    box.classList.add("vsf-solo");
-    const cg = list.querySelector(".vk-grip");
-    if (cg) {                                    // its handle moves the group to where it should run
-      cg.title = (vsfPoint(g) === "ivtc" ? "Runs instead of the app's IVTC" : "Runs " + vsfWhere(g)) + " - drag it up or down to run it somewhere else, or onto the Timeline to run it only there (1/30 of the video long, from where you drop it)";
-      cg.ondragstart = (e) => { e.stopPropagation(); e.dataTransfer.setData("text/plain", g.id); e.dataTransfer.setData("application/x-eva-vsf", `${g.id}|0`); e.dataTransfer.effectAllowed = "copyMove"; box.classList.add("dragging"); };
-      cg.ondragend = () => { box.classList.remove("dragging"); vsfDropMark(null); };
-    }
-    const vh = list.querySelector(".vk-head");
-    if (vh) {
-      vh.addEventListener("dragstart", (e) => { if (e.target !== vh) return; e.dataTransfer.setData("text/plain", g.id); e.dataTransfer.effectAllowed = "copyMove"; box.classList.add("dragging"); });
-      vh.addEventListener("dragend", () => { box.classList.remove("dragging"); vsfDropMark(null); });
-    }
-  }
-  if (!g.filters.length) list.appendChild(el("div", "note", "Empty. Add something with + Add a filter at the top."));
-  box.appendChild(list);
-  return box;
 }
 
 function vsfDropMark(beforeEl) {                  // the line that shows where a dragged group will land
@@ -1188,6 +1019,7 @@ function vsfBindDrop() {
   panel.addEventListener("dragover", (e) => {
     if (!e.dataTransfer.types.includes("text/plain")) return;
     e.preventDefault(); e.dataTransfer.dropEffect = "move";
+    if (e.dataTransfer.types.includes("application/x-eva-vsf")) { const [rows, k] = nodeSlot(e.clientY); vsfDropMark(rows[k] || document.querySelector('[data-panel="adjust"] .vsf-new')); return; }      // a node: between any two rows
     const st = vsfStaticGroups().filter((x) => !x.classList.contains("dragging")), slot = vsfSlotAt(e.clientY, st);
     vsfDropMark(st[slot] || document.querySelector('[data-panel="adjust"] .vsf-new'));
   });
@@ -1212,14 +1044,7 @@ function vsfBindDrop() {
       }
       return;
     }
-    const k = S.vs_groups.findIndex((g) => g.id === id);
-    if (k < 0) return;
-    e.preventDefault();
-    const [g] = S.vs_groups.splice(k, 1);
-    g.after = after; delete g.slot;
-    if (!vsfIvtcSpot(g)) g.own_ivtc = false;
-    S.vs_groups.push(g);                          // last of the groups at that place
-    vsgChanged();
+    if (S.vs_groups.some((g) => g.id === id)) { e.preventDefault(); nodeDrop(id, e.clientY); }
   });
 }
 
@@ -1238,16 +1063,18 @@ function renderVsGroups() {
     prev = g;
   }
   const st = vsfStaticGroups(), tail = panel.querySelector(".vsf-new");
-  S.vs_groups.forEach((g, gi) => {
+  S.vs_groups.forEach((g) => {
+    if (!g.filters.length) return;                 // made for the open library, nothing chosen yet
     const a = vsfAfter(g), i = a === "" ? 0 : st.findIndex((x) => x.dataset.gid === a) + 1;
     const anchor = st[i] || tail;
-    anchor.parentNode.insertBefore(vsfGroupEl(g, gi), anchor);
+    anchor.parentNode.insertBefore(vsfGroupEl(g), anchor);
   });
 }
 
 function isProgressive() { return !!S.info && (S.info.image || (S.scan ? S.scan === "progressive" : !!S.info.progressive)); }
 function sync() {
   setTimeout(() => { stepSummaries(); renderRangeBoxes(); rmodeSync(); }, 0);
+  ldListsUi();
   const pal = !!(S.info && S.info.pal);
   document.body.classList.toggle("scan-prog", isProgressive());
   document.body.classList.toggle("mode-bob", S.mode === "bob" && !pal && !isProgressive());   // 60p: no field matching
@@ -1559,6 +1386,7 @@ function showSourceInfo() {
   $("chapBox").classList.toggle("hidden", !!i.image || !(i.chapters || []).length);
   $("epBox").classList.toggle("hidden", !!i.image);            // a still has no episodes or chapters
   document.body.classList.toggle("image-mode", !!i.image);    // no frame stepping, timeline, play or trim for a still
+  $("tlxEmpty").textContent = i.image ? "A still picture has no timeline." : "Open a source: the episode, its sound and subtitles appear here.";
   if (i.image) { S.frame = null; $("rngPos").max = 1000; $("rngPos").value = 500; }   // the middle copy: temporal stages see both sides
   if (i.image) {                                                // what matters for a picture, not video timing
     const m = i.image_info || {};
@@ -1589,7 +1417,6 @@ function resetCleanup() {
 
 // ---------------------------------------------------------------- episodes
 function renderEpisodes() {
-  $("epTable").classList.toggle("no-chap", chapFrames().length < 2);     // no chapters: the two Ch. columns are empty and only squeeze the times
   const tb = $("epTable").querySelector("tbody");
   tb.innerHTML = "";
   S.episodes.forEach(([a, b], k) => {
@@ -1601,7 +1428,14 @@ function renderEpisodes() {
       inp.onclick = (e) => e.stopPropagation();
       inp.onchange = () => {
         const v = parseTc(inp.value);
-        if (!isNaN(v)) { S.episodes[k][idx] = Math.max(0, Math.min(v, S.info.frames)); renderEpisodes(); schedulePreview(); }
+        const f = Math.max(0, Math.min(v, S.info.frames)), ep = S.episodes[k];
+        if (isNaN(v) || (idx === 0 ? f >= ep[1] - 2 : f <= ep[0] + 2)) {      // an episode that ends before it starts
+          if (!isNaN(v)) status(idx === 0 ? "Start must be before the episode's end." : "End must be after the episode's start.", "err");
+          renderEpisodes(); return;
+        }
+        ep[idx] = f;
+        if (k === S.current) { S.frame = idx === 0 ? 0 : null; S.total = 0; }
+        renderEpisodes(); schedulePreview(); scheduleScript();
       };
       return inp;
     };
@@ -1633,15 +1467,21 @@ function renderEpisodes() {
           e.preventDefault();
           const base = parseInt(inp.value, 10) || (idx === 0 ? 1 : nch);
           apply(Math.max(1, Math.min(nch, base + (e.key === "ArrowUp" ? 1 : -1))));
-          setTimeout(() => { const again = $("epTable").querySelectorAll("tbody tr")[k]?.querySelectorAll("input.chap")[idx]; again && again.focus(); }, 0);
+          setTimeout(() => { const again = $("epTable").querySelectorAll("tbody tr.ep-chap")[k]?.querySelectorAll("input.chap")[idx]; again && again.focus(); }, 0);
         }
       };
       return inp;
     };
-    const cells = [cb, el("span", null, String(k + 1)), mk(a, 0), mkc(0), mk(b, 1), mkc(1), el("span", null, hmsms(span(a, b)).slice(2, -4))];
+    const cells = [cb, el("span", null, String(k + 1)), mk(a, 0), mk(b, 1), el("span", null, hmsms(span(a, b)).slice(2, -4))];
     cells.forEach((c) => { const td = el("td"); td.appendChild(c); tr.appendChild(td); });
     tr.onclick = () => selectEpisode(k);
     tb.appendChild(tr);
+    if (nch > 1) {                                 // its chapters, on a line of their own under the times
+      const tr2 = el("tr", "ep-chap" + (k === S.current ? " current" : "")), td = el("td");
+      td.colSpan = 3; td.append(el("span", null, "Chapters"), mkc(0), el("span", null, "to"), mkc(1));
+      tr2.append(el("td"), el("td"), td); tr2.onclick = tr.onclick;
+      tb.appendChild(tr2);
+    }
   });
   epCount(); sync(); trimInfo(); renderChapters();
 }
@@ -1740,7 +1580,7 @@ function pictureState(k) {
   if (k !== S.current) pictureLoad(S.epSet[k] || pictureFresh());
   const st = backendState([k]), out = {};
   for (const key of ["mode", "order", "pal_mode", "comb", "ivtc_repair", "chroma_unmix", "aa", "deblend", "crawl", "rainbow", "composite", "rainbow_fill",
-                     "deblock", "ghost", "ghost_strength", "ghost_taps", "halo_rx", "halo_method", "sx", "sy", "bleed", "warp", "neutral",
+                     "deblock", "ghost", "ghost_strength", "ghost_taps", "halo_rx", "halo_method", "sx", "sy", "bleed", "warp", "neutral", "chroma_steady", "shimmer", "grain_clean", "credit_text", "replace_frames", "credit_rolls", "field_align", "dropout_fix", "comb_small", "overlay_ranges",
                      "stab", "stab_level", "stab_pos", "repair_order", "removed_steps", "tfix_strength", "crop", "aspect", "aspect_custom", "size", "custom_w", "custom_h", "custom_lock",
                      "kernel", "kernel_b", "kernel_c", "sharp", "upscale", "grade", "layers", "vs_filters", "vs_filters_pos", "vs_groups"]) out[key] = st[key];
   if (k !== S.current) pictureLoad(live);
@@ -2026,6 +1866,7 @@ async function collectReport() {
 let previewTimer = null, previewSeq = 0;
 function schedulePreview(delay = 120) {          // 120 ms: slider drags (a render takes ~90 ms); one-off clicks pass less
   histArm();
+  S.srcAt = null;                                 // S.src belongs to the picture still shown until the new one is there
   clearTimeout(previewTimer);
   previewTimer = setTimeout(renderPreview, delay);
   vsviewFollow();
@@ -2248,7 +2089,7 @@ function trimInfo() {
 
 async function renderPreview() {
   if (!S.info || !S.episodes.length) return;
-  const seq = ++previewSeq;
+  const seq = ++previewSeq, asked = S.frame;
   const views = viewsShown();
   $("spinner").classList.remove("hidden");
   try {
@@ -2271,12 +2112,15 @@ async function renderPreview() {
     }
     { const st = $("statusText"); if (/^preview: /.test(st.textContent) && st.style.color) status("", ""); }   // a preview error is gone once a preview works
     S.img = { w: r.width, h: r.height };
-    S.frame = r.frame; S.total = r.total;
-    if (r.src != null && r.src !== S.src) { S.src = r.src; layerUi(); }
+    nodeRunLoad();                                 // what the open models run on (this preview may have built an engine)
+    const moved = S.frame !== asked;               // stepped on while this one was rendered: the step stays (it was lost)
+    if (!moved) S.frame = r.frame;
+    S.total = r.total; S.srcAt = moved ? null : S.frame;
+    if ((r.src ?? null) !== S.src) { S.src = r.src ?? null; layerUi(); }
     autoVfr(r);
     const rng = $("rngPos");
-    rng.max = Math.max(1, r.total - 1); rng.value = r.frame;
-    showFrameInfo(r.frame, r.total, r.width, r.height);
+    rng.max = Math.max(1, r.total - 1); rng.value = moved && S.frame != null ? S.frame : r.frame;
+    showFrameInfo(moved && S.frame != null ? S.frame : r.frame, r.total, r.width, r.height);
     requestScopes();
     S.vfrPrev = !!r.vfr; S.rate = r.rate || 0; vfrButton();
     $("imgWrap").classList.remove("hidden");
@@ -2396,26 +2240,96 @@ function encLabel() {
   const o = (S.opts && S.opts.encoders || []).find((e) => e[0] === S.encoder);
   return (o ? o[1].split(" (")[0].split(" - ")[0] : S.encoder) + (S.enc_rate === "bitrate" ? ` ${S.enc_bitrate} kbit/s` : S.encoder === "ffv1" || S.encoder === "utvideo" ? "" : ` CRF ${S.crf}`);
 }
-function queueAdd() {
-  if (!S.info) return;
+async function queueAdd() {
+  if (!S.info || QUEUE.checking) return;
   const sel = [...S.checked].sort((x, y) => x - y);
   if (!sel.length) { status("Tick the episodes to export in the Media panel first.", "err"); showLeft("media"); return; }
   saveSettings(); histCommit();
+  const add = [];
   for (const k of sel) {
     const st = backendState([k]);
     st.per_episode = { [k]: pictureState(k) };
     const [a, b] = S.episodes[k] || [0, 0];
-    QUEUE.jobs.push({ id: ++QUEUE.seq, name: basename(S.info.path), ep: k, eps: S.episodes.length, image: !!S.info.image,
+    add.push({ id: ++QUEUE.seq, name: basename(S.info.path), ep: k, eps: S.episodes.length, image: !!S.info.image,
                       span: S.info.image ? "" : `${tc(a).slice(0, -4)} – ${tc(b).slice(0, -4)}`, state: st, status: "waiting",
                       prog: 0, eta: "", out: encLabel(), msg: "" });
   }
+  QUEUE.checking = true;                             // the settings are taken now: what you change meanwhile is not exported
+  try {
+    const c = await rpc("export_check", { states: add.map((j) => j.state), taken: QUEUE.jobs.filter((j) => j.status === "waiting" || j.status === "running").map((j) => j.path).filter(Boolean) });
+    const ask = c.rows.some((r) => r.status !== "new") || c.drives.some((d) => d.low);
+    const how = ask ? await exportAsk(c) : "replace";
+    if (!how) { status("Not added to the queue."); return; }
+    c.rows.forEach((r, i) => {
+      const j = add[i];
+      j.path = r.path;
+      if (how === "keep" && r.status !== "new") {
+        j.state.out_names = { [j.ep]: r.alt };
+        j.path = r.path.slice(0, r.path.length - r.name.length) + r.alt + r.name.slice(r.name.lastIndexOf("."));
+      }
+    });
+  } catch { return; /* logged */ } finally { QUEUE.checking = false; }
+  QUEUE.jobs.push(...add);
   log(`Added ${sel.length} job${sel.length > 1 ? "s" : ""} to the queue (${basename(S.info.path)})`, "ok");
   status(`${sel.length} job${sel.length > 1 ? "s" : ""} added - the queue runs in the background while you keep working.`, "ok");
   showDock("queue"); renderQueue();
   if (!QUEUE.running && !QUEUE.paused) queueRun();
 }
+// files that are already there, or a nearly full drive: shown before anything starts. "keep", "replace" or null (cancel)
+function exportAsk(c) {
+  const box = $("expRows"), drv = $("expDrives"), clash = c.rows.filter((r) => r.status !== "new").length;
+  const gb = (b) => (b >= 1e10 ? Math.round(b / 1e9) : (b / 1e9).toFixed(1)) + " GB";
+  box.innerHTML = ""; drv.innerHTML = "";
+  for (const r of c.rows) {
+    const d = r.mtime ? new Date(r.mtime * 1000).toLocaleString([], { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" }) : "";
+    const row = el("div", "exp-row"); row.title = r.path;
+    row.append(el("span", "mono", r.name), el("span", r.status === "new" ? "ok" : "warn",
+      r.status === "exists" ? `Already there, from ${d}` : r.status === "queued" ? "A waiting job writes this file" : "New"));
+    box.appendChild(row);
+  }
+  for (const d of c.drives) {
+    const row = el("div", "exp-row");
+    row.append(el("span", null, `Free space on ${d.drive.replace(/\\$/, "")}`), el("span", d.low ? "warn" : "ok", d.low ? `${gb(d.free)}, about ${gb(d.need)} may be needed` : gb(d.free)));
+    drv.appendChild(row);
+  }
+  $("btnExpKeep").textContent = clash ? "Keep both" : "Start anyway";
+  $("btnExpReplace").classList.toggle("hidden", !clash);
+  $("expDlg").classList.remove("hidden"); $("btnExpKeep").focus();
+  return new Promise((done) => {
+    const end = (v) => { $("expDlg").classList.add("hidden"); document.removeEventListener("keydown", key, true); done(v); };
+    const key = (e) => { if (e.key === "Escape") { e.preventDefault(); end(null); } e.stopPropagation(); };   // no Timeline shortcuts behind the dialog
+    document.addEventListener("keydown", key, true);
+    $("btnExpCancel").onclick = () => end(null);
+    $("btnExpKeep").onclick = () => end("keep");
+    $("btnExpReplace").onclick = () => end("replace");
+  });
+}
+// the jobs not finished yet are kept in this app's storage: closing the app or a crash does not lose them
+function queueSave() {
+  const keep = QUEUE.jobs.filter((j) => j.status === "waiting" || j.status === "running").map((j) => ({ ...j, eta: "", t0: 0 }));
+  try {
+    const s = keep.length ? JSON.stringify(keep) : "";
+    if (s === QUEUE.saved) return;
+    if (s) localStorage.setItem("queueJobs", s); else localStorage.removeItem("queueJobs");
+    QUEUE.saved = s;
+  } catch { if (!QUEUE.saveFail) { QUEUE.saveFail = true; log("The queue is too large to be kept: its waiting jobs are lost if the app closes.", "err"); } }
+}
+function queueRestore(engineBusy) {                  // at start; engineBusy = the window was reloaded while the engine was working
+  let list; try { list = JSON.parse(localStorage.getItem("queueJobs") || "[]"); } catch { return; }
+  if (!Array.isArray(list) || !list.length) return;
+  for (const j of list) {
+    if (!j || !j.state || !j.state.info) continue;
+    if (j.status === "running" && engineBusy) { j.status = "stopped"; j.msg = "The engine was still writing this file when the window reloaded: look at the file before you retry"; }
+    else { j.status = "waiting"; j.msg = ""; }
+    j.id = ++QUEUE.seq; j.prog = 0; j.eta = "";
+    QUEUE.jobs.push(j);
+  }
+  QUEUE.restored = QUEUE.jobs.filter((j) => j.status === "waiting").length;
+  if (QUEUE.jobs.length) showDock("queue");
+}
 async function queueRun() {
   if (QUEUE.running) return;
+  QUEUE.restored = 0;
   QUEUE.running = true; QUEUE.paused = false; renderQueue();
   window.api.keepAwake(true).catch(() => {});
   for (;;) {
@@ -2424,7 +2338,19 @@ async function queueRun() {
     if (!job) break;
     QUEUE.cur = job; job.status = "running"; job.prog = 0; job.t0 = performance.now(); renderQueue();
     try {
-      const outs = await rpc("process", { state: job.state });
+      let outs;
+      for (;;) {                                     // an analysis is still running: the job waits for it (every job failed at once)
+        if (S.busy && !QUEUE.stopping) { job.eta = "waits for the running task"; renderQueue(); }
+        QUEUE.held = true;                          // Stop then ends this job only, not the task it waits for
+        while (S.busy && !QUEUE.stopping) await new Promise((r) => setTimeout(r, 500));
+        QUEUE.held = false;
+        if (QUEUE.stopping) throw new Error("Stopped");
+        job.eta = ""; job.t0 = performance.now();
+        const r = await window.api.rpc("process", { state: job.state });
+        if (r.error && /^Another task is running/.test(r.error)) { await new Promise((q) => setTimeout(q, 500)); continue; }
+        if (r.error) { if (r.error !== "Stopped") { log(`Export: ${r.error}`, "err"); status(`Export: ${r.error}`, "err"); } throw new Error(r.error); }
+        outs = r.result; break;
+      }
       job.status = "done"; job.prog = 1; job.msg = (outs && outs[0]) ? basename(String(outs[0])) : "";
     } catch (e) {
       job.status = QUEUE.stopping ? "stopped" : "failed"; job.msg = QUEUE.stopping ? "stopped" : String(e && e.message || e || "").slice(0, 140);
@@ -2464,6 +2390,7 @@ function renderQueue() {
   const n = QUEUE.jobs.filter((j) => j.status === "waiting" || j.status === "running").length;
   $("queueCount").textContent = String(n);
   $("btnQueue").classList.toggle("running", QUEUE.running);
+  queueSave();
   const q = $("queue");
   if (!q) return;
   q.innerHTML = "";
@@ -2478,6 +2405,14 @@ function renderQueue() {
   bar.append(go, el("span", "muted", QUEUE.jobs.length ? `${QUEUE.jobs.length} job(s) · ${left} waiting · runs in the background while you keep working`
                                                             : "Empty. Tick episodes in Media, then Deliver > Add to queue (any number of sources)."), el("span", "push"), clr);
   q.appendChild(bar);
+  if (QUEUE.restored && !QUEUE.running && left) {
+    const was = el("div", "qrestored"), clear = el("button", "ghost", "Clear");
+    clear.onclick = () => { QUEUE.restored = 0; QUEUE.jobs = QUEUE.jobs.filter((j) => j.status !== "waiting"); renderQueue(); };
+    const cont = el("button", "primary", "Continue queue"); cont.onclick = () => queueRun();
+    was.append(el("span", null, `${left} job${left > 1 ? "s were" : " was"} waiting when the app closed.`), cont, clear);
+    go.className = "";                               // one main button at a time
+    q.appendChild(was);
+  }
   // what the PC does when the queue is done: a labelled row of choices, always visible above the jobs
   const aft = el("div", "qafter");
   aft.title = "What the PC does when every job in the queue is done (a countdown of 60 s lets you cancel)";
@@ -2509,7 +2444,7 @@ function renderQueue() {
       act.append(up, dn, rm);
     } else if (j.status === "running") {
       const stop = el("button", "ghost", "Stop"); stop.title = "Stop this job (the queue pauses)";
-      stop.onclick = () => { QUEUE.stopping = true; QUEUE.paused = true; rpc("cancel", {}).catch(() => {}); renderQueue(); };
+      stop.onclick = () => { QUEUE.stopping = true; QUEUE.paused = true; if (!QUEUE.held) rpc("cancel", {}).catch(() => {}); renderQueue(); };
       act.append(stop);
     } else if (j.status === "failed" || j.status === "stopped") {
       const again = el("button", "ghost", "Retry"); again.onclick = () => { j.status = "waiting"; j.prog = 0; j.eta = ""; renderQueue(); if (!QUEUE.running) queueRun(); };
@@ -2545,6 +2480,8 @@ function onEvent(m) {
     if (!m.busy) { $("progBar").style.width = "0"; progressText(0, 0); }
   } else if (m.event === "engine_build") {
     if (typeof pickEngineProgress === "function") pickEngineProgress(m);
+  } else if (m.event === "ai_option") {
+    if (typeof mlOption === "function") mlOption(m);
   } else if (m.event === "stderr") {
     if (!/Warning|DeprecationWarning/.test(m.msg)) log(m.msg, "dim");
   } else if (m.event === "exit") {
@@ -2633,6 +2570,7 @@ function bind() {
   window.addEventListener("dragover", (e) => e.preventDefault());
   window.addEventListener("drop", (e) => {
     e.preventDefault(); depth = 0; document.body.classList.remove("dragging");
+    if (mlDrop(e)) return;                            // model files go to the model library
     const f = e.dataTransfer.files[0];
     if (f && !S.busy) { goto("source"); openPath(window.api.pathForFile(f)); }
   });
@@ -2880,10 +2818,11 @@ function envBackend(e) {                               // what this PC can run: 
     const o = el("option", null, `${a.name}${a.mb ? " · " + (a.mb >= 1024 ? (a.mb / 1024).toFixed(0) + " GB" : a.mb + " MB") : ""}`);
     o.value = String(a.id); sel.appendChild(o);
   }
-  const first = (e.dml_adapters || []).find((a) => a.vendor === "amd" || a.vendor === "intel") || (e.dml_adapters || [])[0];
+  const first = (e.cuda && !e.rocm ? [...(e.dml_adapters || [])].sort((a, b) => (b.mb || 0) - (a.mb || 0))[0] : null) ||       // an NVIDIA PC: the card itself, not the graphics inside the processor
+    (e.dml_adapters || []).find((a) => a.vendor === "amd" || a.vendor === "intel") || (e.dml_adapters || [])[0];
   if ((S.dml_device ?? "") === "" && first) S.dml_device = String(first.id);
   sel.value = String(S.dml_device ?? ""); sel.onchange = () => changed("dml_device", sel.value);
-  if (!ok && S.backend === "tensorrt") changed("backend", e.directml && !e.rocm ? "directml" : "pytorch");
+  if (!ok && S.backend === "tensorrt") changed("backend", e.directml && !e.cuda ? "directml" : "pytorch")       /* (a GPU PyTorch is there: it is the better backup) */;
   if (S.backend === "directml" && !e.directml) changed("backend", "pytorch");
   if (!S.dml_auto && !e.cuda && e.directml && S.backend !== "directml") { S.dml_auto = true; changed("backend", "directml"); }   // AMD / Intel without GPU PyTorch: the GPU, once
 }
@@ -3595,8 +3534,17 @@ function initColourPages() {
     }
   };
   // scopes: a window over the picture, opened by the toolbar button
+  // (or, as it starts, on top of the Colour panel: nothing covers the picture)
   const pop = $("scopePop"), row = document.querySelector(".stage-row");
-  row.appendChild(pop);
+  let floating = false; try { floating = localStorage.getItem("scopesFloat") === "1"; } catch { /* no storage */ }
+  const place = () => {
+    pop.classList.toggle("docked", !floating);
+    if (floating) row.appendChild(pop);
+    else { pop.removeAttribute("style"); $("inspScroll").before(pop); }
+    $("btnScopesFloat").title = floating ? "Put the scopes back on top of the Colour panel" : "Show the scopes in a window over the picture";
+    $("btnScopesFloat").setAttribute("aria-label", $("btnScopesFloat").title);
+  };
+  place();
   const setScopes = (on) => {
     document.body.classList.toggle("scopes-open", on);
     $("btnScopes").classList.toggle("on", on);
@@ -3613,22 +3561,28 @@ function initColourPages() {
     const mw = row.clientWidth - pop.offsetWidth, mh = row.clientHeight - pop.offsetHeight;
     pop.style.left = Math.max(0, Math.min(mw, pop.offsetLeft)) + "px"; pop.style.top = Math.max(0, Math.min(mh, pop.offsetTop)) + "px";
   };
-  try {
+  const box = () => { try {
     const b = JSON.parse(localStorage.getItem("scopesBox") || "null");
     if (b) { pop.style.width = b.w + "px"; pop.style.height = b.h + "px"; pop.style.left = b.l + "px"; pop.style.top = b.t + "px"; pop.style.right = "auto"; pop.style.bottom = "auto"; }
-  } catch { /* none */ }
+  } catch { /* none */ } };
+  if (floating) box();
+  $("btnScopesFloat").onclick = () => {
+    floating = !floating; place(); if (floating) { box(); fit(); }
+    try { localStorage.setItem("scopesFloat", floating ? "1" : ""); } catch { /* no storage */ }
+    requestScopes();
+  };
   let mv = null;
   const head = pop.querySelector(".cp-scopes-head");
   head.onpointerdown = (e) => {
-    if (e.target.closest("button")) return;
+    if (e.target.closest("button") || !floating) return;
     mv = { dx: e.clientX - pop.offsetLeft, dy: e.clientY - pop.offsetTop };
     pop.style.left = pop.offsetLeft + "px"; pop.style.top = pop.offsetTop + "px"; pop.style.right = "auto"; pop.style.bottom = "auto";
     head.setPointerCapture(e.pointerId);
   };
   head.onpointermove = (e) => { if (mv) { pop.style.left = (e.clientX - mv.dx) + "px"; pop.style.top = (e.clientY - mv.dy) + "px"; fit(); } };
   head.onpointerup = () => { if (mv) { mv = null; keep(); } };
-  new ResizeObserver(() => { if (document.body.classList.contains("scopes-open")) { fit(); keep(); requestScopes(); } }).observe(pop);
-  window.addEventListener("resize", () => { fit(); });
+  new ResizeObserver(() => { if (document.body.classList.contains("scopes-open") && pop.offsetWidth) { if (floating) { fit(); keep(); } requestScopes(); } }).observe(pop);
+  window.addEventListener("resize", () => { if (floating) fit(); });
   // curve presets
   const PRE = { lin: [[0, 0], [1, 1]], s: [[0, 0], [0.25, 0.21], [0.75, 0.79], [1, 1]], s2: [[0, 0], [0.25, 0.16], [0.75, 0.84], [1, 1]],
                 lift: [[0, 0.06], [0.5, 0.5], [1, 1]], fade: [[0, 0.08], [0.5, 0.5], [1, 0.93]], crush: [[0, 0], [0.25, 0.18], [0.6, 0.57], [1, 1]] };
@@ -3676,6 +3630,7 @@ function showDock(which) {
   if (which === "script") refreshScript();
   if (which === "timeline") { renderTimeline(); renderLayerTrack(); }
   if (which === "queue" && typeof renderQueue === "function") renderQueue();
+  if (WS_L) wsApply(WS_L);
   setTimeout(layoutImage, 0);
 }
 // panel sizes (remembered) and the splitters between the panels
@@ -3688,9 +3643,30 @@ function wsLoad() {
     return l;
   } catch { return { ...WS_DEF }; }
 }
+// the Timeline is as tall as its tracks (DOCK.need, measured when it is drawn), up to the height you dragged it to; the
+// other tabs keep that height until you drag them taller
+function dockHeight(l) {
+  if (DOCK.tab !== "timeline" && l.dockO) return l.dockO;
+  return DOCK.need ? Math.min(l.dock, DOCK.need) : l.dock;
+}
+function dockFit() {
+  const box = $("tlx"); if (!box || !box.offsetHeight) return;       // hidden: the last measure stays
+  const h = (q) => { const x = document.querySelector(q); return x ? x.offsetHeight : 0; };
+  const heads = $("ltHeads").offsetHeight, main = box.querySelector(".tlx-main");
+  let need = 0;
+  if (S.info && S.info.image) need = h("#dockTabs") + h(".tlx-bar") + 72;
+  else if (S.info && heads) {
+    const short = heads < 170;                       // few tracks: the tools stand in two columns
+    main.classList.toggle("short", short);
+    need = h("#dockTabs") + h(".tlx-seq") + h(".tlx-bar") + Math.max(heads, short ? 108 : 170) + h(".tlx-foot") + 4;
+  }
+  if (Math.abs(need - (DOCK.need || 0)) < 2) return;
+  DOCK.need = need; if (WS_L) wsApply(WS_L);
+}
+let WS_L = null;                                    // the panel sizes in use
 function wsApply(l) {
   const a = $("app");
-  a.style.setProperty("--left", l.left + "px"); a.style.setProperty("--right", l.right + "px"); a.style.setProperty("--dock", `min(${l.dock}px, 42vh)`);          // a short window keeps room for the picture
+  a.style.setProperty("--left", l.left + "px"); a.style.setProperty("--right", l.right + "px"); a.style.setProperty("--dock", `min(${dockHeight(l)}px, 42vh)`);          // a short window keeps room for the picture
   setTimeout(layoutImage, 0);
 }
 function wsSave(l) { try { localStorage.setItem("wsLayout", JSON.stringify(l)); } catch { /* no storage */ } }
@@ -3705,7 +3681,7 @@ function initTips() {                              // the tip behind the ? butto
 }
 function initSplitters() {
   initTips();
-  const l = wsLoad(); wsApply(l);
+  const l = WS_L = wsLoad(); wsApply(l);
   for (const sp of $$(".splitv, .splith")) {
     sp.addEventListener("pointerdown", (e) => {
       e.preventDefault(); sp.classList.add("drag"); sp.setPointerCapture(e.pointerId);
@@ -3713,7 +3689,7 @@ function initSplitters() {
       const move = (ev) => {
         if (sp.dataset.split === "left") l.left = Math.round(Math.max(220, Math.min(560, ev.clientX - work.left)));
         else if (sp.dataset.split === "right") l.right = Math.round(Math.max(320, Math.min(720, work.right - ev.clientX)));
-        else l.dock = Math.round(Math.max(110, Math.min(app.height * 0.6, app.bottom - ev.clientY - 30)));
+        else l[DOCK.tab === "timeline" ? "dock" : "dockO"] = Math.round(Math.max(110, Math.min(app.height * 0.6, app.bottom - ev.clientY - 30)));
         wsApply(l);
       };
       const up = () => { sp.classList.remove("drag"); sp.removeEventListener("pointermove", move); wsSave(l); layoutImage(); };
@@ -3731,7 +3707,7 @@ const WS_CMD = {
   "autosave-clear": () => autosaveForget(),
   "toggle-dock": () => { document.body.classList.toggle("dock-off"); setTimeout(layoutImage, 0); },
   fullscreen: () => { document.body.classList.toggle("viewer-full"); setTimeout(layoutImage, 0); },
-  "layout-reset": () => { document.querySelector(".warn-note")?.classList.add("hidden"); wsSave(WS_DEF); wsApply({ ...WS_DEF }); document.body.classList.remove("left-off", "right-off", "dock-off", "viewer-full"); },
+  "layout-reset": () => { document.querySelector(".warn-note")?.classList.add("hidden"); delete WS_L.dockO; Object.assign(WS_L, WS_DEF); wsSave(WS_L); wsApply(WS_L); document.body.classList.remove("left-off", "right-off", "dock-off", "viewer-full"); },
   "preset-save": () => (typeof presetSave === "function" ? presetSave() : null),
   "queue-add": () => $("btnExport").click(),
   snapshot: () => (typeof snapshotTake === "function" ? snapshotTake() : null),
@@ -3803,12 +3779,13 @@ function stepSummaries() {
       if (v && !vals.includes(v)) vals.push(v);
       if (vals.length >= 3) break;
     }
-    if (g.classList.contains("vsf-group")) { const n = g.querySelectorAll(".vk-card").length; vals.unshift(n ? `${n} filter${n > 1 ? "s" : ""}` : "empty"); }
     const rkey = RANGE_STEPS.includes(g.dataset.gid) ? g.dataset.gid : g.classList.contains("vsf-group") ? "vs:" + g.dataset.gid : null;
     if (rkey) {
       const n = rangeList(rkey).length, only = rkey.startsWith("vs:") ? (S.vs_groups.find((x) => x.id === rkey.slice(3)) || {}).only : (S.range_only || {})[rkey];
       if (only) vals.unshift(n ? `${n} range${n > 1 ? "s" : ""} only` : "ranges only (none set: off)");
     }
+    const st = typeof STEPS === "object" ? STEPS[g.dataset.gid] : null;      // a step that does nothing says Off, not its unused settings
+    if (st && st.isOn && !st.isOn() && !(rkey && rangeList(rkey).length) && !/not analy[sz]ed/i.test(vals.join(" "))) { vals.length = 0; vals.push("Off"); }
     out.textContent = vals.join(" · "); out.title = out.textContent;
     g.dataset.state = /not analy[sz]ed/i.test(out.textContent) ? "warn" : (!out.textContent || /^off(?![a-z])/i.test(out.textContent) || /^empty$/i.test(out.textContent)) ? "off" : "on";
   }
@@ -3830,7 +3807,7 @@ function initInspector() {
     reopen(); stepSummaries();
   });
   // filter groups are drawn again on every change: give them the same one-line head
-  const orig = window.renderVsGroups;
+  const orig = window.renderVsGroups;                                 // (nodes have no head of their own to summarise: see nodes.js)
   if (typeof orig === "function") window.renderVsGroups = renderVsGroups = function (...a) { const r = orig.apply(this, a); inspHeads(); renderRangeBoxes(); reopen(); stepSummaries(); applyFind(); return r; };
   renderRangeBoxes(); reopen(); stepSummaries();
   $("findSetting").addEventListener("input", applyFind);
@@ -3841,6 +3818,7 @@ function applyFind() {
   const panel = document.querySelector(`.insp [data-panel="${S.step}"]`);
   for (const g of $$(".insp .group")) g.classList.remove("found", "search-off");
   for (const f of $$(".insp .field.hit")) f.classList.remove("hit");
+  const else_ = findElsewhere(q, panel);
   if (!q || !panel) return;
   let any = 0;
   for (const g of panel.querySelectorAll(".group")) {
@@ -3849,13 +3827,53 @@ function applyFind() {
     g.classList.toggle("found", hit); g.classList.toggle("search-off", !hit);
     if (hit) { any++; for (const f of g.querySelectorAll(".field")) if (f.textContent.toLowerCase().includes(q)) f.classList.add("hit"); }
   }
-  if (!any) status(`No setting on this page matches "${q}".`);
+  if (!any && !else_) status(`No setting matches "${q}".`);
+}
+// the same words on the other pages, the other Colour tabs and in Settings: a list under the search box, a click goes there
+function findElsewhere(q, panel) {
+  const box = $("findElse"); box.innerHTML = "";
+  const seen = new Set(), hits = [];
+  if (q.length > 1 && panel) {
+    const PAGE = { adjust: "Filtering", colour: "Colour", export: "Deliver" };
+    const roots = $$(".insp .panel[data-panel]").filter((p) => S.info || p.dataset.panel === "adjust").map((p) => [p, PAGE[p.dataset.panel]]);
+    roots.push([$("settingsDlg"), "Settings"]);
+    for (const [root, page] of roots) {
+      for (const x of root.querySelectorAll("label, h3, button, summary, .cp-tabs button, span")) {
+        if (hits.length >= 8) break;
+        const text = [...x.childNodes].filter((n) => n.nodeType === 3).map((n) => n.textContent).join(" ").trim();
+        if (!text || text.length > 60 || !text.toLowerCase().includes(q)) continue;
+        if (x.closest(".note, .hint, .lt, table") || x.closest(".hidden:not(.panel):not(.modal)") || (S.info && S.info.image && x.closest(".vid-only"))) continue;
+        const cp = x.closest(".cp-page");
+        if (root === panel && !(cp && !cp.classList.contains("on"))) continue;        // on the page open: shown there
+        const own = x.closest(".seg, .actions") ? x.closest(".field")?.querySelector("label")?.textContent.trim() : "";
+        const name = own && own !== text ? `${own}: ${text}` : text, key = page + name;
+        if (seen.has(key)) continue;
+        seen.add(key); hits.push([name, page, x, cp, root]);
+      }
+    }
+  }
+  box.classList.toggle("hidden", !hits.length);
+  for (const [name, page, x, cp, root] of hits) {
+    const b = el("button", "find-hit"); b.append(el("span", null, name), el("span", "pg", page));
+    b.onclick = () => {
+      if (page === "Settings") openSettings();
+      else { goto(root.dataset.panel); if (cp && window.cpShow) window.cpShow(cp.dataset.cp); }
+      setTimeout(() => {
+        for (let d = x.closest("details"); d; d = d.parentElement.closest("details")) d.open = true;
+        const f = x.closest(".field") || x;
+        f.scrollIntoView({ block: "center" }); f.classList.add("find-flash"); setTimeout(() => f.classList.remove("find-flash"), 1800);
+      }, 60);
+    };
+    box.appendChild(b);
+  }
+  return hits.length;
 }
 function initWorkspace() {
   for (const b of $$("#pageTabs button")) b.onclick = () => goto(b.dataset.page);
   for (const b of $$("[data-left]")) b.onclick = () => showLeft(b.dataset.left);
   for (const b of $$("[data-dock]")) b.onclick = () => showDock(b.dataset.dock);
   $("btnQueue").onclick = () => showDock("queue");
+  $("tlxReplace").onclick = (e) => replaceFrame(e.shiftKey ? -1 : 1);
   $("btnSnap").onclick = snapshotTake; $("btnBookmark").onclick = bookmarkAdd; $("btnFull").onclick = () => WS_CMD.fullscreen();
   $("abSel").onchange = () => { S.abSnap = $("abSel").value; schedulePreview(30); };
   initMenus(); initSplitters(); initInspector(); initPresets();
@@ -3868,6 +3886,7 @@ function initWorkspace() {
     if (e.key === "1" || e.key === "2" || e.key === "3") { const p = ["adjust", "colour", "export"][+e.key - 1]; if (p === "adjust" || S.info) { e.preventDefault(); goto(p); } }
     else if (e.key === "f" || e.key === "F") { e.preventDefault(); WS_CMD.fullscreen(); }
     else if ((e.key === "m" || e.key === "M") && S.info) { e.preventDefault(); bookmarkAdd(); }
+    else if ((e.key === "x" || e.key === "X") && S.info) { e.preventDefault(); replaceFrame(e.shiftKey ? -1 : 1); }
     else if (e.key === "Escape" && document.body.classList.contains("viewer-full")) WS_CMD.fullscreen();
   });
 }
@@ -3939,8 +3958,8 @@ function rowLabel(t) {                             // "Layer 3" while empty; "Fi
 function rangeLabel(r) { return `frames ${r.start} → ${r.end - 1} (${r.end - r.start})`; }   // the last frame included, as in the From / To boxes
 function rangeDefaultFrames() { const [a, b] = epRange(); return Math.max(10, Math.round((b - a) / 30)); }   // a range dropped on the Timeline / added with + Range: 1/30 of the episode (at least 10 frames), stretched on the Timeline
 const RANGE_STEPS = ["composite", "compression", "halos", "colour", "stab", "sharpen"];
-const RANGE_KEYS = { composite: ["crawl", "rainbow", "composite"], compression: ["deblock"], halos: ["ghost", "ghost_strength", "halo_method"], colour: ["sx", "sy", "bleed", "warp", "neutral"],
-                     stab: ["stab", "stab_level", "tfix_strength"], sharpen: ["sharp"] };
+const RANGE_KEYS = { composite: ["crawl", "rainbow", "composite"], compression: ["deblock"], halos: ["ghost", "ghost_strength", "halo_method"], colour: ["sx", "sy", "bleed", "warp", "neutral", "chroma_steady"],
+                     stab: ["stab", "stab_level", "tfix_strength", "shimmer", "grain_clean"], sharpen: ["sharp"] };
 const RANGE_NAME = { composite: "Dots & rainbows", compression: "Compression", halos: "Halos", colour: "Colour align.", stab: "Stabilizer", sharpen: "Sharpen" };
 const RANGE_COL = { composite: "#2aa5b8", compression: "#3b82d6", halos: "#e0833a", colour: "#8f63c9", stab: "#c9a227", sharpen: "#c0506f", vs: "#7a6a2c" };
 const playSrc = () => (S.src != null ? S.src : Math.round(headSrcFrame()));
@@ -4301,6 +4320,99 @@ async function gotoSrc(f) {
     S.frame = r.frame; S.total = Math.max(S.total, r.frame + 1); schedulePreview(30);
   } catch { /* logged */ }
 }
+// ---------------------------------------------------------------- replaced frames + credit rolls (core/ldtools.py)
+// both are kept as source frames (_SrcN), so they stay on the same picture whatever the IVTC or the preview mode makes of it
+function curSrcFrame() { return !S.info ? null : S.src != null ? S.src : Math.round(headSrcFrame()); }
+// the source frame of the picture asked for: after a jump it is only known when that picture is there (marking at once
+// took the frame of the picture before the jump)
+async function shownSrcFrame() {
+  if (!S.info) return null;
+  const path = S.info.path, ep = S.current;
+  if (PLAY.on) { togglePlay(false); schedulePreview(0); }
+  for (let t = 0; S.srcAt == null || S.srcAt !== S.frame; t += 40) {
+    if (t === 400) status("Marks this frame as soon as its picture is there...");
+    if (t > 60000) { status("The preview did not answer - nothing was marked.", "err"); return null; }
+    await new Promise((r) => setTimeout(r, 40));
+    if (!S.info || S.info.path !== path || S.current !== ep) return null;
+  }
+  return curSrcFrame();
+}
+async function replaceFrame(use = 1) {
+  const f = await shownSrcFrame();
+  if (f == null) return;
+  const old = S.replace_frames || [], list = old.filter((r) => r[0] !== f), had = list.length !== old.length;
+  if (!had) list.push([f, use]);
+  list.sort((a, b) => a[0] - b[0]);
+  changed("replace_frames", list);
+  status(had ? `Frame ${tc(f).slice(0, -4)} is shown as it is again.` : `Frame ${tc(f).slice(0, -4)} is replaced by the ${use > 0 ? "next" : "previous"} frame (X again: undo).`, "ok");
+}
+async function rollMark() {
+  const f = await shownSrcFrame();
+  if (f == null) return;
+  if (S.rollStart == null) { S.rollStart = f; ldListsUi(); status(`Credit roll starts at ${tc(f).slice(0, -4)} - go to its last frame and press End here.`, "ok"); return; }
+  const a = Math.min(S.rollStart, f), b = Math.max(S.rollStart, f);
+  S.rollStart = null;
+  if (b - a < 24) { ldListsUi(); status("A credit roll needs at least one second between its start and end.", "warn"); return; }
+  changed("credit_rolls", [...(S.credit_rolls || []).filter((r) => r[1] < a || r[0] > b), [a, b]].sort((p, q) => p[0] - q[0]));
+  status(`Credit roll ${tc(a).slice(0, -4)} - ${tc(b).slice(0, -4)} marked. Its strip is built at the export, or now with Build now (a few minutes).`, "ok");
+}
+async function overlayMark() {
+  const f = await shownSrcFrame();
+  if (f == null) return;
+  if (S.overlayStart == null) { S.overlayStart = f; ldListsUi(); status(`Video overlay starts at ${tc(f).slice(0, -4)} - go to its last frame and press End here.`, "ok"); return; }
+  const a = Math.min(S.overlayStart, f), b = Math.max(S.overlayStart, f);
+  S.overlayStart = null;
+  changed("overlay_ranges", [...(S.overlay_ranges || []).filter((r) => r[1] < a || r[0] > b), [a, b]].sort((p, q) => p[0] - q[0]));
+  status(`Video overlay ${tc(a).slice(0, -4)} - ${tc(b).slice(0, -4)} marked: its combed, moving parts are rebuilt in every frame.`, "ok");
+}
+async function rollBuild() {
+  try {
+    await rpc("build_rolls", { state: backendState([S.current]), episode: S.current });
+    schedulePreview(30);
+  } catch { /* logged */ }
+}
+function ldListsUi() {
+  const rf = $("rfList"), rl = $("rollList");
+  if (!rf || !rl) return;
+  const chip = (label, title, go, del) => {
+    const c = el("span", "rf-chip"), g = el("button", "link", label), x = el("button", "link rf-x", "✕");
+    g.title = title; g.onclick = go; x.title = "Remove"; x.onclick = del; c.append(g, x); return c;
+  };
+  rf.innerHTML = "";
+  for (const r of S.replace_frames || [])
+    rf.appendChild(chip(`${tc(r[0]).slice(0, -4)} ${r[1] > 0 ? "→ next" : "← previous"}`, "Go to this frame", () => gotoSrc(r[0]),
+      () => changed("replace_frames", (S.replace_frames || []).filter((q) => q[0] !== r[0]))));
+  const add = el("button", "ghost small", "Replace this frame");
+  add.title = "Replace the frame shown by the next one (X; Shift+X: by the previous one). Again on a replaced frame: shown as it is.";
+  add.onclick = () => replaceFrame(1);
+  rf.appendChild(add);
+  const ol = $("overlayList");
+  ol.innerHTML = "";
+  for (const r of S.overlay_ranges || [])
+    ol.appendChild(chip(`${tc(r[0]).slice(0, -4)} - ${tc(r[1]).slice(0, -4)}`, "Go to the start of this overlay", () => gotoSrc(r[0]),
+      () => changed("overlay_ranges", (S.overlay_ranges || []).filter((q) => q !== r))));
+  const om = el("button", "ghost small", S.overlayStart == null ? "+ Overlay starts here" : `End here (from ${tc(S.overlayStart).slice(0, -4)})`);
+  om.title = "Go to the first frame of the effect and press this, then to its last frame and press it again";
+  om.onclick = overlayMark;
+  ol.appendChild(om);
+  if (S.overlayStart != null) { const c = el("button", "link small", "Cancel"); c.onclick = () => { S.overlayStart = null; ldListsUi(); }; ol.appendChild(c); }
+  rl.innerHTML = "";
+  for (const r of S.credit_rolls || [])
+    rl.appendChild(chip(`${tc(r[0]).slice(0, -4)} - ${tc(r[1]).slice(0, -4)}`, "Go to the start of this roll", () => gotoSrc(r[0]),
+      () => changed("credit_rolls", (S.credit_rolls || []).filter((q) => q !== r))));
+  const mark = el("button", "ghost small", S.rollStart == null ? "+ Roll starts here" : `End here (from ${tc(S.rollStart).slice(0, -4)})`);
+  mark.title = "Go to the first frame of a scrolling credit roll and press this, then to its last frame and press it again";
+  mark.onclick = rollMark;
+  rl.appendChild(mark);
+  if (S.rollStart != null) { const c = el("button", "link small", "Cancel"); c.onclick = () => { S.rollStart = null; ldListsUi(); }; rl.appendChild(c); }
+  if ((S.credit_rolls || []).length) {
+    const b = el("button", "ghost small", "Build now");
+    b.title = "Analyse the marked rolls now (a few minutes), so the preview shows them rebuilt. The export builds them by itself when needed.";
+    b.onclick = rollBuild;
+    rl.appendChild(b);
+  }
+}
+
 function bookmarkAdd() {
   if (!S.info) return;
   const f = S.src != null ? S.src : Math.round(headSrcFrame());
@@ -4486,6 +4598,7 @@ async function init() {
   if (!hello) { status("Could not start the Python backend.", "err"); return; }
   S.opts = hello.options;
   if (hello.busy) { S.busy = true; log("A task is still running in the engine (the window was reloaded): Stop ends it.", "warn"); }   // the Stop button must stay reachable
+  queueRestore(!!hello.busy);
   for (const k of SAVED) if (hello.settings && k in hello.settings) S[k] = hello.settings[k];
   if (!S.opts.ai_model.some((o) => o[0] === S.ai_model)) S.ai_model = "precise";   // UniNet / StableNet were removed from the menu
   buildControls(); buildAdvanced(); initColourUi(); initTempUi(); initWorkspace(); goto("source"); sync();

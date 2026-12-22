@@ -181,7 +181,7 @@ function tlxDraw() {
   if (!box) return;
   const show = !!S.info && S.episodes.length > 0 && !(S.info && S.info.image);
   box.classList.toggle("empty", !show);
-  if (!show) { $("ltLanes").innerHTML = ""; $("ltHeads").innerHTML = ""; $("ltRuler").innerHTML = ""; return; }
+  if (!show) { $("ltLanes").innerHTML = ""; $("ltHeads").innerHTML = ""; $("ltRuler").innerHTML = ""; dockFit(); return; }
   const maxT = Math.max(...S.layers.map((l) => l.track || 1), 1);
   if (S.tracks < maxT) S.tracks = maxT;
   const w = ltWindow(), [a, b] = epRange(), body = $("ltBody"), bw = Math.max(1, body.clientWidth), ppf = bw / (w[1] - w[0]);
@@ -324,6 +324,7 @@ function tlxDraw() {
   th.style.left = (100 * w[0] / N) + "%"; th.style.width = Math.max(1.5, 100 * (w[1] - w[0]) / N) + "%";
   const spanS = t1 - t0;
   $("tlxZoomLab").textContent = spanS >= 120 ? `${Math.round(spanS / 60)} min` : spanS >= 2 ? `${Math.round(spanS)} s` : `${Math.round(spanS * fps())} frames`;
+  dockFit();
 }
 
 // ---------------------------------------------------------------- interaction

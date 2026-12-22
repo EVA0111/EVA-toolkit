@@ -89,6 +89,31 @@ class RepairNet(nn.Module):
         return y2, uv1
 
 
+class RepairNet3(RepairNet):
+    """v3: colour at full resolution in and out, folded 2x2 into 8 channels like the luma's 4 (U sub-pixels, then V).
+    forward(y [B,1,H,W], uv [B,2,H,W], dials [B,2]) -> y, uv, same scales as before. See models/repairnet3_train.py."""
+    full_colour = True
+
+    def __init__(self, c=64, blocks=(2, 2, 6, 2, 2), dials=2, rc=24):
+        super().__init__(c, blocks, dials, rc)
+        self.inp = nn.Conv2d(12 + dials, c, 3, padding=1)
+        self.out = nn.Conv2d(c, 12, 3, padding=1)
+        nn.init.zeros_(self.out.weight); nn.init.zeros_(self.out.bias)
+
+    def forward(self, y, uv, dials):
+        B, _, H, W = y.shape
+        d = dials[:, :, None, None].to(y.dtype).expand(B, self.dials, H // 2, W // 2)
+        h = self.inp(torch.cat([F.pixel_unshuffle(y, 2), F.pixel_unshuffle(uv, 2), d], 1))
+        s1 = self.e1(h)
+        s2 = self.e2(self.down1(s1))
+        m = self.mid(self.down2(s2))
+        u = self.d2(self.up2(m) + s2)
+        u = self.d1(self.up1(u) + s1)
+        r = F.pixel_shuffle(self.out(u), 2)
+        y1 = y + r[:, :1]
+        return y1 + self.refine(torch.cat([y, y1, self.feat(u)], 1)), uv + r[:, 1:]
+
+
 if __name__ == "__main__":
     import time
     net = RepairNet().cuda().eval()

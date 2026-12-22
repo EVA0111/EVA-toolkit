@@ -191,6 +191,21 @@ def _sha(path):
     return h.hexdigest()[:10]
 
 
+def built(path, sha, routing=None):
+    """the engines in engines\\ made from this DUAL checkpoint: [(file, w, h, TensorRT version, GPU)]"""
+    import re
+    out = []
+    try:
+        names = os.listdir(nnbackend.ENGINE_DIR)
+    except OSError:
+        names = []
+    for n in names:
+        m = re.match(r"dual_.+_" + re.escape(sha) + r"_(standard|routing-na)_(\d+)x(\d+)_trt([\d.]+)_(.+)\.engine$", n)
+        if m and routing in (None, m.group(1)):
+            out.append((n, int(m.group(2)), int(m.group(3)), m.group(4), m.group(5)))
+    return out
+
+
 class DualRunner:
     """callable like the other runners: [1,3,H,W] torch cuda float in 0..1 -> [1,3,h,w] float; one engine per input size"""
     MAX = 3

@@ -171,7 +171,7 @@ ipcMain.handle("open-my-filter", async () => {
 ipcMain.handle("open-model", async () => {
   const r = await dialog.showOpenDialog(win, {
     title: "Add AI models", properties: ["openFile", "multiSelections"],
-    filters: [{ name: "ONNX model", extensions: ["onnx"] }, { name: "All files", extensions: ["*"] }],
+    filters: [{ name: "AI models", extensions: ["onnx", "pth", "safetensors", "pt", "ckpt", "engine"] }, { name: "All files", extensions: ["*"] }],
   });
   return r.canceled ? [] : r.filePaths;
 });
@@ -306,7 +306,7 @@ let depsJob = null;                                            // the running in
 let started = false;
 
 // package.json version -> the text shown in titles (major.minor + the tag): the ONE place a version is typed is app/package.json
-const niceVersion = () => { const m = String(app.getVersion()).match(/^(\d+)\.(\d+)(?:\.\d+)?(?:-(.+))?$/); return m ? `v${m[1]}.${m[2]}${m[3] ? " " + m[3] : ""}` : "v" + app.getVersion(); };
+const niceVersion = () => { const m = String(app.getVersion()).match(/^(\d+)\.(\d+)(?:\.\d+)?(?:-(.+))?$/); return m ? `v${m[1]}.${m[2]}${m[3] ? "-" + m[3] : ""}` : "v" + app.getVersion(); };
 ipcMain.handle("app-version", () => ({ version: app.getVersion(), nice: niceVersion() }));
 
 function openDeps(firstRun) {

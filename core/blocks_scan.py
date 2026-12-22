@@ -24,7 +24,7 @@ def versions():
     list must be the same wherever it is asked (the engine did not load them -> every opening of the library looked stale and ran the
     ~40 s scan again)"""
     import vapoursynth as vs
-    if HERE not in sys.path:
+    if HERE not in sys.path and os.path.basename(HERE) != "_core":
         sys.path.insert(0, HERE)
     try:
         import blocks

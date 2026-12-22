@@ -23,13 +23,14 @@ from pathlib import Path
 # The app starts this file with python -I (isolated), which leaves the script folder off sys.path;
 # the neural modules next to it (dvdnet, chromanet, dotnet) are imported lazily, so add it here.
 _HERE = str(Path(__file__).resolve().parent)
-if _HERE not in sys.path:
+if _HERE not in sys.path and os.path.basename(_HERE) != "_core":      # (_core: the installed eva package, private names)
     sys.path.insert(0, _HERE)
 
 import numpy as np
 import vapoursynth as vs
 
 import nnbackend
+import ldtools
 import paths  # noqa: E402  (core/paths.py: every folder in one place)
 
 core = vs.core
@@ -80,11 +81,25 @@ DEFAULTS = {
     "chroma_unmix": "off", # on = colour of frames IVTC assembled from two source frames is unmixed (chroma_unmix)
     "deblend": "off",      # frames that are a mix of their neighbours (ghost / double image): off dup interp (deblend.py)
     "aa": "off",           # AANet anti-aliasing (models/aanet.pt): off / repair (only areas rebuilt by the comb
-                           # repair and deinterlaced PAL frames) / all (whole picture, every frame)
+                           # repair and deinterlaced PAL frames) / all (whole picture, every frame) /
+                           # sloped (only the stair-steps on thin sloped lines, ldtools.sloped_lines)
     "comb": "nnedi3",      # leftover combing after IVTC: off safe (Bwdif whole frame) nnedi3 (masked) strong (+vinverse)
+                           # thorough (nnedi3 with the Armitage levels, COMB_THOROUGH)
     "stab": "off",         # temporal stabilizer: off chain plus gtfix tfix_ai tfix_classic mc ttemp
     "stab_level": "normal",# light normal strong
+    # from the Armitage III laserdisc restoration (core/ldtools.py)
+    "field_align": "off",  # on = a capture's sideways field timing error taken out before the comb check (NTSC film)
+    "dropout_fix": "off",  # on = laserdisc / tape dropouts on one line of one field taken out before the comb check
+    "comb_small": "off",   # on = small areas woven from two drawings (mouths) rebuilt from the kept field
+    "chroma_steady": "off",# on = colour averaged along the motion over +-3 frames (Colour alignment step)
+    "grain_clean": "off",  # off / pattern / rows: the video's fixed noise patterns out of the grain only (Stabilizer step)
+    "shimmer": "off",      # off / pan / zoom: thin lines shimmering in slow pans (and zooms) averaged along the move
+    "credit_text": "off",  # on = moving text on black averaged along its motion (credits that are not marked as a roll)
 }
+
+# comb "thorough": the levels the Armitage laserdisc needed for zero visible combing (cut frames, pans, scrolling credits):
+# ~16-19 % of frames are repaired instead of 9-15 %. A job's own comb_limit / comb_fine_abs / comb_teeth still win.
+COMB_THOROUGH = {"comb_limit": 30, "comb_fine_abs": 60, "comb_teeth": 50, "comb_rematch": 1}
 
 # temporal stabilizer strength per method and level
 STAB = {
@@ -1239,23 +1254,24 @@ SPIKE_MIN = 30        # fine-comb value (motion-gated interlace signature, dense
 SPIKE_RATIO = 3.0     # ... and how many times the largest of its 2 + 2 neighbours'
 
 
-def fine_comb(clip, prop="CF"):
+def fine_comb(clip, prop="CF", keep=None):
     """per frame <prop>Max: densest 5x5 area (0-255) of MOVING pixels with the interlace signature (_combmask's test),
     the picture's 8-px edges left out"""
     y = core.std.ShufflePlanes(clip, 0, vs.GRAY)
     y = core.resize.Point(y, format=vs.GRAY8) if y.format.id != vs.GRAY8 else y
-    sig = core.akarin.Expr([y], "x x[0,-1] - x x[0,1] - * 400 > x x[0,-2] - abs 12 < x x[0,2] - abs 12 < and and 255 0 ?")
+    k = _keep_in(keep, y)
+    sig = core.akarin.Expr([y], "x x[0,-1] - x x[0,1] - * 400 > x x[0,-2] - abs 12 < x x[0,2] - abs 12 < and and" + (k + " and" if k else "") + " 255 0 ?")
     yb = core.std.BoxBlur(y, hradius=3, vradius=3)
     dif = core.std.BoxBlur(core.std.Expr([yb, yb[0] + yb[:-1], yb[1:] + yb[-1]], "x y - abs x z - abs max"), hradius=4, vradius=4)
     m = core.std.BoxBlur(core.std.Expr([sig, dif], "y 3 > x 0 ?"), hradius=2, vradius=2)
     return core.std.PlaneStats(core.std.Crop(m, 8, 8, 8, 8), prop=prop)
 
 
-def comb_spikes(clip):
+def comb_spikes(clip, keep=None):
     """per frame: CombFine = densest 5x5 area of moving pixels with the interlace signature (_combmask's test), and
     CombNb = the largest of the 2 frames before and after. A frame field matching left combed stands out against its
     neighbours; drawn detail (hatching, mesh, fine lines) is there in every frame, so it does not."""
-    fine = fine_comb(clip)
+    fine = fine_comb(clip, keep=keep)
     nb = [_shift(fine, o) for o in (-2, -1, 1, 2)]
     return core.akarin.PropExpr([clip, fine] + nb, lambda: {"CombFine": "y.CFMax", "CombNb": "z.CFMax a.CFMax max b.CFMax c.CFMax max max"})
 
@@ -1267,14 +1283,15 @@ def is_spike(f, overlay=None):
     return v >= SPIKE_MIN and v >= SPIKE_RATIO * max(1, f.props.get("CombNb", 0))
 
 
-def _teeth(clip, thr=10, prop="PlaneStats"):
+def _teeth(clip, thr=10, prop="PlaneStats", keep=None):
     """per frame PlaneStatsAverage: share of pixels in a comb tooth (rows alternating up-down-up by > thr of 255 levels).
     A thin drawn line makes one zigzag, a combed edge makes several in a row."""
     y = core.std.ShufflePlanes(clip, 0, vs.GRAY)
     t = thr * ((1 << y.format.bits_per_sample) / 256.0 if y.format.sample_type == vs.INTEGER else 1 / 255.0)
     p1 = f"x x[0,-1] - {t} > x x[0,1] - {t} > x[0,2] x[0,1] - {t} > and and"
     p2 = f"x[0,-1] x - {t} > x[0,1] x - {t} > x[0,1] x[0,2] - {t} > and and"
-    m = core.akarin.Expr([y], f"{p1} {p2} or 255 0 ?", format=vs.GRAY8)            # share of tooth pixels = average / 255
+    k = _keep_in(keep, y)
+    m = core.akarin.Expr([y], f"{p1} {p2} or" + (k + " and" if k else "") + " 255 0 ?", format=vs.GRAY8)   # share of tooth pixels = average / 255
     return core.std.PlaneStats(m, prop=prop)
 
 
@@ -1301,7 +1318,7 @@ def reweave_combed(clip, src, job, flagged):                # clip carries the d
     def sel(n, f):
         if not flagged(f):
             return clip
-        k = min(max(int(f.props["SrcN"]) if "SrcN" in f.props else int(f.props.get("_SrcN", s0 + n)) - s0, 0), n_src - 1)
+        k = min(max(int(f.props.get("_SrcN", s0 + n)) - s0, 0), n_src - 1)
         cur = int(f.props.get("TFMMatch", 1))
         t = [tc.get_frame(k).props["PlaneStatsAverage"] for tc in teeth]
         best = min(range(3), key=lambda i: t[i])
@@ -1335,18 +1352,78 @@ def rematch(clip, src, job, thr=0.01, ratio=0.25):
     n_src = src.num_frames
 
     def sel(n, f):
-        if "SrcN" not in f.props:
+        if "_SrcN" not in f.props:
             return clip
         t0 = f.props["PlaneStatsAverage"]
         if t0 < thr:
             return clip
-        k = min(max(int(f.props["SrcN"]) - s0, 0), n_src - 1)
+        k = min(max(int(f.props["_SrcN"]) - s0, 0), n_src - 1)
         t = [tc.get_frame(k).props["PlaneStatsAverage"] for tc in teeth]
         best = min(range(3), key=lambda i: t[i])
         if t[best] < ratio * t0:
             return core.std.CopyFrameProps(cand[best][k], clip[n])
         return clip
     return core.std.FrameEval(clip, sel, prop_src=core.std.CopyFrameProps(clip, own, props=["PlaneStatsAverage"]))
+
+
+def _twopose_merge(res, base, nn, tmin, td=16.0):
+    """frames whose two-drawing score (_TwoPose, ldtools.twopose, job key comb_small) is >= tmin: for each scoring window
+    (_TwoPoseWin = [row, col, k1, k2, ...], 16x32), the connected area where the two drawings differ (neighbouring frames k1
+    and k2 of base differ by > td of 255, grown by 1 px) that the window touches is taken from nn - the frame rebuilt from the
+    field field matching keeps - so the whole mouth / eye shows that field's drawing alone, with no seam at a window edge.
+    Everything else: res unchanged."""
+    from scipy import ndimage
+    fmt = base.format
+    top = (1 << fmt.bits_per_sample) - 1 if fmt.sample_type == vs.INTEGER else None
+    t = td * top / 255.0 if top else td / 255.0
+    N = base.num_frames
+    nbs = [base[:1] * 2 + base[:-2], base[:1] + base[:-1], base[1:] + base[-1:], base[2:] + base[-1:] * 2]
+    off = {-2: 0, -1: 1, 1: 2, 2: 3}
+
+    def proc(n, f):
+        fr, fn = f[0], f[1]
+        if fr.props.get("_TwoPose", 0) < tmin:
+            return fr
+        w = fr.props.get("_TwoPoseWin", -1)
+        w = [int(v) for v in w] if hasattr(w, "__len__") else [int(w)]      # a one-value list prop reads back as a number
+        if len(w) < 4:
+            return fr
+        H, W = fr.height, fr.width
+        m = np.zeros((H, W), bool)
+        labs = {}
+        for r0, c0, k1, k2 in zip(w[0::4], w[1::4], w[2::4], w[3::4]):
+            if k1 not in off or k2 not in off or not (0 <= n + k1 < N and 0 <= n + k2 < N) or r0 < 0:
+                continue
+            if (k1, k2) not in labs:
+                z1 = np.asarray(f[2 + off[k1]][0]).astype(np.float32)
+                z2 = np.asarray(f[2 + off[k2]][0]).astype(np.float32)
+                labs[(k1, k2)] = ndimage.label(ndimage.binary_dilation(np.abs(z1 - z2) > t, np.ones((3, 3), bool)))[0]
+            lab = labs[(k1, k2)]
+            ids = np.unique(lab[r0:r0 + 16, c0:c0 + 32])
+            m |= np.isin(lab, ids[ids > 0])
+        if not m.any():
+            return fr
+        dst = fr.copy()
+        for p in range(fmt.num_planes):
+            sw, sh = (fmt.subsampling_w, fmt.subsampling_h) if p else (0, 0)
+            mp = m
+            if sw or sh:                                    # a chroma sample is taken over if any of its luma pixels is
+                hh, ww = H >> sh, W >> sw
+                mp = m[:hh << sh, :ww << sw].reshape(hh, 1 << sh, ww, 1 << sw).any((1, 3))
+            o = np.asarray(fr[p]).copy()
+            o[mp] = np.asarray(fn[p])[mp]
+            np.copyto(np.asarray(dst[p]), o)
+        dst.props["_TwoPoseFixPx"] = int(m.sum())
+        return dst
+    return core.std.ModifyFrame(res, [res, nn] + nbs, proc)
+
+
+def _comb_crop(job):
+    """(left, right, top, bottom) the comb check leaves out: what the Crop step cuts off, plus 4 px at a cropped side (a
+    capture's border edge and its ringing have their own dotted interlace pattern). None without a crop. Masked, not cropped:
+    a cropped detector mirrors the columns at the crop line (Armitage V2 13046: 79 cropped, 26 on the whole frame)."""
+    l, r, t, b = crop_values(job)
+    return (l + 4 if l else 0, r + 4 if r else 0, t, b) if l or r or t or b else None
 
 
 def comb_safety_net(clip, job, src=None):
@@ -1356,19 +1433,41 @@ def comb_safety_net(clip, job, src=None):
       nnedi3 - same detection, rebuilt with Bwdif using NNEDI3 for the spatial part (sharper lines)
       strong - more sensitive detection (> 60) + NNEDI3 repair + Vinverse on every frame (faint combing)"""
     mode = opt(job, "comb")
-    if mode == "off":
+    fix = opt(job, "field_align") == "on" or opt(job, "dropout_fix") == "on"
+    if mode == "off" and not fix:
         return clip
+    if mode == "thorough":
+        job = dict(COMB_THOROUGH, **{k: v for k, v in job.items() if k not in COMB_THOROUGH or v not in (None, "", 0, "0")})
+        mode = "nnedi3"
     order = _order(job)
     ov = job.get("_overlay") or None
-    spike = lambda f: is_spike(f, ov)
+    ovr = [(int(a), int(b)) for a, b in job.get("overlay_ranges") or []]    # marked by hand: source frames (_SrcN), both inclusive
+    in_ovr = lambda f: any(a <= f.props.get("_SrcN", -1) <= b for a, b in ovr)
+    spike = lambda f: is_spike(f, ov) or (bool(ovr) and in_ovr(f))
     clip = core.std.SetFieldBased(clip, 0)
     if src is not None and int(job.get("comb_rematch") or 0) and not raw_ivtc(job):
         clip = core.std.SetFieldBased(rematch(clip, src, job), 0)
-    st = core.std.PlaneStats(_combmask(clip), plane=0)
-    st = core.std.CopyFrameProps(comb_spikes(clip), st, props=["PlaneStatsMax"])
+    kp = _comb_crop(job)
+    if fix:                                               # both BEFORE the comb check, so neither is taken for combing
+        import ldtools
+        if opt(job, "field_align") == "on":               # the border of a capture does not jitter with the picture: left as it is
+            clip = core.std.SetFieldBased(ldtools.field_align(clip, keep=crop_values(job)), 0)
+        if opt(job, "dropout_fix") == "on":
+            clip = core.std.SetFieldBased(ldtools.dropout_fix(clip, keep=crop_values(job)), 0)
+        if mode == "off":
+            return clip
+    small = None
+    if opt(job, "comb_small") == "on":                    # small areas woven from two drawings (mouths): too small for the limits below
+        import ldtools
+        tpc = ldtools.twopose(clip, keep=crop_values(job))
+        nn2 = core.std.SetFieldBased(core.znedi3.nnedi3(clip, field=order, nsize=0, nns=3, qual=2), 0)
+        base2 = clip
+        small = lambda c: _twopose_merge(core.std.CopyFrameProps(c, tpc, props=["_TwoPose", "_TwoPoseWin"]), base2, nn2, 12)
+    st = core.std.PlaneStats(_combmask(clip, keep=kp), plane=0)
+    st = core.std.CopyFrameProps(comb_spikes(clip, keep=kp), st, props=["PlaneStatsMax"])
     tooth_thr = int(job.get("comb_teeth") or 0) * 1e-5       # share of comb-tooth pixels a frame needs (and 4x its neighbours')
     if tooth_thr:
-        tt = _teeth(clip, prop="Teeth")
+        tt = _teeth(clip, prop="Teeth", keep=kp)
         tnb = [_shift(tt, o) for o in (-2, -1, 1, 2)]
         tp = core.akarin.PropExpr([clip, tt] + tnb, lambda: {"TeethFr": "y.TeethAverage", "TeethNb": "z.TeethAverage a.TeethAverage max b.TeethAverage c.TeethAverage max max"})
         tp = core.akarin.PropExpr([tp], lambda: {"TeethSpike": f"x.TeethFr {tooth_thr} >= x.TeethFr 2.5 x.TeethNb 0.00001 max * >= * 1 0 ?"})
@@ -1380,18 +1479,20 @@ def comb_safety_net(clip, job, src=None):
         stc0 = core.std.CopyFrameProps(clip, st, props=["PlaneStatsMax", "CombFine", "CombNb"] + (["SrcN"] if ov else []))
         clip = core.std.SetFieldBased(reweave_combed(stc0, src, job, lambda f: f.props["PlaneStatsMax"] > lim0 or spike(f)
                                                      or (fa0 and f.props.get("CombFine", 0) >= fa0)), 0)
-        st = core.std.PlaneStats(_combmask(clip), plane=0)
-        st = core.std.CopyFrameProps(comb_spikes(clip), st, props=["PlaneStatsMax"])
+        st = core.std.PlaneStats(_combmask(clip, keep=kp), plane=0)
+        st = core.std.CopyFrameProps(comb_spikes(clip, keep=kp), st, props=["PlaneStatsMax"])
     if mode == "safe":
         deint = core.bwdif.Bwdif(core.std.SetFieldBased(clip, 2 if order else 1), field=order)
         deint = core.std.SetFieldBased(deint, 0)
         out = core.std.FrameEval(clip, lambda n, f: deint if f.props["PlaneStatsMax"] > 110 or spike(f) else clip, prop_src=st)
+        out = small(out) if small else out
         return core.std.SetFieldBased(out, 0)
     limit = 60 if mode == "strong" else 110
     limit = int(job.get("comb_limit") or limit)           # whole-frame comb value above which a frame is repaired
     fine_abs = int(job.get("comb_fine_abs") or 0)         # or: densest moving comb area at least this (runs of mildly combed frames)
     if fine_abs:
-        spike = lambda f: is_spike(f, ov) or f.props.get("CombFine", 0) >= fine_abs
+        spike1 = spike
+        spike = lambda f: spike1(f) or f.props.get("CombFine", 0) >= fine_abs
     if tooth_thr:
         spike0 = spike
         spike = lambda f: spike0(f) or (f.props.get("TeethFr", 0) >= tooth_thr and f.props.get("TeethFr", 0) >= 2.5 * max(f.props.get("TeethNb", 0), 1e-5))
@@ -1400,6 +1501,7 @@ def comb_safety_net(clip, job, src=None):
         stc = core.std.CopyFrameProps(clip, st, props=["PlaneStatsMax", "CombFine", "CombNb"] + (["TeethFr", "TeethNb", "TeethSpike"] if tooth_thr else []) + (["SrcN"] if ov else []))
         out = comb_repair(stc, job, flagged=lambda f: f.props["PlaneStatsMax"] > limit or spike(f),
                           src=src if int(job.get("comb_ai") or 0) else None, nomot_prop="TeethSpike" if tooth_thr else None)
+        out = small(out) if small else out
         if mode == "strong":
             out = vinverse(out)
         return core.std.SetFieldBased(out, 0)
@@ -1408,6 +1510,7 @@ def comb_safety_net(clip, job, src=None):
     bw = core.std.SetFieldBased(core.bwdif.Bwdif(core.std.SetFieldBased(clip, 2 if order else 1), field=order, edeint=nn), 0)
     # whole frame: a comb mask misses low-contrast combing (e.g. colour-only lines in flat areas)
     out = core.std.FrameEval(clip, lambda n, f: bw if f.props["PlaneStatsMax"] > limit or spike(f) else clip, prop_src=st)
+    out = small(out) if small else out
     if mode == "strong":
         out = vinverse(out)
     return core.std.SetFieldBased(out, 0)
@@ -1715,12 +1818,13 @@ def _scan_bad_run(path, n, reach=600):
                 return
 
 
-def _vfr_pass1(job):
+def _vfr_pass1(job, clip=None):
+    """clip: the telecined clip itself (the eva package); without it the job's source file"""
     # the neural models on the backend pass 2 uses (build): CombNet on PyTorch here and TensorRT there rebuilt a combed
     # frame a few levels apart, and a range that starts on one failed in pass 2 (TDecimate: "crc32 in input file does
     # not match", Armitage S1 18200-18460)
     nnbackend.set_backend(opt(job, "backend"), opt(job, "dml_device"))
-    clip = source(job)
+    clip = source(job) if clip is None else clip
     if _clean_decisions(job):                         # VFR pass 1 (metrics) on the crawl-free copy too
         tfm = _decision_tfm(clip, job, output=job["work"] + "/tfm.txt")
         dec = _tdec(_with_diff(tfm), job, mode=4, output=job["work"] + "/tdec.txt", **dict(job.get("ivtc_tdec_kw") or {}))
@@ -2087,15 +2191,15 @@ def _ok_frames(clip, picks, path=None):
     return ok
 
 
-def pal_detect(job, samples=240):
+def pal_detect(job, samples=240, clip=None):
     """Classify a PAL source: progressive, field-shifted (fixable by field matching) or interlaced.
     Field matching is tried with both field orders; the one that removes the combing wins."""
-    if job.get("source") and not job.get("image"):
+    if clip is None and job.get("source") and not job.get("image"):
         try:
             scan_source(job["source"], progress=False)   # damaged frames known first: jumping onto one costs minutes
         except Exception as e:                           # noqa: BLE001
             print(f"Damaged-frame scan skipped: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
-    src = source(job)
+    src = source(job) if clip is None else clip
     n = src.num_frames
     picks = np.linspace(min(500, n // 10), n - 1 - min(500, n // 10), min(samples, n)).astype(int)
     moving = core.std.PlaneStats(src, src[1:] + src[-1:], plane=0)
@@ -2134,12 +2238,23 @@ def pal_detect(job, samples=240):
     return {"mode": mode, "order": order, "raw_combed": raw_c, "matched_combed": m_c}
 
 
-def _combmask(clip):
+def _keep_in(keep, clip):
+    """akarin.Expr condition 'pixel inside the kept picture' for keep = (left, right, top, bottom) luma px, or '' (all)"""
+    if not keep or not any(int(v) for v in keep):
+        return ""
+    l, r, t, b = (int(v) for v in keep)
+    return f" X {l} >= X {clip.width - r} < and Y {t} >= Y {clip.height - b} < and and"
+
+
+def _combmask(clip, keep=None):
     """Interlace-signature detector: pixel differs from both vertical neighbours in the same direction
-    but matches the rows two above/below. Block-averaged; frame max > 110 = visibly combed."""
+    but matches the rows two above/below. Block-averaged; frame max > 110 = visibly combed.
+    keep = (left, right, top, bottom): signature pixels outside are dropped BEFORE the block average (the picture is
+    not cropped: at a crop line the average would mirror the edge columns and double them)"""
     y = core.std.ShufflePlanes(clip, 0, vs.GRAY)
     y = core.resize.Point(y, format=vs.GRAY8)
-    c = core.akarin.Expr([y], "x x[0,-1] - x x[0,1] - * 400 > x x[0,-2] - abs 12 < x x[0,2] - abs 12 < and and 255 0 ?")
+    k = _keep_in(keep, y)
+    c = core.akarin.Expr([y], "x x[0,-1] - x x[0,1] - * 400 > x x[0,-2] - abs 12 < x x[0,2] - abs 12 < and and" + (k + " and" if k else "") + " 255 0 ?")
     return core.std.BoxBlur(c, hradius=4, vradius=4)
 
 
@@ -3492,14 +3607,22 @@ def vsf_groups(job):
 
 
 def vsf_groups_ranged(job):
-    """[(point, [filters], ranges or None)]: as vsf_groups, with the frame ranges of a group set to 'only some parts'"""
+    """[(point, [filters], ranges or None)]: as vsf_groups, with the frame ranges of a group set to 'only some parts'.
+    The app shows every filter and model as a node of its own (one per group). Nodes that were one group in an older project carry
+    the same "from": while they still follow each other, with the same ranges, they run as that one group (same picture, same @group)."""
     ok = lambda fl: [f for f in (fl or []) if isinstance(f, dict) and f.get("on", True) and _vsf_type_ok(f.get("type"))]
-    out = []
+    out, src = [], []
     for g in job.get("vs_groups") or []:
         if isinstance(g, dict) and g.get("on", True) and ok(g.get("filters")):
             rg = [(r["start"], r["end"]) if isinstance(r, dict) else (r[0], r[1]) for r in g.get("ranges") or []
                   if (isinstance(r, dict) and "start" in r) or (isinstance(r, (list, tuple)) and len(r) >= 2)] if g.get("only") else None
-            out.append((g.get("pos") if g.get("pos") in VSF_POINTS else "repairs", ok(g.get("filters")), rg))
+            pt, fr = g.get("pos") if g.get("pos") in VSF_POINTS else "repairs", g.get("from")
+            last = max((i for i, u in enumerate(out) if u[0] == pt), default=None)      # the node before it at this place
+            if fr and last is not None and src[last] == fr and out[last][2] == rg:
+                out[last][1].extend(ok(g.get("filters")))
+                continue
+            out.append((pt, ok(g.get("filters")), rg))
+            src.append(fr)
     if ok(job.get("vs_filters")):
         p = opt(job, "vs_filters_pos")
         out.append((p if p in VSF_POINTS else "repairs", ok(job.get("vs_filters")), None))
@@ -3574,31 +3697,46 @@ def _composite_a(src, job):
     return src
 
 
+def vsf_name(f):
+    """what a node is called in messages and in the script: a model is an AI model, not a filter"""
+    p = f.get("p") or {}
+    if f.get("type") == "ai":
+        return "AI model " + os.path.splitext(os.path.basename(str((p.get("args") or {}).get("model") or "?").replace("\\", "/")))[0]
+    return f"filter {f.get('label') or p.get('call') or f.get('type')}"
+
+
 def vs_filters(clip, job, point="repairs"):
     """Repair -> VapourSynth filters: any installed plugin function or vs-jetpack function, in the user's order, after the
     colour alignment and before crop / stabilizer. Each entry {"type": "vs" | "jet", "p": {"call", "args"}, "on"} runs
     through blocks.block (the EVA toolbox: typed arguments, the picture converted to a format the filter accepts and
-    back). Whatever the filters do to the format, the chain continues in its own format; a changed size is kept."""
+    back). Whatever the filters do to the format, the chain continues in its own format; a changed size is kept.
+    Between a node and an AI model right after it the picture is not converted (4:4:4 16-bit stays 4:4:4 16-bit)."""
     groups = [(fl, rg) for p, fl, rg in vsf_groups_ranged(job) if p == point]
     if not groups:
         return clip
     import blocks
     fmt = clip.format
-    for fl, rg in groups:
+    place = above = clip
+    for k, (fl, rg) in enumerate(groups):
         start = clip
-        ctx = {"sar": 1.0, "group_in": clip, "prev_in": clip}   # @group / @prev in a filter's clip settings
+        ctx = {"sar": 1.0, "group_in": clip, "prev_in": clip, "place_in": place}   # @group / @prev / @place in a filter's clip settings
         last_in = clip
         for f in fl:
             ctx["prev_in"], last_in = last_in, clip
+            ctx["node_in"], above = above, clip          # @node: before the node above, whichever group that was in
             try:
                 clip = blocks.block(clip, job, f["type"], f.get("p") or {}, ctx)
             except Exception as e:                       # noqa: BLE001
-                raise RuntimeError(f"VapourSynth filter {f.get('p', {}).get('call', '?')}: {type(e).__name__}: {e}") from e
-        if clip.format.id != fmt.id:                     # back to the chain's format (RGB / grey results: BT.601 YUV)
-            kw = {"matrix_s": "170m"} if clip.format.color_family != vs.YUV and fmt.color_family == vs.YUV else {}
-            clip = core.resize.Bicubic(clip, format=fmt.id, dither_type="error_diffusion", **kw)
+                raise RuntimeError(f"{vsf_name(f)}: {type(e).__name__}: {e}") from e
+        to_model = k + 1 < len(groups) and groups[k + 1][0][0].get("type") == "ai" and clip.format.color_family == vs.YUV
+        want = start.format if rg is not None else clip.format if to_model else fmt
+        if clip.format.id != want.id:                    # back to the chain's format (RGB / grey results: BT.601 YUV)
+            kw = {"matrix_s": "170m"} if clip.format.color_family != vs.YUV and want.color_family == vs.YUV else {}
+            clip = core.resize.Bicubic(clip, format=want.id, dither_type="error_diffusion", **kw)
         if rg is not None:                               # the group runs only on its frame ranges
             clip = splice_src(start, clip, rg)
+    if clip.format.id != fmt.id:                         # the last one ran on ranges, after a model
+        clip = core.resize.Bicubic(clip, format=fmt.id, dither_type="error_diffusion")
     return clip
 
 
@@ -3733,6 +3871,9 @@ def sd_colour(job):
 
 
 def anti_alias(clip, job):
+    if opt(job, "aa") == "sloped":
+        import ldtools
+        return ldtools.sloped_lines(clip)
     return _aa(clip, job) if opt(job, "aa") == "all" else clip
 
 
@@ -3778,7 +3919,53 @@ def colour_fix(clip, job):
     else:
         clip = chroma_fix(clip, ch.get("shift_x", 0.0), ch.get("shift_y", 0.0), int(ch.get("warp", 0)),
                           ch.get("method", "off"), ch.get("strength", "normal"))
-    return neutralize(clip) if ch.get("neutral", False) else clip
+    clip = neutralize(clip) if ch.get("neutral", False) else clip
+    if opt(job, "chroma_steady") == "on":
+        import ldtools
+        clip = ldtools.chroma_steady(clip)
+    return clip
+
+
+def steady_extras(clip, job):
+    """Stabilizer step extras from the Armitage restoration (ldtools): pan / zoom shimmer, then the grain clean-up"""
+    sh, gc = opt(job, "shimmer"), opt(job, "grain_clean")
+    if sh in ("pan", "zoom") or gc in ("pattern", "rows"):
+        import ldtools
+        if sh in ("pan", "zoom"):
+            clip = ldtools.shimmer(clip, sh)
+        if gc in ("pattern", "rows"):
+            clip = ldtools.grain_clean(clip, gc)
+    return clip
+
+
+_ROLL_SKIP = ("grade", "grade_layers", "credit_rolls", "credit_text", "output", "work", "preview_vfr", "snapshots", "cuts",
+              "sharp", "upscale", "size", "kernel")
+
+
+def _roll_sig(job):
+    """what the picture of a credit roll depends on: every setting but the ones that only act later (grade, size,
+    sharpening, encoder, audio ...). A change re-builds the roll's strip."""
+    import hashlib
+    keep = {k: v for k, v in job.items() if not k.startswith("_") and k not in _ROLL_SKIP
+            and not k.startswith(("enc", "audio", "sub", "mux", "out", "queue"))}
+    return hashlib.sha1(json.dumps(keep, sort_keys=True, default=str).encode()).hexdigest()[:16]
+
+
+def credit_rolls(clip, job):
+    """scrolling credit rolls (job["credit_rolls"]: [[first, last source frame]]) rebuilt from one clean strip, and any
+    other moving text on black averaged along its motion (credit_text on). See ldtools.credit_roll."""
+    import ldtools
+    d = os.path.join(job.get("work") or paths.TEMP, "credit_rolls")
+    return ldtools.credit_roll(clip, job.get("credit_rolls") or [], d, _roll_sig(job), build=not job.get("_preview"),
+                               text=opt(job, "credit_text") == "on")
+
+
+def build_rolls(job):
+    """build the strips of the job's credit rolls for the frames the preview shows (mode as preview() picks it)"""
+    tm = ("bob" if job.get("mode") == "bob" and not is_pal(job) else
+          "vfr" if job.get("mode") == "vfr" and job.get("preview_vfr") and not is_pal(job) else "cfr")
+    j = {k: v for k, v in job.items() if k != "_preview"}
+    return build(dict(j, mode=tm))
 
 
 def to_display(clip, job):
@@ -3798,7 +3985,44 @@ def to_display(clip, job):
 
 
 # keys that belong to one episode; the rest of the job are settings shared by every episode
-EPISODE_KEYS = ("source", "start", "end", "fps_num", "fps_den", "work", "output")
+EPISODE_KEYS = ("source", "start", "end", "fps_num", "fps_den", "src_w", "src_h", "work", "output", "backend", "dml_device")
+# settings of the window, the encoder and the sound: they do not change a frame, so a saved script leaves them out
+SCRIPT_SKIP = {"anamorphic", "display", "crf", "enc_rate", "enc_bitrate", "enc_preset", "enc_tune", "enc_keyint", "enc_extra",
+               "audio_codec", "audio_bitrate", "progressive24", "chain", "cuts", "chain_view"}
+
+# what the window sends for a job nobody touched, beyond DEFAULTS: left out of a saved script, put back by eva.job
+JOB_BASE = {"mode": "cfr", "halo_rx": 0, "image": False, "progressive": False, "out_w": 0, "out_h": 0, "stab_pos": "default", "tfix_strength": 2.0,
+            "stage_order": ["colour", "size"], "kernel_b": 1 / 3, "kernel_c": 1 / 3, "crop": {"l": 0, "r": 0, "t": 0, "b": 0},
+            "encoder": "x264", "enc_depth": 10, "enc_chroma": "420",
+            "chroma": {"method": "ai", "neutral": True, "shift_x": 0.0, "shift_y": 0.0, "strength": "normal", "warp": 7}}
+
+
+def _episode_text(ep):
+    """the EPISODE block: the file on a line of its own, ready to be changed"""
+    import json
+    src = str(ep.get("source", ""))
+    raw = f'r"{src}"' if '"' not in src and not src.endswith("\\") and "\n" not in src else json.dumps(src)
+    rest = ", ".join(f"{k!r}: {v!r}" for k, v in ep.items() if k != "source")
+    return f"EPISODE = {{'source': {raw},\n           {rest}}}"
+
+
+def script_settings(job):
+    """the settings a script needs to give build(job)'s frames: those that differ from DEFAULTS, without EPISODE_KEYS"""
+    base = {**JOB_BASE, "dar_display": job.get("dar")}
+    job = {k: v for k, v in job.items() if k not in base or v != base[k]}
+    for k, usual in (("grade", GRADE), ("sharp", SHARP)):    # of these only the values that were moved: the stage fills in the rest
+        if job.get(k):
+            job[k] = {n: v for n, v in job[k].items() if n in usual and v is not None and v != usual[n]}
+    if repair_order(job) == repair_order({k: v for k, v in job.items() if k != "repair_order"}):
+        job.pop("repair_order", None)
+    ch = job.get("chroma") or {}
+    if ch.get("method") == "off" and not (ch.get("neutral") or ch.get("shift_x") or ch.get("shift_y")):
+        job["chroma"] = {"method": "off"}                    # the colour fix is off: its other values do nothing
+    if job.get("kernel") != "bicubic":                       # (its two values; no other kernel reads them)
+        job.pop("kernel_b", None), job.pop("kernel_c", None)
+    uni = job.get("ai_model") in ("uni", "field")        # the dials of the Universal / FieldNet cleaner
+    return {k: v for k, v in job.items() if k not in EPISODE_KEYS and k not in SCRIPT_SKIP and v is not None and v not in ("", [], {})
+            and not (k in DEFAULTS and v == DEFAULTS[k] and type(v) is type(DEFAULTS[k])) and (uni or not k.startswith("uni_"))}
 
 
 def script_text(job, title=""):
@@ -3807,54 +4031,48 @@ def script_text(job, title=""):
     import datetime
     job = apply_removed(job)
     import pprint
-    ep = {k: job[k] for k in EPISODE_KEYS if k in job}
-    st = {k: v for k, v in job.items() if k not in EPISODE_KEYS and k not in ("chain", "cuts", "chain_view")}   # Chain step: the dr.block lines are the chain
+    ep = {k: job[k] for k in EPISODE_KEYS if job.get(k) is not None and k in ("source", "start", "end", "fps_num", "fps_den", "src_w", "src_h")}   # (the app adds the rest on export)
+    st = script_settings(job)
     pal, ntsc = is_pal(job), not is_pal(job)
     L = [
         "# EVA toolkit - VapourSynth script" + (f" for {title}" if title else ""),
         f"# Made {datetime.datetime.now():%Y-%m-%d %H:%M}. Edit freely: the Script step previews and exports this text.",
-        "# Every stage reads its settings from `job`; change a value there, or add / remove / reorder lines below.",
-        "# Run outside the app:  vspipe -c y4m script.vpy - | ffmpeg -i - ...   or open it in vsview.",
-        "import sys",
-        f"sys.path.insert(0, {str(Path(__file__).resolve().parent)!r})",
+        "# Runs anywhere VapourSynth does:  vspipe -c y4m script.vpy - | ffmpeg -i - ...   or open it in vsview. On a computer",
+        "# without EVA toolkit it uses the installed `eva` package.",
+        "import os, sys",
+        f'EVA = r"{Path(__file__).resolve().parent}"',
+        "if os.path.isdir(EVA):",
+        "    sys.path.insert(0, EVA)",
+        "import eva",
         "import vapoursynth as vs",
-        "import vsgraph as dr",
-        "core = vs.core",
-        "import importlib",
-        "for _m in ('vstools', 'vsdenoise', 'vsaa', 'vsdehalo', 'vsdeinterlace', 'vsscale', 'vsmasktools', 'vsrgtools',",
-        "           'vsdeband', 'vskernels', 'vsexprtools'):   # vs-jetpack, ready to use (as in a Chain code block)",
-        "    try:",
-        "        globals()[_m] = importlib.import_module(_m)",
-        "    except Exception:",
-        "        pass",
-        "",
-        "# ---- settings ----",
-        "job = " + pprint.pformat(st, indent=1, width=110, sort_dicts=True).replace("\n", "\n      "),
+        "core, dr = vs.core, eva.engine",
+        "globals().update(eva.jetpack())                 # vstools, vsdenoise, vsaa ... by name",
         "",
         "# ---- episode (EVA toolkit fills this block in for every episode it exports) ----",
-        "EPISODE = " + pprint.pformat(ep, indent=1, width=110, sort_dicts=False).replace("\n", "\n          "),
+        "# For another video change 'source' and take the other values out: they are then read from the file.",
+        _episode_text(ep),
         "# ---- end of episode ----",
-        "job.update(EPISODE)",
         "",
-        "dr.nnbackend.set_backend(job.get('backend', 'pytorch'), job.get('dml_device'))   # neural models: 'pytorch', 'tensorrt' or 'directml'",
+        "# ---- settings: only what differs from the defaults (eva.engine.DEFAULTS lists them all) ----",
+        "job = eva.job(EPISODE, " + pprint.pformat(st, indent=1, width=100, compact=True, sort_dicts=True).replace("\n", "\n                       ") + ")",
         "",
     ]
     if job.get("chain"):                                # Chain step: one dr.block(...) line per block, exactly the chain
         import blocks
-        L[2] = "# Every block is one dr.block(...) line with its settings written out - this is exactly the chain."
+        L.insert(2, "# Every block is one dr.block(...) line with its settings written out - this is exactly the chain.")
         L += blocks.chain_lines(job)
         L += ["", "clip.set_output()", ""]
         return "\n".join(L)
     clean = lambda key: opt(job, key) != "off"
     L.append("clip = dr.source(job)" + ("                          # load; dot crawl / rainbow cancellation before IVTC" if ntsc else "                          # load"))
-    vn = lambda pt: ", ".join(f.get("p", {}).get("call", "?") for f in vsf_at(job, pt))
+    vn = lambda pt: ", ".join(vsf_name(f) for f in vsf_at(job, pt))
 
-    def vline(pt, what="your VapourSynth filters"):
+    def vline(pt, what="yours"):
         if vsf_at(job, pt):
             L.append(f'clip = dr.vs_filters(clip, job, "{pt}")'.ljust(47) + f"  # {what}: {vn(pt)}")
 
     if vsf_at(job, "source"):
-        L[-1] += f"   (+ your VapourSynth filters on the source: {vn('source')})"
+        L[-1] += f"   (+ yours on the source: {vn('source')})"
     own_ivtc = bool(vsf_at(job, "ivtc"))
     if own_ivtc:
         vline("ivtc", "your own IVTC (instead of the app's)")
@@ -3863,14 +4081,16 @@ def script_text(job, title=""):
     elif job.get("mode") == "bob":
         L.append("clip = dr.ntsc_bob(clip, job)                 # deinterlace: every field a frame, 59.94 fps")
     elif job.get("mode") == "vfr":
-        L.append("clip = dr.ivtc_vfr(clip, job)                  # inverse telecine, VFR (needs the app's pass 1 files in job['work'])")
+        L.append("clip = dr.ivtc_vfr(clip, job)                  # inverse telecine, VFR (analysed once, on first use; frame times: vspipe --timecodes)")
     else:
         L.append("clip = dr.ivtc_cfr(clip, job)                  # inverse telecine to 23.976 fps")
     if opt(job, "deblend") == "ai" and not own_ivtc:
         L.append("clip = dr.deblend_ai(clip, job)                # AI blend removal (DeblendNet)")
+    if job.get("replace_frames"):
+        L.append(f"clip = dr.ldtools.replace_frames(clip, job['replace_frames'])   # {len(job['replace_frames'])} broken frame(s) -> neighbour")
     vline("after_ivtc")
-    if opt(job, "aa") == "all":
-        L.append("clip = dr.anti_alias(clip, job)                # AANet on every frame")
+    if opt(job, "aa") in ("all", "sloped"):
+        L.append("clip = dr.anti_alias(clip, job)                # " + ("AANet on every frame" if opt(job, "aa") == "all" else "stair-steps on thin sloped lines"))
     order = repair_order(job)
     if order != [x for x in REPAIR_STEPS]:
         L.append(f"# Repair order: {' -> '.join(order)} (job['repair_order'])")
@@ -3906,6 +4126,8 @@ def script_text(job, title=""):
         elif step == "stab":
             if clean("stab") and _stab_ok(job):
                 L.append(f"clip = dr.stabilize(clip, job)                 # temporal stabilizer: {opt(job, 'stab')}")
+            if clean("shimmer") or clean("grain_clean"):
+                L.append(f"clip = dr.steady_extras(clip, job)             # pan / zoom shimmer: {opt(job, 'shimmer')}, grain clean-up: {opt(job, 'grain_clean')}")
         elif step == "size":
             if not grading and all(r == "sharpen" for r in rest):
                 L.append("clip = dr.resize_output(clip, job)             # output size, 10-bit, colour tags")
@@ -3919,6 +4141,8 @@ def script_text(job, title=""):
             if float(sg["luma"]) > 0 or float(sg["chroma"]) > 0:
                 L.append(f"clip = dr.sharpen(clip, job)                   # sharpening ({sg['mode']}): luma {sg['luma']}, colour {sg['chroma']}")
         vline(STEP_POINT[step])
+    if job.get("credit_rolls") or clean("credit_text"):
+        L.append(f"clip = dr.credit_rolls(clip, job)              # credit rolls rebuilt: {len(job.get('credit_rolls') or [])}, moving text: {opt(job, 'credit_text')}")
     if grading:
         L.append(gline)
     if not out_done:
@@ -3930,12 +4154,11 @@ def script_text(job, title=""):
 
 def set_episode(text, ep):
     """Replace the EPISODE block of a (possibly edited) script with another episode's values."""
-    import pprint
     a = text.find("EPISODE = ")
     b = text.find("# ---- end of episode ----")
     if a < 0 or b < a:
         raise ValueError("the script has no EPISODE block (keep the lines 'EPISODE = ...' and '# ---- end of episode ----')")
-    return text[:a] + "EPISODE = " + pprint.pformat(ep, indent=1, width=110, sort_dicts=False).replace("\n", "\n          ") + "\n" + text[b:]
+    return text[:a] + _episode_text(ep) + "\n" + text[b:]
 
 
 def run_script(text, name="script.vpy"):
@@ -4151,10 +4374,13 @@ def build(job, ivtc=True, chroma=True, clean=True):
             clip = (ntsc_bob(clip, job) if job.get("mode") == "bob" else
                     ivtc_vfr(clip, job) if job.get("mode") == "vfr" else ivtc_cfr(clip, job))
         clip = deblend_ai(clip, job)
+    if clean and job.get("replace_frames"):
+        import ldtools                                 # broken frames (combed / soft first frame of a shot) -> neighbour
+        clip = ldtools.replace_frames(clip, job["replace_frames"])
     if clean:
         clip = vs_filters(clip, job, "after_ivtc")
-    if opt(job, "aa") == "all" and not (opt(job, "ai_model") == "field" and raw_ivtc(job)):
-        clip = _aa(clip, job)                          # not before FieldNet: it repairs from the raw IVTC itself
+    if opt(job, "aa") in ("all", "sloped") and not (opt(job, "ai_model") == "field" and raw_ivtc(job)):
+        clip = anti_alias(clip, job)                     # not before FieldNet: it repairs from the raw IVTC itself
     # the all-in-one model (ai_model "uni") also does MPEG repair, halos and colour alignment: the single-frame
     # stages for an artifact its dial handles are left out (no double correction)
     # FieldNet v3 also knows PAL (its own composite patterns, 2:2 film, bobbed 50i): it runs on PAL discs too
@@ -4188,9 +4414,13 @@ def build(job, ivtc=True, chroma=True, clean=True):
                                ch.get("method", "off"), ch.get("strength", "normal"))
             if chroma and ch.get("neutral", False):
                 c = neutralize(c)
+            if clean and opt(j, "chroma_steady") == "on":
+                import ldtools
+                c = ldtools.chroma_steady(c)
             return c
         if step == "stab":
-            return stabilize(c, j) if _stab_ok(j) else c
+            c = stabilize(c, j) if _stab_ok(j) else c
+            return steady_extras(c, j) if clean else c
         if step == "sharpen":
             return sharpen(line_darken(c, j), j)
         return c
@@ -4242,6 +4472,8 @@ def build(job, ivtc=True, chroma=True, clean=True):
             clip = ranged("sharpen", clip)
         if clean:
             clip = vs_filters(clip, job, STEP_POINT[step])
+    if clean and (job.get("credit_rolls") or opt(job, "credit_text") == "on"):
+        clip = credit_rolls(clip, job)
     if grading:
         clip = grade(clip, job)
     if not out_done:
@@ -4336,7 +4568,7 @@ def preview_outputs(job):
     import pass1sig                                     # only a pass 1 made for THIS clip (else TFM: crc32 mismatch)
     have_pass1 = bool(w) and pass1sig.matches(job, w)
     vfr = job.get("mode") == "vfr" and have_pass1
-    pj = dict(job, mode="vfr" if vfr else "bob" if job.get("mode") == "bob" else "cfr")
+    pj = dict(job, mode="vfr" if vfr else "bob" if job.get("mode") == "bob" else "cfr", _preview=True)
     ch = dict(job.get("chroma", {}))
 
     raw = source(job, clean=False)
@@ -4382,19 +4614,22 @@ def preview_outputs(job):
             print(f"snapshot tab skipped: {e}", file=sys.stderr)
 
 
-def preview(job, after=True):
+def preview(job, after=True, display=True):
     """Preview converted to RGB24 at square-pixel display size. CFR (no VFR pass needed) - unless the job is VFR
     and its pass 1 exists (job["preview_vfr"]): then the frames and timing are exactly the export's (30p video
-    sections such as scrolling captions play evenly instead of skipping a step every 5 frames)."""
+    sections such as scrolling captions play evenly instead of skipping a step every 5 frames).
+    display=False: the picture as the chain has it (its own size and format), what a filter placed there gets."""
     tm = ("bob" if job.get("mode") == "bob" and not is_pal(job) else
           "vfr" if job.get("mode") == "vfr" and job.get("preview_vfr") and not is_pal(job) else "cfr")
     # "Before" = the untouched DVD, only field-matched, cropped and sized like "After" so Split lines up:
     # no colour correction, stabilizer, AI blend removal, anti-aliasing, AI upscale, sharpening or line darkening
     pjob = dict(job, mode=tm) if after else dict(job, mode=tm, grade={}, grade_layers=[], sharp={}, upscale={}, stab="off",
                                                  deblend="off", aa="off")
+    pjob["_preview"] = True
     if job.get("chain"):
         import blocks
-        return to_display(blocks.build_chain(dict(job, mode=tm), before=not after), job)
+        c = blocks.build_chain(dict(job, mode=tm), before=not after)
+        return to_display(c, job) if display else c
     try:
         clip = build(pjob, ivtc=True, chroma=after, clean=after)
     except vs.Error as e:
@@ -4409,7 +4644,7 @@ def preview(job, after=True):
             pass
         print("The saved VFR analysis no longer matches this clip: it is made again (24p preview meanwhile)", file=sys.stderr, flush=True)
         clip = build(dict(pjob, mode="cfr", preview_vfr=False), ivtc=True, chroma=after, clean=after)
-    return to_display(clip, job)
+    return to_display(clip, job) if display else clip
 
 
 def _save_rgb(clip, n, path):
