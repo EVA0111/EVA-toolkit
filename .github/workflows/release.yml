@@ -60,7 +60,8 @@ jobs:
       - name: The text of the release must be there
         if: startsWith(github.ref, 'refs/tags/v')
         shell: pwsh
-        run: if (-not (Test-Path "docs/releases/$env:TAG.md")) { throw "docs/releases/$env:TAG.md is missing: write what is new there first." }
+        run: |
+          if (-not (Test-Path "docs/releases/$env:TAG.md")) { throw "docs/releases/$env:TAG.md is missing. Write what is new there first." }
 
       - name: The files
         shell: pwsh
