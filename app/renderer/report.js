@@ -91,7 +91,10 @@ async function restartEngine(auto) {
 window.engineStopped = function (code) {
   const msg = `The engine stopped (exit code ${code}).`;
   log(msg, "err"); status(msg + " Restarting it...", "err");
-  if (Date.now() - REP.lastRestart > 60000) restartEngine(true);
+  // a second stop within a minute: only when the queue still has jobs (each stop costs one of them, so this ends by itself), 5 in a row at most
+  const queued = QUEUE.running && QUEUE.jobs.some((j) => j.status === "waiting");
+  REP.stops = Date.now() - REP.lastRestart > 60000 ? 1 : (REP.stops || 0) + 1;
+  if (REP.stops === 1 || (queued && REP.stops <= 5)) restartEngine(true);
   else status(msg + " View > Restart engine, or Help > Report a problem.", "err");
 };
 

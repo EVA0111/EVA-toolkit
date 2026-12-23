@@ -10,7 +10,7 @@ const PICK = { items: [], cats: [], cat: "all", chip: "all", sel: null, showUnte
 // app stages that make sense as an extra step anywhere (the ones every chain has - source, IVTC, output, the grade,
 // crop / size - stay in their Guided panels)
 const PICK_EVA_OK = new Set(["deblend_ai", "aa", "cleanup", "xtalk", "deblock", "halos", "chroma", "neutral", "stab", "still_lock",
-                             "sharpen", "lines", "format", "jet_qtgmc", "jet_dfttest", "jet_aa"]);
+                             "sharpen", "lines", "grain", "format", "jet_qtgmc", "jet_dfttest", "jet_aa"]);
 const PICK_TEMPLATES = [
   { name: "AviSynth code", desc: "Run AviSynth code on the picture (`last`). Needs AviSynth+ 64-bit installed (its own plugins work too); more plugins (.dll, 64-bit) and functions (.avsi) go in my_filters\\avisynth. The picture is 8-bit by default (most AviSynth plugins need that); add 'keep bit depth' to the first line to keep 10/16-bit. A script that deinterlaces or does the IVTC itself (TDeint, QTGMC, TFM, SRestore): turn on 'do the IVTC myself' in this group, so it gets the raw interlaced picture.",
     code: "# AviSynth script - `last` is the picture of the chain; end with `return clip` or just let the last line be the result.\n# Deinterlacing / IVTC in this script: switch 'do the IVTC myself' on for this group (the script then gets the raw interlaced picture).\n# Plugins (.dll) and functions (.avsi) in my_filters\\avisynth load by themselves. The picture is 8-bit; write `# AviSynth script - keep bit depth` above to keep 10/16-bit.\nsrc = last\nwork = src.Blur(0.5)\nreturn work" },
@@ -21,10 +21,6 @@ const PICK_TEMPLATES = [
   { name: "Tile an AI model", desc: "Split the picture into tiles for a model with a size or VRAM limit, then put it back together (vs_tiletools).",
     code: "import vs_tiletools\nclip = vs_tiletools.tile(clip, width=256, height=256, overlap=16)\n# clip = ... your model on the tiles ...\nclip = vs_tiletools.untile(clip, fade=True)" },
 ];
-const PICK_ICON = { eva: ["◆", "#5b6cf0"], tpl: ["{ }", "#7a6a2c"], ai: ["✦", "#b4566a"], my: ["★", "#b4566a"], den: ["≈", "#2f8f86"], deb: ["▤", "#7a6a2c"],
-  dbk: ["▦", "#6d6a9e"], ana: ["◍", "#a0773a"], dhl: ["◌", "#2f8f86"], shp: ["◆", "#a0773a"], aa: ["⟋", "#3b6b9e"], ivtc: ["≡", "#3b5378"],
-  mo: ["↝", "#3b6b9e"], blur: ["◐", "#555e74"], rs: ["⤢", "#555e74"], col: ["◑", "#a05a8a"], geo: ["⛶", "#555e74"], frm: ["⧗", "#555e74"],
-  mask: ["◧", "#8a5fbf"], meas: ["▥", "#555e74"], txt: ["T", "#555e74"], adv: ["ƒ", "#555e74"], dist: ["∿", "#b4566a"], tile: ["▦", "#7a6a2c"] };
 function pickStore(k, d) { try { return JSON.parse(localStorage.getItem(k) || "null") || d; } catch { return d; } }
 function pickSave(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch { /* no storage */ } }
 PICK.eng = pickStore("mlEng", {}); PICK.src = pickStore("mlSrc", {});
@@ -43,7 +39,7 @@ function aiResolve(f) {
 function pickDesc(f) { return (f.doc || f.note || "").trim() || (["eva", "tpl"].includes(f.kind) ? "" : vsfCatInfo(f.group)[1]); }
 function pickText(f) { return `${f.name} ${f.call || ""} ${pickDesc(f)} ${(f.args || []).map((a) => a.name).join(" ")}`; }
 function pickTraits(f) {                              // badges: GPU, temporal, slow, needs setup
-  const t = pickText(f).toLowerCase(), c = (f.call || "").toLowerCase();
+  const t = pickText(f).toLowerCase();
   const gpu = f.kind === "ai" || /cuda|tensorrt|\btrt\b|nvidia|dlvfx|undistort|bm3dcuda|vsmlrt|\bai\b|net\)/.test(t)
     || (f.kind === "eva" && /ai|net/i.test(`${f.name} ${f.doc}`));
   const temporal = f.group === "mo" || /temporal|degrain|tmedian|ttemp|stabil|still|undistort|overlaps|\btr\b|tr0|thsad|radius.*frames|cleanup/.test(t)
@@ -84,14 +80,14 @@ const PICK_TASKS = [
   { key: "clean", name: "Clean noise and artifacts", groups: ["den", "deb", "dbk", "ana"] },
   { key: "halos", name: "Fix halos and edges", groups: ["dhl", "aa"] },
   { key: "ivtc", name: "Deinterlace, IVTC and frames", groups: ["ivtc", "mo", "frm"] },
-  { key: "sharp", name: "Sharpen and blur", groups: ["shp", "blur"] },
+  { key: "sharp", name: "Sharpen, blur and grain", groups: ["shp", "blur"] },
   { key: "colour", name: "Colour and levels", groups: ["col"] },
   { key: "size", name: "Size, crop and shape", groups: ["rs", "geo", "dist"] },
   { key: "tools", name: "Masks and tools", groups: ["mask", "meas", "txt", "tile", "adv"] },
   { key: "own", name: "Your own", groups: ["my"] },
 ];
 const PICK_EVA_TASK = { deblend_ai: "clean", aa: "halos", cleanup: "clean", xtalk: "colour", deblock: "clean", halos: "halos", chroma: "colour", neutral: "colour",
-  stab: "clean", still_lock: "clean", sharpen: "sharp", lines: "sharp", format: "tools", jet_qtgmc: "ivtc", jet_dfttest: "clean", jet_aa: "halos" };
+  stab: "clean", still_lock: "clean", sharpen: "sharp", lines: "sharp", grain: "sharp", format: "tools", jet_qtgmc: "ivtc", jet_dfttest: "clean", jet_aa: "halos" };
 // where the filter will go (the step it follows) -> the tasks worth suggesting there
 const PICK_SPOT = { "": ["ivtc"], telecine: ["ivtc"], composite: ["clean"], compression: ["clean", "halos"], halos: ["halos", "clean"], colour: ["clean", "halos", "colour"],
   stab: ["clean"], crop: ["size"], size: ["size", "sharp"], sharpen: ["sharp"] };
@@ -387,20 +383,6 @@ function aiNameInput(placeholder, onDone) {          // a small name field (prom
   setTimeout(() => inp.focus(), 0);
   return inp;
 }
-function aiGroupNav(nav) {                           // left column: Model groups (click one to show only its models)
-  nav.appendChild(el("div", "pick-sec", "Model groups"));
-  for (const g of aiGroups()) {
-    const b = el("button", "pick-cat" + (PICK.grp === g.id ? " on" : ""));
-    const x = el("span", "pick-gx", "✕"); x.title = "Delete this group (the models stay in the library)";
-    x.onclick = (e) => { e.stopPropagation(); if (!confirm(`Delete the group "${g.name}"? The models stay in the library.`)) return; S.ai_groups = aiGroups().filter((q) => q !== g); if (PICK.grp === g.id) PICK.grp = null; saveSettings(); pickRender(); };
-    b.append(el("i", null, "▤"), el("span", null, g.name), el("small", null, String(g.models.length)), x);
-    b.title = "Show only the models of this group"; b.onclick = () => { PICK.grp = PICK.grp === g.id ? null : g.id; pickRender(); };
-    nav.appendChild(b);
-  }
-  if (PICK.newGroup) { nav.appendChild(aiNameInput("Group name, Enter", (v) => { PICK.newGroup = false; const g = aiGroupAdd(v); if (g) PICK.grp = g.id; pickRender(); })); return; }
-  const add = el("button", "pick-gadd", "+ Create a model group"); add.onclick = () => { PICK.newGroup = true; pickRender(); };
-  nav.appendChild(add);
-}
 function aiGroupSection(f) {                         // the side pane: which groups this model is in
   const box = el("div", "pe-src"); box.appendChild(el("div", "pe-sec", "GROUPS"));
   const row = el("div", "pe-chips");
@@ -408,7 +390,7 @@ function aiGroupSection(f) {                         // the side pane: which gro
     const on = g.models.includes(f.name), b = el("button", "pick-gchip" + (on ? " on" : ""), (on ? "✓ " : "") + g.name);
     b.onclick = () => aiGroupToggle(g, f.name); row.appendChild(b);
   }
-  if (PICK.newGroupFor === f.name) row.appendChild(aiNameInput("New group, Enter", (v) => { PICK.newGroupFor = null; const g = aiGroupAdd(v, f.name); pickRender(); pickSide(); }));
+  if (PICK.newGroupFor === f.name) row.appendChild(aiNameInput("New group, Enter", (v) => { PICK.newGroupFor = null; aiGroupAdd(v, f.name); pickRender(); pickSide(); }));
   else { const n = el("button", "pick-gchip add", "+ New group"); n.onclick = () => { PICK.newGroupFor = f.name; pickSide(); }; row.appendChild(n); }
   box.appendChild(row); return box;
 }
@@ -461,6 +443,12 @@ function pickAdd(f) {
   if (f.kind === "ai" && typeof mlTouch === "function") mlTouch(f.name);
   pickSave("pickRecent", [f.pickId, ...pickStore("pickRecent", []).filter((x) => x !== f.pickId)].slice(0, 12));
   const fn = VSFB.onAdd;
+  if (!fn && !VSFB.replace && f.kind === "eva" && f.block && f.block.place === "end") {     // film grain: the last step, wherever the library was opened from
+    const o = repairOrder(), ng = vsfNewGroup(o[o.length - 1]); S.vs_groups.push(ng); vsgChanged();
+    vsfAddBlock(S.vs_groups.find((x) => x.id === ng.id) || ng, f);
+    status(`${f.name} added at the end of the chain - it has to come last.`, "ok");
+    return;
+  }
   VSFB.fresh = null;                                    // something is added: the new group stays (the library stays open too: it closes with its X)
   f = aiResolve(f);
   if (fn) { fn(f); return; }

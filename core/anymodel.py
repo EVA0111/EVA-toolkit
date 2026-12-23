@@ -32,7 +32,6 @@ import paths
 VERSION = 2                                              # of the check: a new one checks every file again
 CHECK_DIR = os.path.join(paths.ENGINES, "check")
 RUN_DIR = os.path.join(paths.ENGINES, "plain")
-TORCH_EXT = (".pth", ".pt", ".ckpt", ".safetensors")
 SIZES = ((8, 200, 136), (16, 208, 144), (32, 224, 160), (64, 320, 192), (128, 384, 256))      # size rule, a test picture that has only that factor
 MAX_CHECK = 1.5e12                                       # weights x pixels: more than that is read, not run (it would take minutes on the CPU)
 _MEM = {}

@@ -11,7 +11,6 @@ plugins64+ folder) load as usual, plus the folder given (my_filters/avisynth: it
 """
 import ctypes as C
 import os
-import re
 import shutil
 import threading
 

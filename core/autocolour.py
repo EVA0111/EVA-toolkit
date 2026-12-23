@@ -214,13 +214,13 @@ def _consistent_cast(pts, n_frames):
     # to the brighter anchors.
     k = np.maximum(a[:, 0], 0.05)
     cu, cv = a[:, 1] / k, a[:, 2] / k
-    best, bi = None, 0
+    best = None
     for i in range(len(a)):
         tol = max(2.5 / 224 / k[i], 0.25 * np.hypot(cu[i], cv[i]))
         near = np.hypot(cu - cu[i], cv - cv[i]) < tol
         key = (int(near.sum()), float(a[near, 0].mean()))
         if best is None or key > best:
-            best, bi, sel = key, i, near
+            best, sel = key, near
     cons = float(np.mean(sel))
     return (float(np.median(a[sel, 0])), float(np.median(a[sel, 1])), float(np.median(a[sel, 2]))), cons
 

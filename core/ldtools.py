@@ -35,8 +35,6 @@ def _edge_mask(c16, thr=24.0, grow=1, soft=0):
     return m
 
 
-
-
 def chroma_steady_raw(clip, tr=2, thsadc=300, thsad=400, pel=2, guard=0.0, grow=2):
     """Steadies the colour over time: the colour planes are averaged along the motion with the `tr` frames before and after,
     the motion found on the (clean) luma with small overlapping blocks (8 px, pel 2), so the colour that boils from frame to
@@ -75,8 +73,6 @@ def chroma_steady_raw(clip, tr=2, thsadc=300, thsad=400, pel=2, guard=0.0, grow=
     return out if fmt.id == out.format.id else core.resize.Bicubic(out, format=fmt.id, dither_type="error_diffusion")
 
 
-
-
 def _grain_depattern(G):
     """the laserdisc's two fixed patterns removed from a grain layer (16-bit, 32768 = 0), luma only. Measured on S1 flat areas
     (v2, 735 tiles): (1) every other line lighter / darker = the finest vertical frequency at (almost) no horizontal frequency;
@@ -94,7 +90,6 @@ def _grain_depattern(G):
     ed = " ".join(f"x[{int(i)},0] {float(t):.9f} *" for i, t in zip(k, c)) + " +" * (len(k) - 1)
     D = core.akarin.Expr(G, [ed + " 32768 +", "", ""])
     return core.akarin.Expr([G, L, D], ["x y - z - 65536 +", "", ""])
-
 
 
 def _grain_rowfix(G, S, fb_sigma=(1.0, 60.0), fb_cap=1.5, row_sigma=2.5, row_cap=2.0):
@@ -132,18 +127,6 @@ def _grain_rowfix(G, S, fb_sigma=(1.0, 60.0), fb_cap=1.5, row_sigma=2.5, row_cap
         np.asarray(fo[0])[:] = np.clip(np.asarray(f[0][0]).astype(np.float64) - cor * 257 + 0.5, 0, 65535).astype(np.uint16)
         return fo
     return core.std.ModifyFrame(G, [G, S], proc)
-
-
-
-def freeze_src(clip, frames=(), use=-1):
-    """frames: source frame numbers (_SrcN) to replace; use -1 = the previous output frame, +1 = the next one.
-    Every other frame is passed through untouched; the replaced frame keeps its own properties (timing)."""
-    srcs = set(int(x) for x in frames)
-    if not srcs:
-        return clip
-    nb = clip[0] + clip[:-1] if int(use) < 0 else clip[1:] + clip[-1]
-    nb = core.std.CopyFrameProps(nb, clip)
-    return core.std.FrameEval(clip, lambda n, f: nb if int(f.props.get("_SrcN", -1)) in srcs else clip, prop_src=clip)
 
 
 # ---------------------------------------------------------------------------------------------------------------------------
@@ -341,7 +324,6 @@ def panavg(clip, radius=3, thr=16.0, cthr=8.0, area=0.08, grain=True, g0=3.0, g1
             for i, k in enumerate(range(-R, R + 1)):
                 if k == 0 or not (0 <= nn + k < nfr):
                     continue
-                nb = fc.plane(nn + k, f[i], 0)
                 dy, dx, pk = pcs[k] if k in pcs else fc.pc(A0, fc.crop(nn + k, f[i], M))
                 if pk < min_peak:
                     continue
@@ -562,7 +544,6 @@ def zoomavg(clip, radius=3, steady=6, sigma=3.0, zmin=0.15, pan_max=0.5, thr=16.
         return fo
 
     return core.std.ModifyFrame(clip, nbs, proc)
-
 
 
 _RB_LOCK = _th.Lock()
@@ -822,7 +803,6 @@ def rollbuild(clip, cache, src_range, trim=12.0, min_move=0.5, smooth=12.0, refi
         st_, c_ = accumulate(pl, m0, T)
         strips.append(st_.cpu().numpy()); counts.append(c_.cpu().numpy().astype(np.uint16))
     # smooth path over the roll (Gaussian, `smooth` frames) - even motion, keeps a slow start / stop
-    t = np.arange(r0, r1 + 1)
     def gsm(v):
         r = int(3 * smooth); kk = np.exp(-0.5 * (np.arange(-r, r + 1) / smooth) ** 2); kk /= kk.sum()
         vp = np.concatenate([2 * v[0] - v[r:0:-1], v, 2 * v[-1] - v[-2:-r - 2:-1]])

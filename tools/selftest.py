@@ -141,8 +141,9 @@ def main():
     for ns in ("bs", "tivtc", "vivtc", "mv", "akarin", "awarp", "zsmooth", "resize", "resize2", "composite", "bwdif", "znedi3"):
         check(f"VapourSynth plugin {ns}", lambda ns=ns: hasattr(core, ns) or (_ for _ in ()).throw(ImportError(ns + " missing")))
     print("2. Model files")
-    for m in ("dvdnet_precise.pt", "dvdnet_temporal.pt", "stablenet.pt", "uninet.pt", "fieldnet.pt", "halonet.pt", "blocknet.pt",
-              "chromanet.pt", "aanet.pt", "combnet.pt", "clipnet.pt", "dotnet.pt", "repairnet.pt"):
+    for m in ("dvdnet_precise.pt", "dvdnet_temporal.pt", "halonet.pt", "blocknet.pt",
+              "chromanet.pt", "aanet.pt", "combnet.pt", "clipnet.pt", "dotnet.pt", "repairnet.pt", "repairnet_v1.pt", "blocknet_v2.pt",
+              os.path.join("grain", "mega_v1.pth"), os.path.join("grain", "real_v5.pth")):
         check(f"model {m}", lambda m=m: os.path.isfile(paths.model(m)) or (_ for _ in ()).throw(FileNotFoundError(m)))
 
     print("3. Test footage (made here)")
@@ -216,15 +217,82 @@ def main():
             raise RuntimeError(f"runs without being asked: {', '.join(quiet)}" if quiet else "the check itself does not see ChromaNet")
         return "no neural network runs"
     check("a new video starts with everything off", start_settings)
-    models = ["off", "precise"] if QUICK else ["off", "precise", "temporal", "stable", "uni", "field"]
+    models = ["off", "precise"] if QUICK else ["off", "precise", "temporal"]
     for m in models:
         check(f"cleanup model: {m}", build(ai_model=m, crawl="normal", rainbow="normal"))
+
+    def gone_models():                                   # models taken out (2026-12-23): an old script gets a plain message, never another picture
+        import dvdrestore_vk
+        import vapoursynth as vs
+        c = vs.core.std.BlankClip(width=720, height=480, format=vs.YUV420P8, length=8)
+        tries = [(m, build(ai_model=m)) for m in ("field", "uni", "stable")]
+        tries += [("uni", lambda: dvdrestore_vk.ai_cleanup(c, model="uni")), ("uni", lambda: dvdrestore_vk.ai_cleanup(c, mpeg=1.0))]
+        for m, f in tries:
+            try:
+                f()
+            except Exception as e:                       # noqa: BLE001
+                if "no longer part of the EVA toolkit" not in str(e):
+                    raise
+            else:
+                raise RuntimeError(f"{m}: no message")
+        return "FieldNet, UniNet, StableNet: a clear message"
+    check("a removed model says so", gone_models)
     for s in (["ustab"] if QUICK else ["ustab", "chain", "plus", "gtfix", "ttemp", "mc"]):
         check(f"stabilizer: {s}", build(ai_model="precise", crawl="normal", rainbow="normal", stab=s, stab_level="normal"))
     check("halo removal (RepairNet)", build(ghost="auto", halo_rx=2.0, halo_method="ai"))
     check("halo removal (HaloNet, RepairNet off)", build(ghost="auto", halo_rx=2.0, halo_method="ai", repairnet="off"))
     check("MPEG repair (BlockNet)", build(deblock="normal"))
     check("colour alignment + bleed (RepairNet)", build(sx=-0.75, bleed="ai|normal"))
+
+    def model_choice():                                  # Model in the Halos / Colour alignment / Compression steps: the chosen network runs
+        import nnbackend
+        used, real = [], nnbackend.wrap
+        nnbackend.wrap = lambda name, *a, **k: (used.append(name), real(name, *a, **k))[1]
+        try:
+            for kw, want in ((dict(bleed="ai|normal"), {"repairnet", "blocknet"}),          # Detail: the colour is freed of compression first
+                             (dict(bleed="ai|normal", repairnet="smooth"), {"repairnet_v1"}), (dict(bleed="ai|normal", repairnet="off"), {"chromanet"}),
+                             (dict(bleed="off|normal", deblock="normal"), {"blocknet"}),
+                             (dict(bleed="off|normal", deblock="normal", deblock_model="smooth"), {"blocknet_v2"})):
+                used.clear()
+                build(ai_model="off", **kw)()
+                if set(used) != want:
+                    raise RuntimeError(f"{kw}: ran {sorted(set(used))}, not {sorted(want)}")
+        finally:
+            nnbackend.wrap = real
+        import numpy as np                               # the colour clean before RepairNet Detail leaves the brightness exactly as it is
+        import vapoursynth as vs
+        import blocknet
+        c = vs.core.resize.Point(vsgraph.source(server.make_job(dict(st), 0)), format=vs.YUV420P8)
+        o = blocknet.blocknet(c, colour_only=True).get_frame(3)
+        same = [np.array_equal(np.asarray(o[p]), np.asarray(c.get_frame(3)[p])) for p in range(3)]
+        if same != [True, False, False]:
+            raise RuntimeError(f"colour_only: planes left alone {same}")
+        return "Detail, Smooth and separate models"
+    check("the chosen repair model runs", model_choice)
+
+    def film_grain():                                    # Film grain: added last, only grain, the same again for the same frame
+        import numpy as np
+        import vapoursynth as vs
+        off = dict(ai_model="off", bleed="off|normal", neutral=False, ghost="off")
+        node = lambda **p: dict(off, vs_groups=[{"pos": "end", "on": True, "filters": [{"type": "grain", "on": True, "p": p}]}])
+        pic = lambda **kw: vsgraph.build(server.make_job(dict(st, **kw), 0))
+        arr = lambda c, k=5: [np.asarray(c.get_frame(k)[p]).astype(int) for p in range(3)]
+        base, res = arr(pic(**off)), []
+        for m in ("soft", "harsh"):
+            a, b = arr(pic(**node(model=m))), arr(pic(**node(model=m)))
+            if not all(np.array_equal(x, y) for x, y in zip(a, b)):
+                raise RuntimeError(f"{m}: the same frame got other grain the second time")
+            res.append(float((a[0] - base[0]).std()) / 4)
+        if not all(np.array_equal(x, y) for x, y in zip(arr(pic(**node(strength=0))), base)):
+            raise RuntimeError("strength 0 changes the picture")
+        flat = vs.core.std.BlankClip(format=vs.YUV420P10, width=720, height=480, length=4, color=[400, 500, 520])
+        import grainsynth
+        g = [np.asarray(grainsynth.grain(flat, 1, "soft", s).get_frame(k)[0]).astype(float) - 400 for s, k in ((0, 1), (0, 2), (9, 1))]
+        if abs(g[0].mean()) > 0.2 or not 6 < g[0].std() < 14 or abs(np.corrcoef(g[0].ravel(), g[1].ravel())[0, 1]) > 0.05 \
+                or abs(np.corrcoef(g[0].ravel(), g[2].ravel())[0, 1]) > 0.05:
+            raise RuntimeError(f"grain mean {g[0].mean():.2f}, strength {g[0].std():.2f} (10 bit)")
+        return f"soft {res[0]:.1f}, harsh {res[1]:.1f} levels"
+    check("film grain (GrainSynth)", film_grain)
     ld = dict(ai_model="precise", crawl="normal", rainbow="normal", comb="thorough", chroma_steady="on", shimmer="zoom",
               grain_clean="rows", credit_text="on", replace_frames=[[20, 1], [40, -1]], credit_rolls=[[10, 100]])
     check("laserdisc tools (replace frame, thorough comb, colour steadying, shimmer, grain pattern, credits)", build(**ld))
@@ -264,7 +332,7 @@ def main():
             raise RuntimeError(f"ivtc: {film.fps}")
         fns = {"deblock": eva.deblock, "dots": eva.dots, "halos": eva.halos, "colour_bleed": eva.colour_bleed, "repair": eva.repair,
                "colour_shift": lambda c: eva.colour_shift(c, 1), "anti_alias": eva.anti_alias, "sharpen": eva.sharpen,
-               "stabilize": lambda c: eva.stabilize(c, "ttemp"), "grade": lambda c: eva.grade(c, gamma=1.1)}
+               "stabilize": lambda c: eva.stabilize(c, "ttemp"), "grain": eva.grain, "grade": lambda c: eva.grade(c, gamma=1.1)}
         kinds = [vs.YUV420P8] if QUICK else [vs.YUV420P8, vs.YUV422P10, vs.YUV444PS]
         for fmt in kinds:
             c = vs.core.resize.Bicubic(film, format=fmt)
@@ -527,7 +595,7 @@ def main():
             if list(rows) != ids:
                 wrong.append(f"options listed: {list(rows)}")
             for i, r in rows.items():
-                if r.get("error") or not r.get("fps") or not r["built"] or r["mean"] > 2:
+                if r.get("error") or not r.get("fps") or not r["built"] or r.get("mean") is None or r["mean"] > 2:
                     wrong.append(f"{i}: {r}")
             if not wrong and not (rows["exact"]["mean"] == 0 and rows["fine"]["mean"] < rows["fast"]["mean"] and o["suggested"]):
                 wrong.append(f"the numbers do not fit: {[(i, r['mean']) for i, r in rows.items()]}")
@@ -612,7 +680,7 @@ def main():
     check("check before export", before_export)
 
     def stops():                                       # Stop pressed between two steps ends the export (it ran on)
-        for at in ("filtering + encoding", "Cutting audio"):
+        for at in ("filtering + encoding", "Frame count check"):
             _, s2 = job_for(ntsc, ai_model="off")
             job = server.make_job(s2, 0)
             job["output"] = os.path.join(work, "out", "stopped.mkv")
@@ -627,6 +695,99 @@ def main():
                 continue
             raise RuntimeError(f"Stop at '{at}' was ignored")
     check("Stop between two export steps", stops)
+
+    def broken_encoder():                              # the sound is cut in a second thread: a failed encode says why and leaves nothing running
+        import encoding
+        import threading
+        real, (_, s2) = encoding.video_args, job_for(ntsc, ai_model="off")
+        job = server.make_job(s2, 0)
+        job["output"] = os.path.join(work, "out", "broken.mkv")
+        encoding.video_args = lambda j: ["-c:v", "ffv1", "-level", "nonsense"]
+        r = runner.JobRunner(lambda *a: None)
+        try:
+            r.run(job)
+        except RuntimeError as e:
+            if "Encoding failed" not in str(e):
+                raise
+        else:
+            raise RuntimeError("a broken encoder was not noticed")
+        finally:
+            encoding.video_args = real
+        time.sleep(0.5)
+        if [p for p in r.proc if p.poll() is None] or [t for t in threading.enumerate() if "_cut_sound" in repr(getattr(t, "_target", ""))]:
+            raise RuntimeError("something is still running")
+        return "error shown, nothing left running"
+    check("a failing encoder", broken_encoder)
+
+    print("6. Bugs that must not come back")
+
+    def shapes():                                      # the shape a file is shown in (only DVD sizes are 4:3 / 16:9 by rule)
+        want = [((1920, 800, None), 2.4), ((1080, 1080, None), 1), ((1280, 720, None), 16 / 9), ((1440, 1080, "4:3"), 4 / 3), ((720, 480, "4:3"), 4 / 3),
+                ((720, 480, "16:9"), 16 / 9), ((720, 480, None), 4 / 3), ((720, 576, "64:45"), 4 / 3), ((3840, 1600, "12:5"), 2.4)]
+        bad = [(v, round(runner.display_shape(dict(width=v[0], height=v[1], display_aspect_ratio=v[2])), 3)) for v, a in want
+               if abs(runner.display_shape(dict(width=v[0], height=v[1], display_aspect_ratio=v[2])) - a) > 0.02]
+        if bad:
+            raise RuntimeError(f"wrong shapes: {bad}")
+        return f"{len(want)} sizes"
+    check("shape of files that are not DVDs", shapes)
+
+    def library_again():                               # adding an own filter broke the filter library until the app was restarted
+        import blocks
+        import shutil
+        d, real = os.path.join(work, "mine"), blocks.my_dir
+        shutil.rmtree(d, ignore_errors=True)
+        os.makedirs(os.path.join(d, "plugins"), exist_ok=True)
+        src = os.path.join(work, "selftest_filter.py")
+        with open(src, "w", encoding="utf-8") as f:
+            f.write("def selftest_same(clip):\n    return clip\n")
+        blocks.my_dir = lambda: d
+        try:
+            a = server.m_block_library({})
+            added = server.m_my_filter_add({"paths": [src]})["added"]
+            b = server.m_block_library({})
+        finally:
+            blocks.my_dir = real
+            server._LIBRARY = {}
+        if added != ["selftest_filter.py"] or not a or "selftest_same" in str(a["my"]) or "selftest_same" not in str(b["my"]):
+            raise RuntimeError(f"added {added}, library {len(a or ())} -> {len(b or ())} parts")
+        return "read again"
+    check("filter library after adding a filter", library_again)
+
+    def too_short():                                   # a few frames only: a sentence, not "Trim: invalid last frame"
+        _, s2 = job_for(prog, ai_model="off", stab="chain", episodes=[[0, 3]])
+        try:
+            vsgraph.build(server.make_job(s2, 0)).get_frame(0)
+        except ValueError as e:
+            if "too short" not in str(e) and "only" not in str(e):
+                raise
+            return "says so"
+        return "works"
+    check("an episode of 3 frames", too_short)
+
+    def engine_dies():                                 # an engine that crashed left its encoder running: it held the work file, every later export failed
+        code = ("import os, subprocess, sys; sys.path.insert(0, sys.argv[1]); import runner\n"
+                "p = subprocess.Popen([runner.TOOLS['ffmpeg'], '-v', 'error', '-re', '-f', 'lavfi', '-i', 'testsrc', '-t', '60', '-f', 'null', '-'])\n"
+                "runner.end_with_engine(p); print(p.pid, flush=True); os.kill(os.getpid(), 9)")
+        r = subprocess.run([sys.executable, "-c", code, os.path.join(ROOT, "core")], capture_output=True, text=True, timeout=60)
+        if not r.stdout.strip().isdigit():
+            raise RuntimeError(f"the test engine did not start: {r.stderr[-200:]}")
+        pid = int(r.stdout)
+        for _ in range(20):
+            if str(pid) not in subprocess.run(["tasklist", "/fi", f"PID eq {pid}", "/nh"], capture_output=True, text=True).stdout:
+                return "its encoder ended too"
+            time.sleep(0.25)
+        raise RuntimeError("the encoder ran on after the engine was gone")
+    check("the engine crashes during an export", engine_dies)
+
+    def gone_file():                                   # a moved file said "No video stream found"
+        try:
+            runner.probe(os.path.join(work, "not there.mkv"))
+        except RuntimeError as e:
+            if "not there any more" in str(e):
+                return "says so"
+            raise
+        raise RuntimeError("a missing file was opened")
+    check("a file that was moved", gone_file)
 
     bad = [n for n, ok in RESULTS if not ok]
     opt = [n for n in bad if "optional" in n]

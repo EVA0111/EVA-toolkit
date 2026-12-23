@@ -14,8 +14,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 SRC = os.path.dirname(HERE)
 CORE, MODELS = os.path.join(SRC, "core"), os.path.join(SRC, "models")
 APP_ONLY = {"server", "vsview_live", "scopes", "dvdrestore_vk"}          # the window's side of the engine
-MODEL_CODE = ["repairnet_core", "tstab_core", "neuflow_v2"]
-WEIGHTS = ["aanet", "blocknet", "chromanet", "clipnet", "combnet", "dotnet", "dvdnet_precise", "dvdnet_temporal", "halonet", "repairnet"]
+MODEL_CODE = ["repairnet_core"]
+WEIGHTS = ["aanet", "blocknet", "chromanet", "clipnet", "combnet", "dotnet", "dvdnet_precise", "dvdnet_temporal", "halonet", "repairnet", "repairnet_v1", "blocknet_v2"]
 OPTIONAL = {"torch", "torchvision", "triton-windows", "tensorrt_cu13", "tensorrt_cu13_bindings", "tensorrt_cu13_libs", "onnx",
             "cuda-bindings", "cuda-pathfinder", "onnxconverter-common", "spandrel", "onnxruntime-directml"}
 LEAVE = {"vapoursynth-mlrt-ort", "vapoursynth-mlrt-trt"}               # only the Filter library offers them; R81 refuses the first
@@ -91,6 +91,7 @@ def main():
     shutil.copyfile(os.path.join(CORE, "eva", "__init__.py"), os.path.join(pkg, "__init__.py"))
     for w in WEIGHTS:
         shutil.copyfile(os.path.join(MODELS, w + ".pt"), os.path.join(pkg, "models", w + ".pt"))
+    shutil.copytree(os.path.join(MODELS, "grain"), os.path.join(pkg, "models", "grain"))
     shutil.copyfile(os.path.join(SRC, "LICENSE"), os.path.join(stage, "LICENSE"))
     ver = re.search(r'__version__ = "([^"]+)"', open(os.path.join(CORE, "eva", "__init__.py"), encoding="utf-8").read()).group(1)
     need, gpu = requirements()
@@ -118,7 +119,7 @@ packages = ["eva", "eva._core", "eva._core.eva_toolbox", "eva.models"]
 include-package-data = false
 
 [tool.setuptools.package-data]
-"eva.models" = ["*.pt"]
+"eva.models" = ["*.pt", "grain/*.pth"]
 "eva._core.eva_toolbox" = ["**/*"]
 ''')
     open(os.path.join(pkg, "models", "__init__.py"), "w").close()

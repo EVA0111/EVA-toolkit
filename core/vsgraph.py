@@ -51,7 +51,7 @@ DEFAULTS = {
     "vfr_video": "on",     # VFR: sections without a telecine field pattern stay 30p (video_sections) - off: TDecimate alone
     "cthresh": 9,          # TFM: per-pixel comb threshold (lower = more sensitive)
     "mi": 80,              # TFM: combed pixels per 16x16 block before a frame counts as combed
-    "ivtc_decide": "clean",  # raw IVTC (FieldNet): match / decimate on a crawl-free copy ("clean") or the frames ("plain")
+    "ivtc_decide": "clean",  # raw IVTC: match / decimate on a crawl-free copy ("clean") or the frames ("plain")
     "pp": 6,               # TFM: post-processing of combed frames (0 off, 1 detect only, 6 motion-adaptive)
     "dupthresh": 1.1,      # TDecimate: below this a frame counts as a duplicate (%)
     "vidthresh": 1.1,      # TDecimate VFR: cycles whose duplicate is weaker than this are kept as 30p video
@@ -69,9 +69,10 @@ DEFAULTS = {
     "vs_filters_pos": "repairs",   # where Repair -> VapourSynth filters run: source (before IVTC, also what the VFR
                            # analysis sees), ivtc (INSTEAD of the app's IVTC / PAL handling: your own field matching),
                            # after_ivtc, repairs (after the colour alignment), end (after crop, stabilizer, colour, size)
-    "repairnet": "on",     # on = AI halos and AI colour bleed in ONE RepairNet pass (models/repairnet.pt) in place of
-                           # HaloNet + ChromaNet; off = the two separate models
+    "repairnet": "on",     # the model for AI halos and AI colour bleed: on = RepairNet Detail, both in ONE pass; smooth = RepairNet Smooth
+                           # (also smooths compression, and some grain with it); off = HaloNet + ChromaNet, two passes
     "deblock": "off",      # MPEG blocking / mosquito noise / blocky colour (BlockNet, models/blocknet.pt): off light normal
+    "deblock_model": "detail",  # detail = BlockNet v3 (keeps grain and fine detail) / smooth = v2 (less grain)
     "pal_mode": "auto",    # PAL: auto progressive fieldmatch deint50 deint25
     "pal_film": "on",      # PAL deint50 / deint25: film frames in a mixed source are field-matched whole, not bobbed
     "kernel": "spline36",  # resizer for the output size (see KERNELS)
@@ -115,7 +116,7 @@ STAB = {
     # TTempSmooth (thresh, mdiff), 8-bit scale. Lodoss / Courage still-area flicker: 6/3 -28/-34 %,
     # 9/4 -36/-41 %, 12/5 -41/-47 %; edge contrast unchanged, moving areas changed < 0.6 (8-bit)
     "ttemp":        {"light": (6, 3), "normal": (9, 4), "strong": (12, 5)},
-    # the chain measured with FieldNet v4 on the real Courage disc (door / rug 1.11 / 1.02 -> 0.10 / 0.10, WELCOME
+    # the chain measured on the real Courage disc (door / rug 1.11 / 1.02 -> 0.10 / 0.10, WELCOME
     # letters shimmer 0.65 -> 0.03, wobble 1.12 -> 0.34, sharpness 7.51 -> 7.40, colour unchanged): level of each part
     # (mc, gtfix, ttemp) and the still lock's memory (keep)
     "chain":        {"light": ("normal", "normal", "normal", 0.95), "normal": ("strong", "strong", "strong", 0.97),
@@ -277,6 +278,8 @@ def composite_restore(src, job):
     decode it again with a proper motion-adaptive 3D comb / transform separator - removes cross-colour
     (rainbows) and cross-luma (dot crawl) at the source. Runs on the telecined/interlaced stream."""
     tff = _order(job) == 1
+    if src.height not in ((576,) if is_pal(job) else (480, 486)):
+        raise ValueError(f"Composite decode only works on a DVD-sized picture ({'576' if is_pal(job) else '480 or 486'} lines) - this video has {src.height}. Switch it off.")
     if opt(job, "composite") == "clean":
         # full re-decode without its sharpening: refine off (no halos / ringing; truth clips: mid detail x1.28 and
         # crawl band x1.69 -> x0.99 / x0.91, Y 37.6 -> 46.7 dB with Precise v2), the original's detail above the
@@ -361,63 +364,39 @@ def temporal_guard(src, out, radius=None, tau=None):
     return core.std.CopyFrameProps(res, out)
 
 
+# AI cleanup models that are no longer part of the toolkit (taken out 2026-12-23). A script or project that still names one
+# gets a plain message - never silently another picture
+GONE_MODELS = {"field": "FieldNet", "uni": "UniNet (the all-in-one model)", "stable": "StableNet"}
+
+
+def cleaner_model(job):
+    """the chosen AI cleanup model (ai_model)"""
+    m = opt(job, "ai_model")
+    if m in GONE_MODELS:
+        raise ValueError(f"{GONE_MODELS[m]} is no longer part of the EVA toolkit. Choose another AI cleanup model: "
+                         '"precise" (one frame at a time) or "temporal" (looks at 5 frames).')
+    return m
+
+
 def _ai_cleaner(job):
     """True when the neural dots + rainbows model will run (xtalk_stage_b). The classic LUMA filters are then
     left out: on the end-to-end benchmark (bench/, 11 clips of anime and live action through a simulated NTSC
     chain) they kept only 60 % of the finest detail and cost 4.7 dB, while the model alone kept 93 % and
     removed the dots better. The classic chroma (rainbow) cleaning still helps a little and stays."""
-    if opt(job, "ai_model") in ("uni", "field"):       # the all-in-one models run whenever selected
-        try:
-            import stablenet
-            if opt(job, "ai_model") == "field":
-                import fieldnet
-                return fieldnet.available(job.get("field_model"))
-            return stablenet.available(stablenet.UNI_MODEL)
-        except Exception:                                # noqa: BLE001
-            return False
-    if opt(job, "ai_model") == "off" or (opt(job, "crawl") == "off" and opt(job, "rainbow") == "off"):
+    m = cleaner_model(job)
+    if m == "off" or (opt(job, "crawl") == "off" and opt(job, "rainbow") == "off"):
         return False
     try:
-        if opt(job, "ai_model") in ("stable", "uni"):
-            import stablenet
-            return stablenet.available(stablenet.UNI_MODEL if opt(job, "ai_model") == "uni" else None)
         import dvdnet
-        return dvdnet.available(opt(job, "ai_model"))
+        return dvdnet.available(m)
     except Exception:                                    # noqa: BLE001
         return False
-
-
-def _stablenet_on(job):
-    """StableNet (stablenet.py) is the cleaner: it was trained on the raw IVTC output, so no classic crawl /
-    rainbow filter may run before it; it removes dots, rainbows, MPEG flicker and noise and is steady by itself."""
-    return opt(job, "ai_model") in ("stable", "uni", "field") and _ai_cleaner(job)
-
-
-def uni_dials(job):
-    """All-in-one model (ai_model "uni") dials from the job, 0..1: uni_crawl, uni_rainbow, uni_mpeg, uni_halo,
-    uni_chroma (1 = remove), uni_grain (1 = keep grain / noise). Defaults: remove everything, keep no grain."""
-    d = {"crawl": 1.0, "rainbow": 1.0, "mpeg": 1.0, "halo": 1.0, "chroma": 1.0, "grain_keep": 0.0, "detail": 1.0}
-    for k, jk in (("crawl", "uni_crawl"), ("rainbow", "uni_rainbow"), ("mpeg", "uni_mpeg"), ("halo", "uni_halo"),
-                  ("chroma", "uni_chroma"), ("grain_keep", "uni_grain"), ("detail", "uni_detail")):
-        if job.get(jk) is not None:
-            d[k] = max(0.0, min(1.0, float(job[jk])))
-    return d
-
-
-def repair_mode(job):
-    """Comb repair actually used. With StableNet / the all-in-one model as cleaner: 'masked' instead of 'ai'
-    (CombNet) - the models were trained on masked repair, and CombNet rebuilt fine still patterns (Courage's
-    mesh door) differently every few frames: door flicker with the all-in-one model 2.35 -> 1.48 levels."""
-    m = opt(job, "ivtc_repair")
-    return "masked" if m == "ai" and opt(job, "ai_model") in ("stable", "uni", "field") else m
 
 
 def xtalk_stage_a(src, job):
     """Before IVTC: cancel dot crawl (luma) and rainbows (chroma). 'light' = still areas only,
     'normal'/'strong' = field-based motion-compensated, so moving objects and pans are cleaned too."""
     if int(job.get("xtalk_pre", 1)) == 0:      # dots / rainbows only after the IVTC (stage B)
-        return src
-    if _stablenet_on(job):
         return src
     cr, rb = opt(job, "crawl"), opt(job, "rainbow")
     if opt(job, "composite") in ("chroma", "full", "clean", "on"):
@@ -510,48 +489,6 @@ def xtalk_stage_b(clip, job):
     """After IVTC: motion-compensated averaging over +-2 film frames. Chroma (rainbows) at full strength;
     luma (crawl/flicker) with a hard per-pixel change limit so detail and edges cannot be softened."""
     cr, rb = opt(job, "crawl"), opt(job, "rainbow")
-    if _stablenet_on(job):
-        import stablenet
-        lv = max(DOTNET_STRENGTH.get(cr, 0.0), DOTNET_STRENGTH.get(rb, 0.0))
-        if opt(job, "ai_model") == "field":            # FieldNet: also the raw telecined frames (before IVTC)
-            import fieldnet
-            fm = job.get("field_model") or fieldnet.MODEL
-            kw = dict(dials=uni_dials(job), raw=source(job, clean=False), raw_start=int(job.get("start", 0)), pal=is_pal(job))
-            import fieldnet5_vs
-            if fieldnet5_vs.is_v5(fm):                 # v5: + backward pass, NeuFlow, TStab cascade, still lock (fieldnet5_vs.py)
-                res = fieldnet5_vs.fieldnet5(clip, model=fm, lock=str(job.get("still_lock", "on")) != "off", **kw)
-            elif fieldnet.is_v3(fm):                   # v3: motion-aligned memory, scene-cut handling (fieldnet.py)
-                res = fieldnet.fieldnet(clip, model=fm, **kw)
-                # steadiness stages after FieldNet (job "field_stab": filters (default) | off). Real Courage disc, v4:
-                # door / rug flicker 1.11 / 1.02 -> 0.11 / 0.11, WELCOME letters shimmer 0.65 -> 0.04, wobble 1.12 -> 0.38,
-                # sharpness 7.51 -> 7.45, colour 29.6 -> 29.5 (the user's pick: "great results, still area is the best")
-                if str(job.get("field_stab", "filters")) == "filters":
-                    # kept at 16-bit 4:4:4 from here on (finalize converts for the encoder): rounding the smoothed
-                    # picture back to 8 bits between stages put the flicker back (door / rug 0.11 -> 0.31)
-                    import tstab
-                    res = core.resize.Bicubic(res, format=vs.YUV444P16)
-                    for m_, lv_ in (("mc", "strong"), ("gtfix", "strong"), ("ttemp", "strong")):
-                        res = stabilize(res, dict(job, stab=m_, stab_level=lv_))
-                        if res.format.id != vs.YUV444P16:
-                            res = core.resize.Bicubic(res, format=vs.YUV444P16)
-                    res = tstab.still_lock(res)
-                # TStab + still lock after FieldNet (tstab.py): Courage door / rug flicker 1.12 / 1.03 -> ~0.2,
-                # WELCOME letters shimmer 0.67 -> 0.04, sharpness unchanged (measured with mc+gtfix+ttemp+lock; TStab is
-                # the learned version). job "tstab": lock | stab | off (default off until the trained TStab is verified)
-                ts_mode = str(job.get("tstab", "off"))
-                if ts_mode in ("lock", "stab"):
-                    import tstab
-                    res = tstab.tstab(res, model=job.get("tstab_model"), lock=ts_mode == "lock")
-            else:
-                res = stablenet.stablenet(clip, 1.0, model=fm, **kw)
-        elif opt(job, "ai_model") == "uni":
-            res = stablenet.stablenet(clip, 1.0, model=stablenet.UNI_MODEL, dials=uni_dials(job))
-        else:
-            res = stablenet.stablenet(clip, strength=min(1.0, lv) if lv else 1.0)
-        rb_on = rb != "off" or (opt(job, "ai_model") in ("uni", "field") and uni_dials(job)["rainbow"] > 0)   # all-in-one: its dial
-        if rb_on and opt(job, "rainbow_fill") != "off":
-            res = stain_fill(res, clip)
-        return res
     lim = CRAWL[cr]["limit"] if cr != "off" and not _ai_cleaner(job) else 0
     tsc = RAINBOW[rb]["thsadc"] if rb != "off" else 0
     if not lim and not tsc and not _ai_cleaner(job):
@@ -570,7 +507,7 @@ def xtalk_stage_b(clip, job):
         y = core.mv.Degrain2(clip, sc, *v, thsad=400, thsadc=400, plane=0, limit=lim)
         out = core.std.ShufflePlanes([y, out], [0, 1, 2], vs.YUV)
     import dvdnet
-    ai = opt(job, "ai_model")
+    ai = cleaner_model(job)
     if ai == "off":
         return out
     if (cr != "off" or rb != "off") and dvdnet.available(ai):
@@ -702,6 +639,14 @@ def dehalo(clip, rx=2.0, ry=1.0, strength=1.0, lowsens=50, highsens=50):
 DEBLOCK = {"light": 0.6, "normal": 1.0, "strong": 1.0}
 
 
+def _smooth_or_detail(module, smooth):
+    """"smooth" when that model is chosen and its file is there, else "detail" (a missing file is said, never swapped silently)"""
+    if smooth and not module.available("smooth"):
+        print(f"The Smooth model is missing ({module.MODELS['smooth']}): the Detail one runs instead", file=sys.stderr, flush=True)
+        smooth = False
+    return "smooth" if smooth else "detail"
+
+
 def deblock(clip, job):
     """MPEG compression repair (blocknet.py). Runs first in the cleanup chain, on the progressive frames:
     compression was the last thing done to the picture, so it is the first thing to undo."""
@@ -710,8 +655,9 @@ def deblock(clip, job):
         return clip
     try:
         import blocknet
-        if blocknet.available():
-            out = blocknet.blocknet(clip, strength=DEBLOCK[lv])
+        model = _smooth_or_detail(blocknet, opt(job, "deblock_model") == "smooth")
+        if blocknet.available(model):
+            out = blocknet.blocknet(clip, strength=DEBLOCK[lv], model=model)
             return temporal_guard(clip, out) if GUARD.get("block", True) else out
     except Exception as e:                                # noqa: BLE001
         print(f"BlockNet not usable ({e}); compression repair skipped", file=sys.stderr)
@@ -1103,24 +1049,16 @@ def _tfm(clip, job, **kw):
 
 
 def raw_ivtc(job):
-    """Field matching + decimation only, no repair of any kind (TFM PP=0, no comb repair, no safety net): for a
-    FieldNet trained on such input (it repairs combing itself from the raw fields), and for making its data."""
-    if job.get("raw_ivtc"):
-        return True
-    if opt(job, "ai_model") != "field":
-        return False
-    try:
-        import fieldnet
-        return fieldnet.wants_raw_ivtc(job.get("field_model"))
-    except Exception:                                    # noqa: BLE001
-        return False
+    """Field matching + decimation only, no repair of any kind (TFM PP=0, no comb repair, no safety net): for making
+    training data, and for a model of your own that repairs combing itself."""
+    return bool(job.get("raw_ivtc"))
 
 
 def _tfm_match(clip, job, **kw):
     order = _order(job)
     if raw_ivtc(job):
         return core.tivtc.TFM(clip, order=order, cthresh=int(opt(job, "cthresh")), MI=int(opt(job, "mi")), PP=0, **kw)
-    if repair_mode(job) in ("masked", "ai") and int(opt(job, "pp")) > 1:
+    if opt(job, "ivtc_repair") in ("masked", "ai") and int(opt(job, "pp")) > 1:
         # TFM only marks the frames it cannot match cleanly (PP=1); comb_repair rebuilds the combed areas
         t = core.tivtc.TFM(clip, order=order, cthresh=int(opt(job, "cthresh")), MI=int(opt(job, "mi")), PP=1, **kw)
         return comb_repair(t, job, src=clip)
@@ -1175,7 +1113,7 @@ def comb_repair(clip, job, prop="_Combed", flagged=None, src=None, nomot_prop=No
     cth = int(opt(job, "cthresh"))
     base = core.std.SetFieldBased(clip, 0)
     deint = None
-    if src is not None and repair_mode(job) == "ai":
+    if src is not None and opt(job, "ivtc_repair") == "ai":
         try:
             import combnet
             if combnet.available():
@@ -1328,7 +1266,6 @@ def reweave_combed(clip, src, job, flagged):                # clip carries the d
     return core.std.FrameEval(clip, sel, prop_src=clip)
 
 
-
 def rematch(clip, src, job, thr=0.01, ratio=0.25):
     """Every output frame: the weave field matching chose is compared with the other weaves of the same source frame
     (TFM's p / c / n). In fast vertical pans a wrong match (fields of two film frames) is not combing to the comb
@@ -1449,7 +1386,6 @@ def comb_safety_net(clip, job, src=None):
         clip = core.std.SetFieldBased(rematch(clip, src, job), 0)
     kp = _comb_crop(job)
     if fix:                                               # both BEFORE the comb check, so neither is taken for combing
-        import ldtools
         if opt(job, "field_align") == "on":               # the border of a capture does not jitter with the picture: left as it is
             clip = core.std.SetFieldBased(ldtools.field_align(clip, keep=crop_values(job)), 0)
         if opt(job, "dropout_fix") == "on":
@@ -1458,7 +1394,6 @@ def comb_safety_net(clip, job, src=None):
             return clip
     small = None
     if opt(job, "comb_small") == "on":                    # small areas woven from two drawings (mouths): too small for the limits below
-        import ldtools
         tpc = ldtools.twopose(clip, keep=crop_values(job))
         nn2 = core.std.SetFieldBased(core.znedi3.nnedi3(clip, field=order, nsize=0, nns=3, qual=2), 0)
         base2 = clip
@@ -1936,8 +1871,8 @@ def video_sections(diff, matches=None, run=4, window=6, shifted=0.6, blk=None, l
     After field matching, telecined film repeats one frame per cycle AT THE SAME POSITION cycle after cycle (hard
     or soft pulldown). Animation made at 29.97p (SCA1) also repeats frames - drawings held 3 or 2 frames - but the
     repeats move through the cycle (period 3 or 2 against 5), and pans change every frame. TDecimate alone took
-    those held drawings for film: short 24p runs all through SCA1 (38 with raw IVTC, up to 148 frames with
-    FieldNet), a real frame dropped each time and the pans stuttered.
+    those held drawings for film: short 24p runs all through SCA1 (38 with raw IVTC, up to 148 frames),
+    a real frame dropped each time and the pans stuttered.
     Per moving cycle: the repeated positions (change near the cycle's floor); film = a run of cycles sharing one
     (below), or field matches that keep needing the other field (`matches`, pass 1 'c' / 'p' / 'n': >= `shifted`
     per cycle within +-window cycles). Angel Densetsu is telecined film whose cadence shifts almost every cycle
@@ -2325,7 +2260,7 @@ def pal_process(clip, job):
     except Exception:
         bob = core.bwdif.Bwdif(clip, field=order + 2)
     bob = core.std.SetFieldBased(bob, 0)
-    # source frame and field of every output frame (FieldNet reads the raw fields around it): bob frame N shows
+    # source frame and field of every output frame: bob frame N shows
     # field N % 2 of source frame N // 2
     s0 = int(job.get("start", 0))
     bob = core.akarin.PropExpr(bob, lambda: {"_SrcN": f"N 2 / floor {s0} +", "_Phase": "N 2 %"})
@@ -2669,45 +2604,6 @@ def measure_composite(job, samples=80, progress=None, block=(16, 128)):
     return res
 
 
-def _box(a, h, w):
-    """Mean over a h x w window (odd sizes), edges wrapped - only used on difference pictures."""
-    if h == 1 and w == 1:
-        return a
-    out = np.zeros_like(a)
-    for dy in range(-(h // 2), h // 2 + 1):
-        for dx in range(-(w // 2), w // 2 + 1):
-            out += np.roll(a, (dy, dx), (0, 1))
-    return out / (h * w)
-
-
-def measure_flip(job, samples=100, progress=None):
-    """Local composite crosstalk: share of pixels (per mille) that alternate from frame to frame while the
-    picture itself stands still. Over 4 source frames, alt = (a0 - a1 + a2 - a3) / 2 is the alternating part;
-    a pixel counts when |alt| is above the threshold and a0 = a2, a1 = a3 within a third of it. Returns the
-    90th percentile over the samples for (luma, chroma): the whole-frame ratio of measure_xtalk misses
-    rainbows that only sit on fine detail (Golden Boy: ratio 0.98 = "clean", but 6 per mille of chroma pixels
-    flip in its worst tenth of shots; a clean digital master such as Blue Dragon has 0.08).
-        p90 luma / chroma:  Blue Dragon 0.15 / 0.08   Golden Boy 2.8 / 6.1   Cowboy Bebop 1.1 / 7.0
-        Courage 4.5 / 0.84  Lodoss 7.9 / 6.9          One Piece 16.8 / 44     Naruto 22.5 / 23"""
-    src = source(job, clean=False)
-    n = src.num_frames
-    vals = {"Y": [], "C": []}
-    for k, t in enumerate(np.linspace(40, n - 41, samples).astype(int)):
-        if progress:
-            progress(k, samples)
-        f = [src.get_frame(int(t - d)) for d in range(4)]
-        sc = (1 << src.format.bits_per_sample) / 256.0
-        for key, planes, T, sz in (("Y", [0], 6.0, (1, 1)), ("C", [1, 2], 3.0, (3, 5))):
-            v = []
-            for p in planes:
-                a = [np.asarray(x[p], dtype=np.float32) / sc for x in f]
-                alt = np.abs(_box((a[0] - a[1] + a[2] - a[3]) / 2, *sz))
-                s1, s2 = np.abs(_box(a[0] - a[2], *sz)), np.abs(_box(a[1] - a[3], *sz))
-                v.append(1000 * np.mean((alt > T) & (s1 < T / 3) & (s2 < T / 3)))
-            vals[key].append(float(np.mean(v)))
-    return tuple(float(np.percentile(vals[k], 90)) if vals[k] else 0.0 for k in ("Y", "C"))
-
-
 def measure_block(job, samples=60, progress=None):
     """MPEG blocking: how much larger the luma step across an 8 px block border is than a step inside a
     block, in flat areas (steps under 12 levels, so real lines do not count). Measured on the source
@@ -2747,10 +2643,6 @@ BLOCK_T = (0.9, 1.6)            # extra step at the 8-px grid in levels: off bel
 LEVELS = ("off", "light", "normal", "strong")
 
 
-def _level(ratio):
-    return "off" if ratio < 1.2 else ("light" if ratio < 1.4 else ("normal" if ratio < 3.0 else "strong"))
-
-
 # Composite levels from the physical artifact size (measure_composite: RMS in 8-bit levels, strongest tenth of the
 # still picture). Steps follow visibility, not particular discs: under ~0.4 level RMS a pattern is below the
 # noise of any DVD; ~1 level is plainly visible on flat colour; 2+ is strong crawl.
@@ -2778,12 +2670,6 @@ def composite_auto(job, progress=None):
         out["note"] = (f"Only {m['still_share']:.0%} of the sampled picture stood still - the dot crawl / rainbow "
                        "measurement is uncertain; check the picture.")
     return out
-
-
-def _level_flip(share, key):
-    """Level from the local flip share (per mille). Clean masters stay below 0.2."""
-    a, b, c = (1.0, 3.0, 20.0) if key == "Y" else (0.5, 3.0, 20.0)
-    return "off" if share < a else ("light" if share < b else ("normal" if share < c else "strong"))
 
 
 def measure_cadence(job, windows=320, cycles=8):
@@ -2946,9 +2832,7 @@ def auto_group(kind, job, progress=None):
         # bench_still.py): steady-reference 45.5 -> 51.9 dB, luma wobble 1.86 -> 0.55, line detail kept;
         # TTempSmooth 49.8 dB / 0.83, TemporalFix AI 49.1 dB / 0.64 but detail 0.85 (Lodoss 0.37)
         ai = _ai_cleaner(job)                          # the AI cleanup really runs (not only selected)
-        if opt(job, "ai_model") == "field":            # FieldNet runs its own steadiness stages
-            return {"stab": "off", "stab_level": "normal", "crawl_level": m.get("Y_p90"), "ai_cleaner": ai, "stable_net": True}
-        # Universal (ustab.py) for everything else: better than no stabilizer on every kind of shot (bench_cases),
+        # Universal (ustab.py): better than no stabilizer on every kind of shot (bench_cases),
         # never drags fades / cuts / flashes (the Steady chain did), holds drawings on twos. Precise single-frame
         # boils the most (SCA1: 2.81 levels between copies of a held drawing) -> Strong; with the AI cleaner on it
         # runs even when little crawl is left (the frame-by-frame model itself adds boil and shimmer).
@@ -2958,15 +2842,13 @@ def auto_group(kind, job, progress=None):
 
 def auto_stab(job, crawl):
     """Auto's stabilizer: (method, level). crawl: the measured dot crawl level (off / light / normal / strong).
-    Universal whenever there is something to steady; FieldNet runs its own steadiness stages."""
+    Universal whenever there is something to steady."""
     m = opt(job, "ai_model")
     if job.get("image"):
         return "off", "normal"
-    if m == "field":
-        return "off", "normal"
-    # the AI cleanup's own boil / shimmer only counts when it runs (dot crawl or rainbows on, or an all-in-one
-    # model): with both off the Precise model is idle and a clean film source got Universal strong for nothing
-    if m in ("precise", "temporal", "stable", "uni") and _ai_cleaner(job):
+    # the AI cleanup's own boil / shimmer only counts when it runs (dot crawl or rainbows on):
+    # with both off the Precise model is idle and a clean film source got Universal strong for nothing
+    if m in ("precise", "temporal") and _ai_cleaner(job):
         return "ustab", "strong" if m == "precise" else "normal"
     if crawl in ("normal", "strong", "light"):                # classic filters only: leftover crawl / flicker
         return "ustab", "strong" if crawl == "strong" else "normal"
@@ -3493,17 +3375,6 @@ def crop(clip, job):
     return core.std.Crop(clip, l, r, t, b)
 
 
-# Order of the Colour and Crop & size steps (the GUI's rail can reorder them). Crop itself always runs first (it is in
-# source pixels); "size" = output size + line darkening + sharpening. (AI upscaling was removed 2026-11-22; older
-# settings that still list "upscale" are read without it.)
-STAGES = ("colour", "size")
-
-
-def stage_order(job):
-    o = [s for s in (job.get("stage_order") or []) if s in STAGES]
-    return o if sorted(o) == sorted(STAGES) else list(STAGES)
-
-
 def resize_size(clip, job):
     """Output size only (Crop & size step placed before another step): 16-bit 4:4:4, the DVD's colour
     space kept; the output format and colour tags follow at the end (output_format)."""
@@ -3548,13 +3419,13 @@ def apply_removed(job):
     if "telecine" in gone:
         j["progressive"] = True                       # no field matching / deinterlacing: the frames as the disc has them
     if "composite" in gone:
-        j.update(crawl="off", rainbow="off", composite="off", rainbow_fill="off", ai_model="off", uni_crawl=0.0, uni_rainbow=0.0)
+        j.update(crawl="off", rainbow="off", composite="off", rainbow_fill="off", ai_model="off")
     if "compression" in gone:
-        j.update(deblock="off", uni_mpeg=0.0)
+        j.update(deblock="off")
     if "halos" in gone:
-        j.update(ghost="off", halo_rx=0, ghost_taps=0, uni_halo=0.0)
+        j.update(ghost="off", halo_rx=0, ghost_taps=0)
     if "colour" in gone:
-        j.update(chroma={}, repairnet="off", uni_chroma=0.0)
+        j.update(chroma={}, repairnet="off")
     if "crop" in gone:
         j["crop"] = {}
     if "stab" in gone:
@@ -3585,11 +3456,6 @@ def repair_order(job):
 def stab_pos(job):
     p = str(job.get("stab_pos") or "default")
     return p if p in STAB_POINTS else "default"
-
-
-def _stab_ok(job):
-    """FieldNet has its own steadiness stages (mc + gtfix + ttemp + still lock, or v5's TStab): no second stabilizer"""
-    return not (opt(job, "ai_model") == "field" and str(job.get("field_stab", "filters")) != "off")
 
 
 def vsf_groups(job):
@@ -3651,9 +3517,6 @@ def vsf_pos(job):
     return g[0][0] if g else None
 
 
-RANGE_STEPS = ("composite", "compression", "halos", "colour", "stab", "sharpen")   # steps that can run on frame ranges
-
-
 def splice_src(base, alt, ranges):
     """frames whose source frame (_SrcN) lies in one of ranges [(a, b)] (b exclusive) come from alt, the rest from base.
     Both were made from the whole clip, so temporal filters have their context at the range edges; by source frame, so
@@ -3690,8 +3553,8 @@ def xtalk_ranged(clip, job, fn):
 
 def _composite_a(src, job):
     """the stages before the IVTC: the composite decoder (if on) and the dot crawl / rainbow cancelling"""
-    if opt(job, "composite") in ("chroma", "full", "clean", "on") and not _stablenet_on(job):
-        src = composite_restore(src, job)            # StableNet does the composite repair itself (trained on raw input)
+    if opt(job, "composite") in ("chroma", "full", "clean", "on"):
+        src = composite_restore(src, job)
     if not is_pal(job):
         src = xtalk_stage_a(src, job)
     return src
@@ -3872,7 +3735,6 @@ def sd_colour(job):
 
 def anti_alias(clip, job):
     if opt(job, "aa") == "sloped":
-        import ldtools
         return ldtools.sloped_lines(clip)
     return _aa(clip, job) if opt(job, "aa") == "all" else clip
 
@@ -3881,7 +3743,7 @@ def repair_dials(job, ch=None):
     """(halo, bleed) dials when RepairNet does the AI halos and / or AI bleed, else None (the separate models run).
     halo = the halo strength (capped at 1) when halo removal is on with the AI method; bleed = the ChromaNet strength
     (light 0.6, normal / strong 1.0) when the bleed fix is AI. One of the two may be 0."""
-    if opt(job, "repairnet") != "on":
+    if opt(job, "repairnet") == "off":
         return None
     ch = job.get("chroma", {}) if ch is None else ch
     halo_on = opt(job, "ghost") != "off" and bool(job.get("halo_rx") or job.get("ghost_taps")) and opt(job, "halo_method") == "ai"
@@ -3896,11 +3758,28 @@ def repair_dials(job, ch=None):
     return h, b
 
 
+def _colour_decompressed(job):
+    """True when the Compression step repairs the whole episode at full strength before the colour step"""
+    o = repair_order(job)
+    return opt(job, "deblock") in ("normal", "strong") and o.index("compression") < o.index("colour") \
+        and not (job.get("range_only") or {}).get("compression")
+
+
 def repair_colour(clip, job, ch, dials):
-    """colour shift (as before), then one RepairNet pass for halos + bleed (dials), steadied like the other models"""
+    """colour shift (as before), then one RepairNet pass for halos + bleed (dials), steadied like the other models.
+    RepairNet v3 leaves MPEG damage alone, and it takes smeared colour that the encoder has also broken into blocks for the drawing:
+    it repaired less than v1 on compressed discs (colour error at the edges 3.85 -> 2.74, v1 2.16; found by a user on v0.47). So the
+    colour planes - never the brightness - go through BlockNet first, unless the Compression step has done it: 2.07."""
+    import blocknet
     import repairnet
-    before = chroma_fix(clip, ch.get("shift_x", 0.0), ch.get("shift_y", 0.0), 0, "off")
-    return temporal_guard(before, repairnet.repairnet(before, halo=dials[0], bleed=dials[1]))
+    model = _smooth_or_detail(repairnet, opt(job, "repairnet") == "smooth")
+    move = lambda c: chroma_fix(c, ch.get("shift_x", 0.0), ch.get("shift_y", 0.0), 0, "off")
+    before = move(clip)
+    src = before
+    if model == "detail" and dials[1] > 0 and not _colour_decompressed(job) and blocknet.available() \
+            and (clip.format.subsampling_w, clip.format.subsampling_h) == (1, 1):
+        src = move(blocknet.blocknet(clip, strength=dials[1], colour_only=True))
+    return temporal_guard(before, repairnet.repairnet(src, halo=dials[0], bleed=dials[1], model=model))
 
 
 def halos(clip, job):
@@ -3921,7 +3800,6 @@ def colour_fix(clip, job):
                           ch.get("method", "off"), ch.get("strength", "normal"))
     clip = neutralize(clip) if ch.get("neutral", False) else clip
     if opt(job, "chroma_steady") == "on":
-        import ldtools
         clip = ldtools.chroma_steady(clip)
     return clip
 
@@ -3930,7 +3808,6 @@ def steady_extras(clip, job):
     """Stabilizer step extras from the Armitage restoration (ldtools): pan / zoom shimmer, then the grain clean-up"""
     sh, gc = opt(job, "shimmer"), opt(job, "grain_clean")
     if sh in ("pan", "zoom") or gc in ("pattern", "rows"):
-        import ldtools
         if sh in ("pan", "zoom"):
             clip = ldtools.shimmer(clip, sh)
         if gc in ("pattern", "rows"):
@@ -3954,7 +3831,6 @@ def _roll_sig(job):
 def credit_rolls(clip, job):
     """scrolling credit rolls (job["credit_rolls"]: [[first, last source frame]]) rebuilt from one clean strip, and any
     other moving text on black averaged along its motion (credit_text on). See ldtools.credit_roll."""
-    import ldtools
     d = os.path.join(job.get("work") or paths.TEMP, "credit_rolls")
     return ldtools.credit_roll(clip, job.get("credit_rolls") or [], d, _roll_sig(job), build=not job.get("_preview"),
                                text=opt(job, "credit_text") == "on")
@@ -3973,13 +3849,6 @@ def to_display(clip, job):
     dar = job.get("dar_display") or job.get("dar", 4 / 3)
     h = clip.height
     w = int(round(h * dar / 2) * 2) if not job.get("out_w") else clip.width
-    if job.get("chain"):                                # the chain's own pixel shape (after its crops / resizes / upscales)
-        try:
-            pr = clip.get_frame(0).props
-            sar = float(pr.get("_SARNum", 1)) / float(pr.get("_SARDen", 1) or 1)
-        except Exception:                                # noqa: BLE001
-            sar = 1.0
-        w = int(round(clip.width * sar / 2) * 2)
     mat = 1 if clip.height >= 720 else sd_colour(job)[0]
     return core.resize.Spline36(clip, w, h, format=vs.RGB24, matrix_in=mat)
 
@@ -3988,11 +3857,11 @@ def to_display(clip, job):
 EPISODE_KEYS = ("source", "start", "end", "fps_num", "fps_den", "src_w", "src_h", "work", "output", "backend", "dml_device")
 # settings of the window, the encoder and the sound: they do not change a frame, so a saved script leaves them out
 SCRIPT_SKIP = {"anamorphic", "display", "crf", "enc_rate", "enc_bitrate", "enc_preset", "enc_tune", "enc_keyint", "enc_extra",
-               "audio_codec", "audio_bitrate", "progressive24", "chain", "cuts", "chain_view"}
+               "audio_codec", "audio_bitrate", "progressive24", "cuts"}
 
 # what the window sends for a job nobody touched, beyond DEFAULTS: left out of a saved script, put back by eva.job
 JOB_BASE = {"mode": "cfr", "halo_rx": 0, "image": False, "progressive": False, "out_w": 0, "out_h": 0, "stab_pos": "default", "tfix_strength": 2.0,
-            "stage_order": ["colour", "size"], "kernel_b": 1 / 3, "kernel_c": 1 / 3, "crop": {"l": 0, "r": 0, "t": 0, "b": 0},
+            "kernel_b": 1 / 3, "kernel_c": 1 / 3, "crop": {"l": 0, "r": 0, "t": 0, "b": 0},
             "encoder": "x264", "enc_depth": 10, "enc_chroma": "420",
             "chroma": {"method": "ai", "neutral": True, "shift_x": 0.0, "shift_y": 0.0, "strength": "normal", "warp": 7}}
 
@@ -4018,11 +3887,12 @@ def script_settings(job):
     ch = job.get("chroma") or {}
     if ch.get("method") == "off" and not (ch.get("neutral") or ch.get("shift_x") or ch.get("shift_y")):
         job["chroma"] = {"method": "off"}                    # the colour fix is off: its other values do nothing
+    if job.get("deblock", "off") == "off" and not job.get("ranges"):
+        job.pop("deblock_model", None)                       # (no MPEG repair: which model does not matter)
     if job.get("kernel") != "bicubic":                       # (its two values; no other kernel reads them)
         job.pop("kernel_b", None), job.pop("kernel_c", None)
-    uni = job.get("ai_model") in ("uni", "field")        # the dials of the Universal / FieldNet cleaner
     return {k: v for k, v in job.items() if k not in EPISODE_KEYS and k not in SCRIPT_SKIP and v is not None and v not in ("", [], {})
-            and not (k in DEFAULTS and v == DEFAULTS[k] and type(v) is type(DEFAULTS[k])) and (uni or not k.startswith("uni_"))}
+            and not (k in DEFAULTS and v == DEFAULTS[k] and type(v) is type(DEFAULTS[k]))}
 
 
 def script_text(job, title=""):
@@ -4057,12 +3927,6 @@ def script_text(job, title=""):
         "job = eva.job(EPISODE, " + pprint.pformat(st, indent=1, width=100, compact=True, sort_dicts=True).replace("\n", "\n                       ") + ")",
         "",
     ]
-    if job.get("chain"):                                # Chain step: one dr.block(...) line per block, exactly the chain
-        import blocks
-        L.insert(2, "# Every block is one dr.block(...) line with its settings written out - this is exactly the chain.")
-        L += blocks.chain_lines(job)
-        L += ["", "clip.set_output()", ""]
-        return "\n".join(L)
     clean = lambda key: opt(job, key) != "off"
     L.append("clip = dr.source(job)" + ("                          # load; dot crawl / rainbow cancellation before IVTC" if ntsc else "                          # load"))
     vn = lambda pt: ", ".join(vsf_name(f) for f in vsf_at(job, pt))
@@ -4124,7 +3988,7 @@ def script_text(job, title=""):
             if any(crop_values(job)):
                 L.append("clip = dr.crop(clip, job)")
         elif step == "stab":
-            if clean("stab") and _stab_ok(job):
+            if clean("stab"):
                 L.append(f"clip = dr.stabilize(clip, job)                 # temporal stabilizer: {opt(job, 'stab')}")
             if clean("shimmer") or clean("grain_clean"):
                 L.append(f"clip = dr.steady_extras(clip, job)             # pan / zoom shimmer: {opt(job, 'shimmer')}, grain clean-up: {opt(job, 'grain_clean')}")
@@ -4199,9 +4063,6 @@ def chain_context(job, before=False):
 AVS_FORMATS = {(1, 1): vs.YUV420P8, (1, 0): vs.YUV422P8, (0, 0): vs.YUV444P8, (2, 0): vs.YUV411P8, (2, 2): vs.YUV420P8}
 
 
-_AVS_BRIDGES = []
-
-
 def avisynth_dir():
     """my_filters\\avisynth: your 64-bit AviSynth plugins (.dll, loaded for every AviSynth step) and function files (.avsi, imported)"""
     d = os.path.join(paths.MY_FILTERS, "avisynth")
@@ -4221,7 +4082,7 @@ def avisynth(clip, job, script, slave=None):
             f = clip.format
             fit = avsbridge.fit_format(clip)
             first = next((l for l in str(script).splitlines() if l.strip()), "")
-            keep_depth = bool(re.match(r"#\s*avisynth.*(keep|native|high)[\s_-]*(bit)?[\s_-]*(depth|bits?)", first, re.I))
+            keep_depth = bool(re.match(r"#\s*avisynth\b.*\b(keep|native|high)[\s_-]*(bit)?[\s_-]*(depth|bits?)\b", first, re.I))
             if not keep_depth and fit.bits_per_sample != 8:      # most AviSynth plugins are 8-bit only (TComb, TDeint, ...): 8-bit by default
                 fit = core.query_video_format(fit.color_family, vs.INTEGER, 8, fit.subsampling_w, fit.subsampling_h)
             c = clip if fit.id == f.id else core.resize.Bicubic(clip, format=fit.id, dither_type="error_diffusion")
@@ -4357,12 +4218,24 @@ def chain_finish(clip, ctx):
 
 
 def build(job, ivtc=True, chroma=True, clean=True):
+    try:
+        return _build(job, ivtc, chroma, clean)
+    except (vs.Error, RuntimeError) as e:
+        n = int(job.get("end") or 0) - int(job.get("start") or 0)
+        if "Trim: invalid" in str(e) and 0 < n < 30:     # the steps that look at several frames at once find too few of them
+            raise ValueError(f"This episode is only {n} frame(s) long - too short for a step that looks at several frames at once "
+                             "(stabilizer, still lock). Make it longer or switch that step off.") from e
+        raise
+
+
+def _build(job, ivtc, chroma, clean):
     job = apply_removed(job)
-    if job.get("chain"):                              # the Chain step: the blocks, in their order
-        import blocks
-        return blocks.build_chain(job, before=not clean)
+    if clean:
+        cleaner_model(job)                             # a model that is gone: said at once, on PAL discs too
     nnbackend.set_backend(opt(job, "backend"), opt(job, "dml_device"))
     clip = source(job, clean=clean)
+    if clip.num_frames < 5 and not job.get("progressive"):
+        raise ValueError(f"This episode is only {clip.num_frames} frame(s) long - the inverse telecine needs at least 5. Make it longer.")
     if ivtc and job.get("progressive"):
         pass                                           # progressive source / image: nothing to field-match or deinterlace
     elif ivtc and vsf_at(job, "ivtc"):
@@ -4375,17 +4248,12 @@ def build(job, ivtc=True, chroma=True, clean=True):
                     ivtc_vfr(clip, job) if job.get("mode") == "vfr" else ivtc_cfr(clip, job))
         clip = deblend_ai(clip, job)
     if clean and job.get("replace_frames"):
-        import ldtools                                 # broken frames (combed / soft first frame of a shot) -> neighbour
+        # broken frames (combed / soft first frame of a shot) -> neighbour
         clip = ldtools.replace_frames(clip, job["replace_frames"])
     if clean:
         clip = vs_filters(clip, job, "after_ivtc")
-    if opt(job, "aa") in ("all", "sloped") and not (opt(job, "ai_model") == "field" and raw_ivtc(job)):
-        clip = anti_alias(clip, job)                     # not before FieldNet: it repairs from the raw IVTC itself
-    # the all-in-one model (ai_model "uni") also does MPEG repair, halos and colour alignment: the single-frame
-    # stages for an artifact its dial handles are left out (no double correction)
-    # FieldNet v3 also knows PAL (its own composite patterns, 2:2 film, bobbed 50i): it runs on PAL discs too
-    uni = opt(job, "ai_model") in ("uni", "field") and _ai_cleaner(job) and (not is_pal(job) or opt(job, "ai_model") == "field")
-    ud = uni_dials(job) if uni else {}
+    if opt(job, "aa") in ("all", "sloped"):
+        clip = anti_alias(clip, job)
     order = repair_order(job)
     # the Colour step's grade runs after every Repair step (the app's order: Repair, then Colour). The older
     # "stage_order" (Colour before / after a separate Crop & size step) is no longer read: that step is part of
@@ -4395,18 +4263,16 @@ def build(job, ivtc=True, chroma=True, clean=True):
     def run_step(step, c, j):
         """one rangeable Repair step with the settings j"""
         if step == "compression":
-            return c if (uni and ud["mpeg"] > 0) or not clean else deblock(c, j)
+            return deblock(c, j) if clean else c
         if step == "halos":
-            rn = repair_dials(j) if not uni else None
+            rn = repair_dials(j)
             if clean and opt(j, "ghost") != "off" and (j.get("halo_rx") or j.get("ghost_taps")) \
-                    and not (uni and ud["halo"] > 0) and not (rn and opt(j, "halo_method") == "ai"):
+                    and not (rn and opt(j, "halo_method") == "ai"):
                 c = ghost_halo(c, j)
             return c
         if step == "colour":
             ch = j.get("chroma", {}) if chroma else {}
-            if uni and ud["chroma"] > 0:
-                ch = dict(ch, method="off", shift_x=0.0, shift_y=0.0)
-            dials = repair_dials(j, ch) if clean and not uni else None
+            dials = repair_dials(j, ch) if clean else None
             if dials:                                  # RepairNet: halos + bleed in one pass (after the colour shift)
                 c = repair_colour(c, j, ch, dials)
             else:
@@ -4415,11 +4281,10 @@ def build(job, ivtc=True, chroma=True, clean=True):
             if chroma and ch.get("neutral", False):
                 c = neutralize(c)
             if clean and opt(j, "chroma_steady") == "on":
-                import ldtools
                 c = ldtools.chroma_steady(c)
             return c
         if step == "stab":
-            c = stabilize(c, j) if _stab_ok(j) else c
+            c = stabilize(c, j)
             return steady_extras(c, j) if clean else c
         if step == "sharpen":
             return sharpen(line_darken(c, j), j)
@@ -4449,7 +4314,7 @@ def build(job, ivtc=True, chroma=True, clean=True):
     if early:
         clip = ranged("compression", clip)
     if clean:
-        if not is_pal(job) or uni:
+        if not is_pal(job):
             clip = xtalk_ranged(clip, job, xtalk_stage_b)
         clip = vs_filters(clip, job, "after_composite")
     out_done = False
@@ -4483,41 +4348,6 @@ def build(job, ivtc=True, chroma=True, clean=True):
     return clip
 
 
-def detect_scenes(job, progress=None, cancelled=None, min_len=12):
-    """Scene cuts of the episode, as source frames counted from the start of the title. Small greyscale
-    frames are compared with the one before; a cut is a difference that stands out against the frames
-    around it (so pans and fades are not cut every frame), at least min_len frames after the last cut.
-    The repeated field of telecine and a flash count as no cut."""
-    src = source(job, clean=False)
-    start = int(job.get("start", 0))
-    sm = core.resize.Bilinear(src, 128, 96, format=vs.GRAY8)
-    st = core.std.PlaneStats(sm, sm[0] + sm[:-1])
-    n = st.num_frames
-    d = np.zeros(n, np.float32)
-    for i, f in enumerate(st.frames(prefetch=16, backlog=32)):
-        d[i] = f.props["PlaneStatsDiff"]
-        if i % 2000 == 0:
-            if progress:
-                progress(i, n)
-            if cancelled and cancelled():
-                raise RuntimeError("Stopped")
-    cuts = []
-    last = -min_len
-    for i in range(1, n - 1):
-        around = np.concatenate([d[max(0, i - 6):i], d[i + 1:i + 7]])
-        ref = float(np.percentile(around, 75)) if len(around) else 0.0
-        if d[i] > 0.09 and d[i] > 3.0 * ref + 0.02 and i - last >= min_len:
-            # a flash: the frame after it is close to the frame before it again
-            if i + 2 < n:
-                a = np.asarray(sm.get_frame(i - 1)[0], np.float32)
-                b = np.asarray(sm.get_frame(min(n - 1, i + 2))[0], np.float32)
-                if float(np.abs(a - b).mean()) / 255 < 0.35 * d[i]:
-                    continue
-            cuts.append(start + i)
-            last = i
-    return cuts
-
-
 def locate_source_frame(job, src_n):
     """Preview frame (the CFR or VFR frames the Colour step shows) that holds source frame src_n."""
     tm = ("bob" if job.get("mode") == "bob" and not is_pal(job) else
@@ -4527,10 +4357,10 @@ def locate_source_frame(job, src_n):
     start = int(job.get("start", 0))
     # 60p shows every field (2 frames per source frame), a progressive source / an image keeps its frames: these went
     # through the 24p field matching below, and a timeline click in 60p landed at 4/5 of the place (13:16 -> 5:17)
-    if (tm == "bob" and not j.get("chain") and not vsf_at(j, "ivtc")) or j.get("progressive") or j.get("image"):
+    if (tm == "bob" and not vsf_at(j, "ivtc")) or j.get("progressive") or j.get("image"):
         n = max(0, int(src_n) - start) * (2 if tm == "bob" and not j.get("progressive") else 1)
         return min(n, max(0, (int(job.get("end") or n + 1) - start) * (2 if tm == "bob" and not j.get("progressive") else 1) - 1))
-    if is_pal(j) or j.get("chain") or vsf_at(j, "ivtc"):            # your own IVTC: its frames, found by _SrcN
+    if is_pal(j) or vsf_at(j, "ivtc"):            # your own IVTC: its frames, found by _SrcN
         light = build(j, ivtc=True, chroma=False, clean=False)
     else:
         # only field matching + decimation, on the SAME source the VFR analysis saw: with the classic crawl cancellation
@@ -4573,20 +4403,6 @@ def preview_outputs(job):
 
     raw = source(job, clean=False)
     set_output(raw, 0, "Source" + (" (telecined)" if not is_pal(job) else ""))
-    if job.get("chain"):                                # Chain step: untouched (field matched, cropped, sized) and final
-        import blocks
-        before = blocks.build_chain(pj, before=True)
-        steps, final = blocks.chain_steps(pj)            # one tab per block: the picture after it
-        fd = _timecode_durations(os.path.join(w, "timecodes.txt"), final.num_frames) if vfr else None
-        tag = " [VFR]" if fd else (" [PAL]" if is_pal(job) else " [CFR]")
-
-        def dur(c):                                      # VFR timing only where the frames are the export's
-            return fd if fd and c.num_frames == len(fd) else None
-        set_output(before, 1, "Before (field matched)" + tag, framedurs=dur(before))
-        set_output(final, 2, "FINAL (chain)" + tag, framedurs=fd)
-        for i, (name, c) in enumerate(steps, 1):
-            set_output(c, 2 + i, f"{i}. after {name}", framedurs=dur(c))
-        return
     idx = 1
     if (opt(job, "crawl") != "off" or opt(job, "rainbow") != "off") and not is_pal(job):
         cleaned = source(job)
@@ -4626,10 +4442,6 @@ def preview(job, after=True, display=True):
     pjob = dict(job, mode=tm) if after else dict(job, mode=tm, grade={}, grade_layers=[], sharp={}, upscale={}, stab="off",
                                                  deblend="off", aa="off")
     pjob["_preview"] = True
-    if job.get("chain"):
-        import blocks
-        c = blocks.build_chain(dict(job, mode=tm), before=not after)
-        return to_display(c, job) if display else c
     try:
         clip = build(pjob, ivtc=True, chroma=after, clean=after)
     except vs.Error as e:
@@ -4755,11 +4567,6 @@ if __name__ == "__main__":
     elif cmd.startswith("auto_"):
         res = auto_group(cmd[5:], job, progress=lambda k, n: print(f"PROGRESS {k} {n}", flush=True))
         print("RESULT " + json.dumps(res), flush=True)
-    elif cmd == "geometry":
-        c = build(job)
-        pr = c.get_frame(0).props
-        print("RESULT " + json.dumps({"width": c.width, "height": c.height, "frames": c.num_frames,
-                                      "sar": float(pr.get("_SARNum", 1)) / float(pr.get("_SARDen", 1) or 1)}), flush=True)
     elif cmd == "image":
         # a still (runner.probe_image): the repaired picture's middle frame as 16-bit PNG. Converted to RGB here with
         # the matrix the chain tagged (an HD-size result is BT.709, SD BT.601) - ffmpeg alone would guess 601
@@ -4769,7 +4576,7 @@ if __name__ == "__main__":
         rgb = core.resize.Bicubic(c, format=vs.RGB48, dither_type="error_diffusion")
         f = rgb.get_frame(n)
         a = np.dstack([np.asarray(f[p]) for p in range(3)]).astype("<u2")
-        ff = shutil.which("ffmpeg") or r"C:fmpeginfmpeg.exe"
+        ff = shutil.which("ffmpeg") or r"C:\ffmpeg\bin\ffmpeg.exe"
         try:
             import runner as _r
             ff = _r.TOOLS.get("ffmpeg") or ff
@@ -4780,6 +4587,9 @@ if __name__ == "__main__":
         if r.returncode:
             raise RuntimeError(r.stderr.decode(errors="replace")[-300:])
         print("RESULT " + json.dumps({"output": job["output"], "width": rgb.width, "height": rgb.height}), flush=True)
-    elif cmd == "measure":
-        res = auto_detect(job, progress=lambda k, n: print(f"PROGRESS {k} {n}", flush=True))
-        print("RESULT " + json.dumps(res), flush=True)
+    # everything is written (the filters of a pass are freed when their function returns): leave without the GPU libraries' clean-up
+    import gc
+    gc.collect()
+    sys.stdout.flush()
+    sys.stderr.flush()
+    paths.hard_exit()

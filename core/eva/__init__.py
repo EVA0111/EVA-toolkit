@@ -35,9 +35,9 @@ def _mod(name):
 engine = _mod("vsgraph")
 _nn, _paths, _ld = _mod("nnbackend"), _mod("paths"), _mod("ldtools")
 core = vs.core
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 __all__ = ["source", "ivtc", "pal", "deinterlace", "deblock", "dots", "halos", "colour_bleed", "repair", "colour_shift",
-           "anti_alias", "stabilize", "sharpen", "resize", "crop", "grade", "field_align", "dropouts", "steady_colour",
+           "anti_alias", "stabilize", "sharpen", "grain", "resize", "crop", "grade", "field_align", "dropouts", "steady_colour",
            "credit_text", "backend", "job", "run", "jetpack", "engine", "EvaError"]
 
 
@@ -298,11 +298,12 @@ def deinterlace(clip, double_rate=True, order=None):
 
 
 # ------------------------------------------------------------------ repairs
-def deblock(clip, strength=1.0):
-    """MPEG blocks, mosquito noise and blocky colour (BlockNet). strength 0-1."""
+def deblock(clip, strength=1.0, model="detail"):
+    """MPEG blocks, mosquito noise and blocky colour (BlockNet). strength 0-1. model "detail" (keeps grain) or "smooth" (less grain)."""
     s = _num("deblock", "strength", strength, 0, 1)
-    m = _model("blocknet", "deblock")
-    return _through(clip, "deblock", lambda c: m.blocknet(c, s), chroma="420", grey=True) if s else _check(clip, "deblock")
+    _pick("deblock", "model", model, ("detail", "smooth"))
+    m = _model("blocknet", "deblock", model)
+    return _through(clip, "deblock", lambda c: m.blocknet(c, s, model), chroma="420", grey=True) if s else _check(clip, "deblock")
 
 
 def dots(clip, strength=1.0, model="precise"):
@@ -313,11 +314,13 @@ def dots(clip, strength=1.0, model="precise"):
     return _through(clip, "dots", lambda c: m.dvdnet(c, s, model)) if s else _check(clip, "dots")
 
 
-def halos(clip, strength=1.0):
-    """Halos, ringing, short echoes and third lines beside outlines. strength 0-1. Luma only."""
+def halos(clip, strength=1.0, model="detail"):
+    """Halos, ringing, short echoes and third lines beside outlines. strength 0-1. Luma only.
+    model "detail" (keeps grain) or "smooth" (also smooths compression, less grain)."""
     s = _num("halos", "strength", strength, 0, 1)
-    m = _model("repairnet", "halos")
-    return _through(clip, "halos", lambda c: m.repairnet(c, halo=s, bleed=0.0), planes="y") if s else _check(clip, "halos", False)
+    _pick("halos", "model", model, ("detail", "smooth"))
+    m = _model("repairnet", "halos", model)
+    return _through(clip, "halos", lambda c: m.repairnet(c, halo=s, bleed=0.0, model=model), planes="y") if s else _check(clip, "halos", False)
 
 
 def colour_bleed(clip, strength=1.0):
@@ -327,11 +330,17 @@ def colour_bleed(clip, strength=1.0):
     return _through(clip, "colour_bleed", lambda c: m.chromanet(c, s), planes="uv") if s else _check(clip, "colour_bleed")
 
 
-def repair(clip, halos=1.0, bleed=1.0):
-    """Halos and colour bleed in one pass (faster than the two functions). 0-1 each."""
+def repair(clip, halos=1.0, bleed=1.0, model="detail"):
+    """Halos and colour bleed in one pass (faster than the two functions). 0-1 each.
+    model "detail" (keeps grain; the colour of a 4:2:0 clip is freed of compression first) or "smooth" (also smooths compression, less grain)."""
     h, b = _num("repair", "halos", halos, 0, 1), _num("repair", "bleed", bleed, 0, 1)
-    m = _model("repairnet", "repair")
-    return _through(clip, "repair", lambda c: m.repairnet(c, halo=h, bleed=b)) if h or b else _check(clip, "repair")
+    _pick("repair", "model", model, ("detail", "smooth"))
+    m = _model("repairnet", "repair", model)
+    _check(clip, "repair")
+    if model == "detail" and b and (clip.format.subsampling_w, clip.format.subsampling_h) == (1, 1):
+        q = _model("blocknet", "repair")
+        clip = _through(clip, "repair", lambda c: q.blocknet(c, b, colour_only=True), chroma="420", planes="uv")
+    return _through(clip, "repair", lambda c: m.repairnet(c, halo=h, bleed=b, model=model)) if h or b else clip
 
 
 def colour_shift(clip, x=0.0, y=0.0):
@@ -372,6 +381,15 @@ def sharpen(clip, luma=0.3, colour=0.0, lines=0.0):
     j = {"sharp": {"luma": v["luma"], "chroma": v["colour"], "lines": v["lines"]}}
     return _through(clip, "sharpen", lambda c: engine.sharpen(engine.line_darken(c, j), j),
                     planes="yuv" if v["colour"] else "y")
+
+
+def grain(clip, strength=1.0, model="soft", seed=0):
+    """Film grain (GrainSynth by bendel), as the last step, at the final size. strength 0-3, 1 = as strong as the film it was measured
+    from. model "soft" or "harsh". seed: another random pattern; the same seed always gives the same grain."""
+    s = _num("grain", "strength", strength, 0, 3)
+    _pick("grain", "model", model, ("soft", "harsh"))
+    m = _model("grainsynth", "grain", model)
+    return _through(clip, "grain", lambda c: m.grain(c, s, model, int(seed)), grey=True) if s else _check(clip, "grain", False)
 
 
 def resize(clip, width, height, kernel="spline36"):

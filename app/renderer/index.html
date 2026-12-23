@@ -194,77 +194,65 @@
         <div class="field pal" data-key="pal_mode"><label>PAL type</label><select data-bind="pal_mode" data-opts="pal_modes"></select></div>
         <div class="field" data-key="order"><label>Field order</label>
           <div class="seg" data-bind="order"><button data-v="tff">Top first</button><button data-v="bff">Bottom first</button></div></div>
-        <div class="field ntsc" data-key="comb" data-show="ai_model!field&mode!bob"><label>Combing repair</label><select data-bind="comb" data-opts="comb"></select></div>
-        <div class="field ntsc" data-key="comb_small" data-show="ai_model!field&mode!bob&comb!off"><label title="A mouth or an eye that changes while the field matching has no steady rhythm can hold one drawing in its top field and another in its bottom field: stacked lines, too small for the combing check. Those spots alone are rebuilt from one field.">Small combing</label>
+        <div class="field ntsc" data-key="comb" data-show="mode!bob"><label>Combing repair</label><select data-bind="comb" data-opts="comb"></select></div>
+        <div class="field ntsc" data-key="comb_small" data-show="mode!bob&comb!off"><label title="A mouth or an eye that changes while the field matching has no steady rhythm can hold one drawing in its top field and another in its bottom field: stacked lines, too small for the combing check. Those spots alone are rebuilt from one field.">Small combing</label>
           <div class="seg" data-bind="comb_small"><button data-v="off">Off</button><button data-v="on">Repair</button></div></div>
-        <div class="field ntsc" data-key="field_align" data-show="ai_model!field&mode!bob"><label title="For captures of analog video (laserdisc, tape): every field sits slightly to the side of the other, so vertical edges show a fine zipper and clean frames are taken for combed. Both fields are moved onto one line before the combing check. Frames where something really moves between the fields are left alone. Not needed for DVDs.">Field jitter</label>
+        <div class="field ntsc" data-key="field_align" data-show="mode!bob"><label title="For captures of analog video (laserdisc, tape): every field sits slightly to the side of the other, so vertical edges show a fine zipper and clean frames are taken for combed. Both fields are moved onto one line before the combing check. Frames where something really moves between the fields are left alone. Not needed for DVDs.">Field jitter</label>
           <div class="seg" data-bind="field_align"><button data-v="off">Off</button><button data-v="on">Align</button></div></div>
-        <div class="field ntsc" data-key="dropout_fix" data-show="ai_model!field&mode!bob"><label title="For captures of analog video (laserdisc, tape): a short bright or dark streak on one line is taken out before the combing check, which would take it for combing. Only streaks the frames before and after confirm are touched.">Analog dropouts</label>
+        <div class="field ntsc" data-key="dropout_fix" data-show="mode!bob"><label title="For captures of analog video (laserdisc, tape): a short bright or dark streak on one line is taken out before the combing check, which would take it for combing. Only streaks the frames before and after confirm are touched.">Analog dropouts</label>
           <div class="seg" data-bind="dropout_fix"><button data-v="off">Off</button><button data-v="on">Clear</button></div></div>
-        <div class="field ntsc" data-key="overlay_ranges" data-show="ai_model!field&mode!bob&comb!off"><label title="Effects, sparkles or captions laid over the film at video rate are combed in most frames, often too faintly for the combing check. In a marked range the combed, moving parts of every frame are rebuilt.">Video overlays</label>
+        <div class="field ntsc" data-key="overlay_ranges" data-show="mode!bob&comb!off"><label title="Effects, sparkles or captions laid over the film at video rate are combed in most frames, often too faintly for the combing check. In a marked range the combed, moving parts of every frame are rebuilt.">Video overlays</label>
           <span class="rf-list" id="overlayList"></span></div>
         <div class="field" data-key="replace_frames"><label title="A broken frame (often the first frame of a shot: two poses woven together, soft or with rainbows) is replaced by the next or the previous frame. Go to the frame and press Replace (Timeline, or the X key).">Replaced frames</label>
           <span class="rf-list" id="rfList"></span></div>
-        <div class="field ntsc" data-show="ai_model!field&mode!bob"><label title="Frames field matching cannot clean (video-rate titles over film, orphan fields at cuts). Only the combed areas: the rest of the frame keeps its full detail. Whole frame: the complete frame is deinterlaced.">Unmatched frames</label><select data-bind="ivtc_repair" data-opts="ivtc_repair"></select></div>
-        <div class="field ntsc" data-key="chroma_unmix" data-show="ai_model!field&mode!bob"><label title="ICP = interlaced chroma problem: the disc's colour was subsampled as if the video were progressive, so the film frames IVTC has to assemble from two source frames carry colour ghosts of the frames before and after (colour trailing moving objects). This unmixes their colour. Analyze switches it on when it finds the problem.">ICP fix</label>
+        <div class="field ntsc" data-show="mode!bob"><label title="Frames field matching cannot clean (video-rate titles over film, orphan fields at cuts). Only the combed areas: the rest of the frame keeps its full detail. Whole frame: the complete frame is deinterlaced.">Unmatched frames</label><select data-bind="ivtc_repair" data-opts="ivtc_repair"></select></div>
+        <div class="field ntsc" data-key="chroma_unmix" data-show="mode!bob"><label title="ICP = interlaced chroma problem: the disc's colour was subsampled as if the video were progressive, so the film frames IVTC has to assemble from two source frames carry colour ghosts of the frames before and after (colour trailing moving objects). This unmixes their colour. Analyze switches it on when it finds the problem.">ICP fix</label>
           <div class="seg" data-bind="chroma_unmix"><button data-v="off">Off</button><button data-v="on">Repair</button></div></div>
-        <div class="field" data-show="ai_model!field"><label title="Removes the stair-steps that deinterlacing leaves on outlines. Neural model, luma only.">Anti-aliasing</label><select data-bind="aa" data-opts="aa"></select></div>
+        <div class="field"><label title="Removes the stair-steps that deinterlacing leaves on outlines. Neural model, luma only.">Anti-aliasing</label><select data-bind="aa" data-opts="aa"></select></div>
         <div class="field"><label title="Frames that are a mix of the frame before and after (ghost / double image from standards conversion or a blending deinterlacer). Fades and dissolves are left alone.">Blend removal</label><select data-bind="deblend" data-opts="deblend"></select></div>
-        <div class="note" data-show="ai_model=field">FieldNet does the IVTC repair itself: it gets the raw field-matched frames and the original fields, and rebuilds combed and unmatched frames on its own. Combing repair, unmatched-frame repair, ICP fix and anti-aliasing are not used with it.</div>
         <div id="frameNote" class="note"></div>
         <div id="advBox" class="hidden"></div>
       </div>
 
       <div class="group ntsc" data-gid="composite">
-        <div class="group-head"><h3>Composite artifacts</h3><button class="auto-btn" data-auto="composite" title="Measures dot crawl and rainbows (10-30 s); with FieldNet: measures MPEG blocking and halos and sets its MPEG / Halos dials">Auto</button></div>
-        <div class="field" data-key="crawl" data-show="ai_model!field&ai_model!uni"><label>Dot crawl</label><select data-bind="crawl" data-opts="levels"></select></div>
-        <div class="field" data-key="rainbow" data-show="ai_model!field&ai_model!uni"><label>Rainbows</label><select data-bind="rainbow" data-opts="levels"></select></div>
-        <div class="field" data-key="composite" data-show="ai_model!field&ai_model!uni"><label>Composite decode</label><select data-bind="composite" data-opts="composite"></select></div>
+        <div class="group-head"><h3>Composite artifacts</h3><button class="auto-btn" data-auto="composite" title="Measures dot crawl and rainbows (10-30 s)">Auto</button></div>
+        <div class="field" data-key="crawl"><label>Dot crawl</label><select data-bind="crawl" data-opts="levels"></select></div>
+        <div class="field" data-key="rainbow"><label>Rainbows</label><select data-bind="rainbow" data-opts="levels"></select></div>
+        <div class="field" data-key="composite"><label>Composite decode</label><select data-bind="composite" data-opts="composite"></select></div>
         <div class="field"><label>AI cleanup</label><select data-bind="ai_model" data-opts="ai_model"></select></div>
-        <div class="field" data-show="ai_model=field|ai_model=uni"><label title="1 = remove dot crawl fully, 0 = leave it">Dot crawl</label>
-          <div class="slider" data-bind="uni_crawl" data-min="0" data-max="1" data-step="0.05" data-def="1"></div></div>
-        <div class="field" data-show="ai_model=field|ai_model=uni"><label title="1 = remove rainbows fully, 0 = leave them">Rainbows</label>
-          <div class="slider" data-bind="uni_rainbow" data-min="0" data-max="1" data-step="0.05" data-def="1"></div></div>
-        <div class="field" data-show="ai_model=field|ai_model=uni"><label title="Blocking, mosquito noise, MPEG flicker. Above 0 the separate MPEG repair is left out.">MPEG</label>
-          <div class="slider" data-bind="uni_mpeg" data-min="0" data-max="1" data-step="0.05" data-def="1"></div></div>
-        <div class="field" data-show="ai_model=field|ai_model=uni"><label title="Halos, ringing and echoes. Above 0 the separate halo removal is left out.">Halos</label>
-          <div class="slider" data-bind="uni_halo" data-min="0" data-max="1" data-step="0.05" data-def="1"></div></div>
-        <div class="field" data-show="ai_model=field|ai_model=uni"><label title="Colour bleed and colour sitting off the outlines. Above 0 the separate colour shift / bleed fix is left out.">Colour bleed</label>
-          <div class="slider" data-bind="uni_chroma" data-min="0" data-max="1" data-step="0.05" data-def="1"></div></div>
-        <div class="field" data-show="ai_model=field|ai_model=uni"><label title="1 = keep film grain and noise, 0 = remove them">Grain keep</label>
-          <div class="slider" data-bind="uni_grain" data-min="0" data-max="1" data-step="0.05" data-def="0"></div></div>
-        <div class="field" data-show="ai_model=field"><label title="Fine detail an old NTSC / PAL decoder cut out together with the colour carrier (fine patterns, cloth, hatching), rebuilt from the real fields. 1 = all of it back, 0 = the clean picture an ordinary decoder gives. Only FieldNet v4 has this dial.">Detail recovery</label>
-          <div class="slider" data-bind="uni_detail" data-min="0" data-max="1" data-step="0.05" data-def="1"></div></div>
         <div id="aiNote" class="note"></div>
       </div>
 
-      <div class="group" data-show="ai_model!field&ai_model!uni|uni_mpeg=0" data-gid="compression">
+      <div class="group" data-gid="compression">
         <div class="group-head"><span class="vsf-grip rep-grip" draggable="true" data-step="compression" title="Drag to run this step at another point">⠿</span><h3>Compression</h3><button class="auto-btn" data-auto="block" title="Measures the MPEG block grid">Auto</button></div>
-        <div class="field" data-key="deblock" data-show="ai_model!field&ai_model!uni|uni_mpeg=0"><label>MPEG repair</label>
+        <div class="field" data-key="deblock"><label>MPEG repair</label>
           <div class="seg" data-bind="deblock"><button data-v="off">Off</button><button data-v="light" title="60 % of the repair">Light</button><button data-v="normal" title="Neural model: blocking, mosquito noise around lines, blocky colour">Normal</button></div></div>
-        <div class="note" data-show="ai_model!field&ai_model!uni|uni_mpeg=0">Only worth it where the block grid is plainly visible (Auto measures it). The repair also softens film grain.</div>
+        <div class="field" data-key="deblock_model" data-show="deblock!off"><label title="Detail: keeps grain and fine detail (about 99.7 % of it on a clean picture). Smooth: a softer, cleaner picture (about 91 % kept); this is the BlockNet of the versions up to 0.46.">Model</label><select data-bind="deblock_model" data-opts="deblock_model"></select></div>
+        <div class="note">Only worth it where the block grid is plainly visible (Auto measures it). It also softens film grain: Detail a little, Smooth more.</div>
       </div>
 
-      <div class="group" data-show="ai_model!field&ai_model!uni|uni_halo=0" data-gid="halos">
+      <div class="group" data-gid="halos">
         <div class="group-head"><span class="vsf-grip rep-grip" draggable="true" data-step="halos" title="Drag to run this step at another point">⠿</span><h3>Halos</h3><button class="auto-btn" data-auto="ghost" title="Looks for halos and echoes around edges">Auto</button></div>
-        <div class="field" data-key="ghost" data-show="ai_model!field&ai_model!uni|uni_halo=0"><label>Halo removal</label>
+        <div class="field" data-key="ghost"><label>Halo removal</label>
           <div class="seg" data-bind="ghost"><button data-v="off">Off</button><button data-v="auto">On</button></div></div>
-        <div class="field" data-show="ghost=auto&ai_model!field&ai_model!uni|ghost=auto&uni_halo=0"><label>Method</label>
+        <div class="field" data-show="ghost=auto"><label>Method</label>
           <div class="seg" data-bind="halo_method"><button data-v="ai" title="Neural model: halos, ringing after edges and short echoes (up to 16 px). Luma only, keeps grain.">AI</button><button data-v="classic" title="DeHalo filter: halos only">Classic</button></div></div>
-        <div class="field" data-key="ghost_strength" data-show="ghost=auto&ai_model!field&ai_model!uni|ghost=auto&uni_halo=0"><label>Strength</label>
+        <div class="field" data-show="ghost=auto&halo_method=ai"><label title="The model for AI halos and the AI bleed fix (Colour alignment): one choice for both steps">Model</label><select data-bind="repairnet" data-opts="repairnet"></select></div>
+        <div class="field" data-key="ghost_strength" data-show="ghost=auto"><label>Strength</label>
           <div class="stepper" data-bind="ghost_strength" data-step="0.25" data-min="0.25" data-max="2"></div></div>
         <div class="note rn-note hidden" id="rnNoteHalo"></div>
       </div>
 
       <div class="group" data-gid="colour">
-        <div class="group-head"><span class="vsf-grip rep-grip" draggable="true" data-step="colour" title="Drag to run this step at another point">⠿</span><h3>Colour alignment</h3><button class="auto-btn" data-auto="chroma" data-show="ai_model!field&ai_model!uni|uni_chroma=0" title="Measures how far the colour sits from the outlines and how much it bleeds">Auto</button></div>
-        <div class="field" data-key="sx" data-show="ai_model!field&ai_model!uni|uni_chroma=0"><label>Shift → right</label>
+        <div class="group-head"><span class="vsf-grip rep-grip" draggable="true" data-step="colour" title="Drag to run this step at another point">⠿</span><h3>Colour alignment</h3><button class="auto-btn" data-auto="chroma" title="Measures how far the colour sits from the outlines and how much it bleeds">Auto</button></div>
+        <div class="field" data-key="sx"><label>Shift → right</label>
           <div class="stepper" data-bind="sx" data-step="0.25" data-min="-4" data-max="4" data-unit="px"></div></div>
-        <div class="field" data-key="sy" data-show="ai_model!field&ai_model!uni|uni_chroma=0"><label>Shift ↓ down</label>
+        <div class="field" data-key="sy"><label>Shift ↓ down</label>
           <div class="stepper" data-bind="sy" data-step="0.25" data-min="-4" data-max="4" data-unit="px"></div></div>
-        <div class="field" data-key="bleed" data-show="ai_model!field&ai_model!uni|uni_chroma=0"><label>Bleed fix</label><select data-bind="bleed" data-opts="bleed"></select></div>
+        <div class="field" data-key="bleed"><label>Bleed fix</label><select data-bind="bleed" data-opts="bleed"></select></div>
+        <div class="field" data-show="bleed^ai"><label title="The model for the AI bleed fix and AI halos (Halos): one choice for both steps">Model</label><select data-bind="repairnet" data-opts="repairnet"></select></div>
         <div class="note rn-note hidden" id="rnNoteColour"></div>
-        <div class="field" data-key="warp" data-show="bleed^awarp&ai_model!field&ai_model!uni|bleed^awarp&uni_chroma=0"><label>AWarp depth</label>
+        <div class="field" data-key="warp" data-show="bleed^awarp"><label>AWarp depth</label>
           <div class="stepper" data-bind="warp" data-step="1" data-min="1" data-max="16"></div></div>
         <div class="field" data-key="neutral"><label>Clean white / black</label>
           <label class="switch"><input type="checkbox" data-bind="neutral"><span></span><em>text, eyes, outlines</em></label></div>
@@ -281,11 +269,11 @@
       </div>
 
       <div class="group" data-gid="stab">
-        <div class="group-head"><span class="vsf-grip rep-grip" draggable="true" data-step="stab" title="Drag to run this step at another point">⠿</span><h3>Temporal stabilizer</h3><button class="auto-btn" data-auto="stab" data-show="ai_model!field" title="Suggests a stabilizer when dot crawl / flicker is left over time">Auto</button></div>
-        <div class="field" data-key="stab" data-show="ai_model!field"><label>Method</label><select data-bind="stab" data-opts="stab"></select></div>
-        <div class="field" data-show="stab=tfix_ai&ai_model!field"><label title="0.0-3.0. Higher = more aggressive; fractions blend the two neighbouring trained models (0 = off). Too high can smooth small movements.">Strength</label>
+        <div class="group-head"><span class="vsf-grip rep-grip" draggable="true" data-step="stab" title="Drag to run this step at another point">⠿</span><h3>Temporal stabilizer</h3><button class="auto-btn" data-auto="stab" title="Suggests a stabilizer when dot crawl / flicker is left over time">Auto</button></div>
+        <div class="field" data-key="stab"><label>Method</label><select data-bind="stab" data-opts="stab"></select></div>
+        <div class="field" data-show="stab=tfix_ai"><label title="0.0-3.0. Higher = more aggressive; fractions blend the two neighbouring trained models (0 = off). Too high can smooth small movements.">Strength</label>
           <div class="slider" data-bind="tfix_strength" data-min="0" data-max="3" data-step="0.05" data-def="2"></div></div>
-        <div class="field" data-key="stab_level" data-show="stab!off&stab!tfix_ai&ai_model!field"><label>Strength</label>
+        <div class="field" data-key="stab_level" data-show="stab!off&stab!tfix_ai"><label>Strength</label>
           <div class="seg" data-bind="stab_level"><button data-v="light">Light</button><button data-v="normal">Normal</button><button data-v="strong">Strong</button></div></div>
         <div class="field" data-key="shimmer"><label title="Thin lines that shimmer in slow camera pans (the picture moves a fraction of a pixel a frame) are averaged along the move with the 3 frames before and after, only where the frames agree, so walking people are not ghosted. Pans + zooms also steadies outlines in slow zooms.">Pan shimmer</label>
           <div class="seg" data-bind="shimmer"><button data-v="off">Off</button><button data-v="pan">Pans</button><button data-v="zoom">Pans + zooms</button></div></div>
@@ -295,8 +283,7 @@
           <div class="seg" data-bind="credit_text"><button data-v="off">Off</button><button data-v="on">Steady</button></div></div>
         <div class="field" data-key="credit_rolls"><label title="A scrolling credit roll is rebuilt from one clean strip: every frame of the roll is lined up and averaged, then drawn back on an even path. Letter flicker about 4x lower, sharpness kept. Set the Timeline IN and OUT around the roll and press + Roll. The strip is built at the export (a few minutes) or with Build now.">Credit rolls</label>
           <span class="rf-list" id="rollList"></span></div>
-        <div class="note" data-show="ai_model=field">Built into FieldNet: after it, motion-compensated averaging, fine-detail and still-area smoothing and a long still-area lock run automatically (real Courage disc: door and rug flicker 1.1 -> 0.1, rug lettering shimmer 0.65 -> 0.03), so no separate stabilizer is needed.</div>
-        <div id="stabNote" class="note" data-show="ai_model!field"></div>
+        <div id="stabNote" class="note"></div>
       </div>
 
       <div id="autoResult" class="note"></div>
@@ -573,7 +560,7 @@
   <button class="edge-tab edge-bottom" data-cmd="toggle-dock" title="Show the Timeline again">⌃ Timeline</button>
   <div class="statusbar">
     <span id="busyDot" class="busy-dot"></span>
-    <span id="statusText" class="status-text">Ready</span>
+    <span id="statusText" class="status-text">Starting the engine…</span>
     <div class="progress"><div id="progBar"></div></div>
     <span id="progText" class="prog-text mono"></span>
     <button id="btnStop" class="danger hidden">Stop</button>
@@ -581,30 +568,6 @@
     <button id="btnProblems" class="problems hidden" title="Something went wrong (see the Log). Click to make a report you can send."><i>⚠</i> <b>0</b> <span>problems</span> · Report</button>
     <button id="btnLog" class="link">Log</button>
   </div>
-</div>
-
-<!-- kept for older code paths (hidden): the old step list and the Analyze panel -->
-<div id="legacy" hidden>
-  <div class="steps" id="stepNav">
-    <button data-step="source"><span class="dot">1</span><span class="lbl">Source<small>disc, file, episodes</small></span></button>
-    <button data-step="adjust"><span class="dot">2</span><span class="lbl">Filtering<small>fix the source, crop &amp; size</small></span></button>
-    <button data-step="colour"><span class="dot">3</span><span class="lbl">Colour<small>levels, white balance</small></span></button>
-    <button data-step="script"><span class="dot">6</span><span class="lbl">Script<small>VapourSynth, edit &amp; save</small></span></button>
-    <button data-step="export"><span class="dot">7</span><span class="lbl">Export<small>encode the episodes</small></span></button>
-  </div>
-  <section class="panel hidden" data-panel="analyze" style="display:none">
-      <header class="panel-head"><h2>Analyze</h2><p>Runs every detector on <b id="anEpisode">episode 1</b> and sets the repairs in <i>Adjust</i>. Once per series is enough.</p></header>
-      <div class="group">
-        <p class="lead">Telecine / PAL type, dot crawl, rainbows, MPEG blocking, halos, colour shift and bleed.
-          Colour correction and crop are not touched: each has its own <b>Auto</b> button in its step.</p>
-        <div class="actions"><button id="btnAnalyze" class="primary big">Analyze</button></div>
-      </div>
-      <div id="anResults" class="group hidden">
-        <div class="group-head"><h3>Results</h3><span class="hint">measured → setting</span></div>
-        <div id="anList" class="results"></div>
-      </div>
-      <div class="panel-foot"><button data-goto="source">← Source</button><button class="primary" data-goto="adjust">Next: Adjust →</button></div>
-    </section>
 </div>
 
 <!-- ============ settings dialog ============ -->
@@ -728,8 +691,6 @@
         <div class="seg" data-bind="backend"><button data-v="pytorch">PyTorch</button><button data-v="tensorrt">TensorRT</button><button data-v="directml" title="ONNX Runtime + DirectML: AMD, Intel or NVIDIA (any DirectX 12 GPU)">DirectML</button></div></div>
       <div class="field hidden" id="dmlField"><label title="The GPU DirectML runs the models on">DirectML GPU</label>
         <select id="dmlDevice"></select></div>
-      <div class="field"><label title="AI halo removal and AI colour bleed fix: RepairNet does both in one pass (about twice as fast, keeps ink lines and small whites); off = the separate HaloNet and ChromaNet">Halo and bleed cleaner</label>
-        <div class="seg" data-bind="repairnet"><button data-v="on">RepairNet (one pass)</button><button data-v="off">HaloNet + ChromaNet</button></div></div>
       <div id="backendNote" class="note"></div>
       <div id="envInfo" class="env"></div>
     </div>

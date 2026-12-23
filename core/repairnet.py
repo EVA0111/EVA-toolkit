@@ -24,7 +24,10 @@ import paths  # noqa: E402
 
 core = vs.core
 MODEL = paths.model("repairnet.pt")
-_NET = None
+# "detail" = v3; "smooth" = v1, the RepairNet of the releases up to v0.46: it was trained on compressed pictures too, so it also smooths MPEG
+# blocks and mosquito noise (and with them some grain and fine detail). The user picks one in the Halos / Colour alignment step
+MODELS = {"detail": MODEL, "smooth": paths.model("repairnet_v1.pt")}
+_NETS = {}
 _LOCK = threading.Lock()
 # All GPU work on ONE thread: PyTorch makes a cuDNN handle per thread on its first GPU call (0.3-1.3 s each), and
 # VapourSynth hands frames to up to 24 threads - the warm-up alone made the first ~30 frames run at 2.6 fps.
@@ -39,8 +42,8 @@ def _gpu():
     return _GPU
 
 
-def available():
-    if not os.path.isfile(MODEL) or not (paths.PACKAGED or os.path.isfile(os.path.join(paths.MODELS, "repairnet_core.py"))):
+def available(model="detail"):
+    if not os.path.isfile(MODELS[model]) or not (paths.PACKAGED or os.path.isfile(os.path.join(paths.MODELS, "repairnet_core.py"))):
         return False
     try:
         import torch  # noqa: F401
@@ -49,30 +52,29 @@ def available():
         return False
 
 
-def _net():
-    global _NET
-    if _NET is None:
+def _net(model="detail"):
+    if model not in _NETS:
         import torch
         if paths.MODELS not in sys.path:
             sys.path.insert(0, paths.MODELS)
         from repairnet_core import RepairNet, RepairNet3
         dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        sd = torch.load(MODEL, map_location="cpu", weights_only=True)
+        sd = torch.load(MODELS[model], map_location="cpu", weights_only=True)
         net = RepairNet3() if sd["inp.weight"].shape[1] == 14 else RepairNet()
         net.load_state_dict(sd)
         net = net.to(dev).eval()
         if dev.type == "cuda":
             net = net.half()
-        _NET = (net, dev)
-    return _NET
+        _NETS[model] = (net, dev)
+    return _NETS[model]
 
 
-def _full_colour():
+def _full_colour(model="detail"):
     """True for v3 weights (RepairNet3: colour folded 2x2 into 8 input channels instead of 2 planes at half size)"""
-    return hasattr(_net()[0], "full_colour")
+    return hasattr(_net(model)[0], "full_colour")
 
 
-def repairnet(clip, halo=1.0, bleed=1.0):
+def repairnet(clip, halo=1.0, bleed=1.0, model="detail"):
     import torch
     import halonet
     halo, bleed = float(max(0.0, min(1.0, halo))), float(max(0.0, min(1.0, bleed)))
@@ -81,7 +83,7 @@ def repairnet(clip, halo=1.0, bleed=1.0):
     Hp, Wp = -(-H // 16) * 16, -(-W // 16) * 16                  # the U-Net needs multiples of 16
     yf = core.std.ShufflePlanes(c, 0, vs.GRAY)
     uf, vf = core.std.ShufflePlanes(c, 1, vs.GRAY), core.std.ShufflePlanes(c, 2, vs.GRAY)
-    k = 1 if _full_colour() else 2                               # v3: colour at full resolution; v1: at the DVD's own 4:2:0
+    k = 1 if _full_colour(model) else 2                               # v3: colour at full resolution; v1: at the DVD's own 4:2:0
     if k == 2:                                                   # (training averaged 2x2)
         uf, vf = (core.resize.Bilinear(p, W // 2, H // 2) for p in (uf, vf))
     cache, clock, busy = OrderedDict(), threading.Lock(), {}
@@ -105,8 +107,8 @@ def repairnet(clip, halo=1.0, bleed=1.0):
             ay, au, av = (np.asarray(fr[0]).astype(np.int32) for fr in (fy, fu, fv))
 
             def work():
-                net, dev = _net()
-                net_ = nnbackend.wrap("repairnet", net, MODEL)
+                net, dev = _net(model)
+                net_ = nnbackend.wrap("repairnet" if model == "detail" else "repairnet_v1", net, MODELS[model])
                 dt = torch.float16 if dev.type == "cuda" else torch.float32
                 g = lambda a: torch.from_numpy(a).to(dev).float() / 256
                 with torch.no_grad():

@@ -68,6 +68,8 @@ the release build. How to run it from source and build a release: [Building from
 
 * **TemporalFix AI and classic**: [vs_temporalfix](https://github.com/pifroggi/vs_temporalfix) by **pifroggi**. The stabilizer's two
   *TemporalFix* methods run its trained models and its classic filter. Please star and support the original.
+* **Film grain**: [GrainSynth](https://github.com/bendelmusic/misc/releases/tag/filter) by **bendel**. The two grain
+  models in `models/grain` are bendel's work, included with bendel's permission.
 * **Upscale models** in `models/upscale` by [evana01](https://huggingface.co/evana01).
 * [VapourSynth](https://www.vapoursynth.com), [vs-jetpack](https://github.com/Jaded-Encoding-Thaumaturgy/vs-jetpack), ffmpeg,
   MKVToolNix, PyTorch, TensorRT, ONNX Runtime, and the authors of every plugin in `my_filters/plugins` (sources in `_sources.json`).
@@ -75,5 +77,5 @@ the release build. How to run it from source and build a release: [Building from
 ## Licence
 
 EVA toolkit is free software under the **MIT License** (see [LICENSE](LICENSE)). The release also contains other people's work, each
-under its own licence: the VapourSynth plugins in `my_filters/plugins`, NeuFlow v2 (`models/neuflow/LICENSE`), and evana01's upscale
+under its own licence: the VapourSynth plugins in `my_filters/plugins`, bendel's grain models (`models/grain`, with permission), and evana01's upscale
 models (`models/upscale/README.txt`: CC BY-NC / CC BY-NC-ND, **non-commercial**).

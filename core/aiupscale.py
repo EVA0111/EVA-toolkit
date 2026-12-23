@@ -10,12 +10,10 @@ pixels, as VapourKit does); size-free models run at the picture's size.
 Models are applied one after another (a 1x clean-up model, then a 2x upscaler, ...). Strength < 1 blends
 the model's result with a plain Spline36 resize of its input.
 """
-import hashlib
 import json
 import os
 import sys
 import threading
-import time
 
 import numpy as np
 import vapoursynth as vs
@@ -714,7 +712,6 @@ def tile_starts(n, t, ov=OVERLAP):
 def _tiled(fn, x, tw, th):
     """fn on overlapping tw x th tiles of x, put back together without seams (a picture smaller than a tile is mirrored up to it)"""
     import torch
-    F = torch.nn.functional
     H, W = x.shape[-2:]
     x0 = x
     if H < th or W < tw:

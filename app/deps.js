@@ -288,11 +288,11 @@ function pipEnv(L) {
 async function installPackages(L, id, reqFile, stamp, ui, signal) {
   ui.status(id, "downloading");
   // pip prints "Collecting x", "Downloading x (2.9 GB)" and, with --progress-bar raw, "Progress <done> of <total>"
-  let cur = "", done = 0, files = 0;
+  let cur = "";
   const onLine = (l) => {
     let m;
     if ((m = l.match(/^Progress (\d+) of (\d+)/))) { ui.progress(id, Number(m[1]), Number(m[2]), cur); return; }
-    if ((m = l.match(/^\s*Downloading (\S+)/))) { cur = m[1].split("/").pop(); files++; ui.log(id, l.trim()); return; }
+    if ((m = l.match(/^\s*Downloading (\S+)/))) { cur = m[1].split("/").pop(); ui.log(id, l.trim()); return; }
     if ((m = l.match(/^Installing collected packages/))) { ui.status(id, "installing"); ui.progress(id, 0, 0, "unpacking into runtime\\python"); }
     if (/^(Collecting|Building|Preparing|Successfully|ERROR|WARNING)/.test(l.trim())) ui.log(id, l.trim());
   };

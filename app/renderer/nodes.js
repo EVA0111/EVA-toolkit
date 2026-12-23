@@ -27,7 +27,7 @@ function nodeSub(g, f) {                             // the line under the name:
     return [["AI model", c.scale > 1 ? `Upscale ${c.scale}×` : c.scale === 1 ? "Restore" : "", ...add].filter(Boolean).join(" · ")];
   }
   const line = () => { const ls = String((f.p.args && f.p.args.code) || f.p.code || "").split("\n").map((x) => x.trim()).filter((x) => x && !x.startsWith("#")); return (ls[ls.length - 1] || "").slice(0, 90); };
-  const what = f.type === "code" ? (f.doc ? f.doc.split("\n")[0] : line()) : f.eva ? (f.doc || "").replace(/^[^:]*:\s*/, "").split(/\.\s|\.$/)[0] : f.p.call;
+  const what = f.type === "code" ? (f.doc ? f.doc.split("\n")[0] : line()) : f.eva ? (f.doc || "").replace(/^[^:]*:\s+/, "").split(/\.\s|\.$/)[0] : f.p.call;
   return [[NODE_KIND[nodeKind(f)][0], ...add, what].filter(Boolean).join(" · ")];
 }
 

@@ -21,10 +21,10 @@ Arguments with no VapourSynth meaning (lsb, lsbd, n16, n16d, FftThreads, EdiThre
 """
 import warnings
 
-from vstools import core, vs
+from vstools import core
 
 from vsdeinterlace import QTempGaussMC
-from vsdenoise import MVToolsPreset, MVTools, refine_blksize
+from vsdenoise import MVToolsPreset
 from vsaa import NNEDI3
 from vskernels import Bobber
 
@@ -108,7 +108,7 @@ def STGMC(clip, Preset="Slower", TR0=None, TR1=None, TR2=None, Rep0=None, Rep1=N
         return val if val is not None else _T[name][p]
 
     if STGMC2Def:
-        FastMA = xflateMaTo = True
+        FastMA = True
         if EdiMode is None:
             EdiMode = "BWDIF+NNEDI3"          # BWDIF+EEDI3 in the original; no eedi3 plugin is bundled with this app
     for name, on in (("PhosphorSoft", PhosphorSoft), ("MEus", MEus), ("RefineMotionAll", RefineMotionAll)):
@@ -123,7 +123,6 @@ def STGMC(clip, Preset="Slower", TR0=None, TR1=None, TR2=None, Rep0=None, Rep1=N
 
     big = _BIGBLK[p]
     blk = BlockSize * 2 if big and BlockSize <= 16 else BlockSize
-    ovl = Overlap if Overlap is not None else (blk // 2 if p < 7 else blk // 4)
     search = pick("Search", Search)
     sparam = pick("SearchParam", SearchParam)
     if ESearchP and search in (4, 5) and SearchParam is None:

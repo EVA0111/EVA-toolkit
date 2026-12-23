@@ -1,16 +1,15 @@
-"""EVA toolbox: the library of the Chain step, and how it is kept up to date / extended.
+"""EVA toolbox: the filter library's own data.
 
   catalog.json   curation of the plugin and vs-jetpack functions (hide with a reason, defaults, required settings,
                  input-format adapters, notes) - plain JSON, edit freely
   shims.py       runtime fixes for bugs in installed filter packages (applied before toolbox blocks run)
-  recipes/*.py   your own blocks (BLOCK + run(clip, p, job)); "Save as block" on a Custom code block writes one
-Updating = upgrading the pip packages the filters come from (vsjetpack, vapoursynth-*, vs-*) with the app's own Python,
-then the compatibility scan (blocks_scan.py) - see packages(), update_command(), install_command()."""
+  recipes/*.py   blocks written in Python (BLOCK + run(clip, p, job)); _template.py shows how
+  names.json     the groups and plain names the library shows
+After a filter package is updated (vsjetpack, vapoursynth-*, vs-*) run the compatibility scan: blocks_scan.py."""
 import importlib.util
 import json
 import os
 import re
-import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CATALOG = os.path.join(HERE, "catalog.json")
@@ -52,66 +51,6 @@ def recipes():
         except Exception as e:                           # noqa: BLE001
             out[stem] = f"{type(e).__name__}: {e}"
     return out
-
-
-def safe_stem(name):
-    s = re.sub(r"[^a-z0-9_]+", "_", (name or "").strip().lower()).strip("_")
-    return s[:48] or "my_block"
-
-
-def save_recipe(name, code, desc=""):
-    """a Custom code block as a toolbox block: recipes/<name>.py (fixed code, no settings). Returns the file name."""
-    os.makedirs(RECIPES, exist_ok=True)
-    stem = safe_stem(name)
-    path = os.path.join(RECIPES, stem + ".py")
-    k = 2
-    while os.path.exists(path):
-        path = os.path.join(RECIPES, f"{stem}_{k}.py"); k += 1
-    body = "\n".join("    " + l if l.strip() else "" for l in (code or "clip = clip").splitlines())
-    text = (f'"""EVA toolbox recipe saved from a Custom code block. Edit freely (see _template.py for settings)."""\n'
-            "import vapoursynth as vs\n\ncore = vs.core\n\n"
-            f"BLOCK = {{\"name\": {json.dumps(name or stem)}, \"cat\": \"My blocks\", \"desc\": {json.dumps(desc or 'Saved from a Custom code block.')}, \"params\": []}}\n\n\n"
-            "def run(clip, p, job):\n"
-            "    import vsgraph as dr                                  # the app's stages, as in Custom code\n"
-            "    ns = {}\n"
-            "    for m in (\"vstools\", \"vsdenoise\", \"vsaa\", \"vsdehalo\", \"vsdeinterlace\", \"vsscale\", \"vsmasktools\", \"vsrgtools\",\n"
-            "              \"vsdeband\", \"vskernels\", \"vsexprtools\"):\n"
-            "        try:\n"
-            "            ns[m] = __import__(m)\n"
-            "        except Exception:                                 # noqa: BLE001\n"
-            "            pass\n"
-            "    globals().update(ns)\n"
-            f"{body}\n"
-            "    return clip\n")
-    compile(text, path, "exec")                          # refuse code that does not even parse
-    open(path, "w", encoding="utf-8").write(text)
-    return os.path.basename(path)
-
-
-# ---------------------------------------------------------------- updates
-def packages():
-    """the pip packages the filters come from: [(name, version)]"""
-    from importlib.metadata import distributions
-    out = {}
-    for d in distributions():
-        n = (d.metadata.get("Name") or "").strip()
-        ln = n.lower()
-        if ln.startswith(("vapoursynth-", "vs-", "vs_")) or ln in ("vsjetpack", "vapoursynth", "dfttest2", "vsjetengine", "jetpytools"):
-            out[n] = d.version
-    return sorted(out.items(), key=lambda x: x[0].lower())
-
-
-def update_command():
-    """upgrade every filter package (VapourSynth itself is left as it is: the app is tested with this version)"""
-    names = [n for n, _ in packages() if n.lower() != "vapoursynth"]
-    return [sys.executable, "-m", "pip", "install", "--upgrade", "--upgrade-strategy", "only-if-needed", *names]
-
-
-def install_command(name):
-    n = (name or "").strip()
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._\-\[\]=<>~!]*", n):
-        raise ValueError(f"not a package name: {name!r}")
-    return [sys.executable, "-m", "pip", "install", "--upgrade", n]
 
 
 # ---------------------------------------------------------------- groups and plain names (names.json)

@@ -311,7 +311,6 @@ class TRTNet:
         return os.path.join(ENGINE_DIR, f"{self.name}_{self.tag}_{shp}_trt{trt.__version__}_{gpu}.engine")
 
     def _build(self, args, path):
-        import tensorrt as trt
         import torch
         os.makedirs(ENGINE_DIR, exist_ok=True)
         onnx_path = path[:-7] + ".onnx"

@@ -13,7 +13,6 @@ What it does, the way chaiNNer-C's builder does (read from its source, written h
   * Stop (the progress monitor) raises BuildCancelled: never a failed build, never a retry with another precision.
 A parse failure is BuildFailed.structural: the file is the problem, not the precision, so nobody retries it.
 """
-import hashlib
 import os
 import re
 import sys
@@ -171,11 +170,3 @@ def build(onnx_path, *, label, profile=None, input_name=None, workspace_mb=0, op
 
 build.last_seconds = 0.0
 
-
-def model_key(path):
-    """a short stable name of a model file for its timing cache (content, not the name: a renamed copy shares it)"""
-    h = hashlib.sha1()
-    with open(path, "rb") as f:
-        for chunk in iter(lambda: f.read(1 << 20), b""):
-            h.update(chunk)
-    return h.hexdigest()[:12]

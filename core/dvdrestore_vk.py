@@ -6,10 +6,10 @@ same as in EVA toolkit; it comes back at 16-bit (VapourKit's working depth), 4:4
 
     import sys; sys.path.insert(0, r"D:\\projects\\DVDRestore")
     import dvdrestore_vk as dr
-    clip = dr.ai_cleanup(clip, model="uni", mpeg=1.0)
+    clip = dr.ai_cleanup(clip, model="precise")
 
 Order (as in EVA toolkit): Composite decode (optional, on the telecined frames) -> Inverse telecine -> AI cleanup / classic crawl filter -> MPEG repair -> Halos -> Colour
-alignment -> Clean white/black -> Temporal stabilizer -> Still lock. The temporal stages (UniNet, StableNet, stabilizer,
+alignment -> Clean white/black -> Temporal stabilizer -> Still lock. The temporal stages (stabilizer,
 still lock) remember earlier frames: judge them while playing forward, not by jumping around."""
 import os
 import sys
@@ -91,12 +91,12 @@ def ivtc(clip, order="tff", comb="nnedi3", repair="ai", blend="off", raw=False, 
     return run(clip, "ivtc", mode="cfr", order=order, comb=comb, ivtc_repair=repair, blend=blend, raw=raw, **kw)
 
 
-def ai_cleanup(clip, model="uni", crawl=1.0, rainbow=1.0, mpeg=1.0, halo=1.0, bleed=1.0, grain=0.0, stain_fill=False, **kw):
-    """Composite artifacts: dot crawl + rainbows (UniNet also MPEG, halos and colour bleed). model: uni / stable /
-    temporal / precise. UniNet dials 0..1 (1 = remove fully); other models take crawl/rainbow as off/light/normal/strong"""
-    if model == "uni":
-        return run(clip, "cleanup", model="uni", uni_crawl=float(crawl), uni_rainbow=float(rainbow), uni_mpeg=float(mpeg),
-                   uni_halo=float(halo), uni_chroma=float(bleed), uni_grain=float(grain), rainbow_fill=bool(stain_fill), **kw)
+def ai_cleanup(clip, model="precise", crawl="normal", rainbow="normal", stain_fill=False, **kw):
+    """Composite artifacts: dot crawl + rainbows. model: precise (one frame at a time) / temporal (5 frames).
+    crawl / rainbow: off / light / normal / strong"""
+    import vsgraph
+    dials = {"mpeg", "halo", "bleed", "grain"} & set(kw)      # the dials of UniNet, which was the model of such a call
+    vsgraph.cleaner_model({"ai_model": "uni" if dials else model})
     lv = lambda x: x if isinstance(x, str) else ("off" if x <= 0 else "light" if x < 0.5 else "normal" if x < 0.9 else "strong")
     return run(clip, "cleanup", model=model, crawl=lv(crawl), rainbow=lv(rainbow), rainbow_fill=bool(stain_fill), **kw)
 

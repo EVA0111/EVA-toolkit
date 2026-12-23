@@ -31,6 +31,18 @@ def tool(*parts):
     return os.path.join(RUNTIME, *parts)
 
 
+def hard_exit(code=0):
+    """End this process now. On Windows os._exit still runs the clean-up code of every loaded DLL, and with the GPU libraries that can
+    lock up: a finished process stayed behind with one thread, no CPU use and 4.4 GB of memory (2026-12-23). TerminateProcess skips it."""
+    if os.name == "nt":
+        import ctypes
+        k = ctypes.WinDLL("kernel32")
+        k.GetCurrentProcess.restype = ctypes.c_void_p
+        k.TerminateProcess.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+        k.TerminateProcess(k.GetCurrentProcess(), int(code))
+    os._exit(int(code))
+
+
 # libraries some plugins need (FFTW, Visual C++ runtime): on PATH for this process too (the app's engine gets the same from main.js)
 # Both ways, always: Python and VapourSynth do not look at PATH for the libraries of a .pyd / plugin, only at registered folders (vspipe.exe has
 # its own folder, so python.exe's - where the msvc-runtime package puts the Visual C++ runtime - is registered too)

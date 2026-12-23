@@ -38,5 +38,4 @@ contextBridge.exposeInMainWorld("api", {
   updateCheck: () => ipcRenderer.invoke("update-check"),
   updateRun: () => ipcRenderer.invoke("update-run"),
   openRelease: () => ipcRenderer.invoke("open-release"),
-  onUpdate: (cb) => ipcRenderer.on("update-event", (_e, msg) => cb(msg)),
 });

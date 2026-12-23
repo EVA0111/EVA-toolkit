@@ -21,7 +21,7 @@ BLOCK = {
 
 
 def run(clip, p, job):
-    from vsdenoise import DFTTest
-    clip = DFTTest().denoise(clip, float(p["sigma"]), tr=1)
+    from vsdenoise import mc_degrain
+    clip = mc_degrain(clip, tr=1, thsad=int(float(p["sigma"]) * 60))
     import vsgraph
     return vsgraph.sharpen(clip, dict(job, sharp={"luma": float(p["sharp"]), "chroma": 0.0, "mode": "faithful", "radius": "fine"}))

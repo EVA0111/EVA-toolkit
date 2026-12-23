@@ -143,7 +143,6 @@ async function analyzeAll() {
       if (!kind) await telAnalyze(true);
       else if (kind === "crop") await autoCrop();
       else await autoGroup(kind, quiet);
-      if (kind === "composite" && (S.ai_model === "field" || S.ai_model === "uni")) { await autoGroup("block", quiet); await autoGroup("ghost", quiet); i += 2; }
     }
     bar.firstElementChild.style.width = "100%";
     status("Analyzed: every step is set from what was found - check the picture (Compare) and change what does not look right.", "ok");
@@ -157,7 +156,7 @@ async function analyzeAll() {
 // which script lines belong to which step (the script window lights them up when you click a panel)
 const CHAIN_LINES = {                                  // which script lines belong to which block
   source: /dr\.source\(/, telecine: /ivtc_|ntsc_bob|pal_process|deblend|anti_alias|vs_filters\(clip, job, "(ivtc|after_ivtc)"\)/,
-  composite: /xtalk|composite|cleanup|stablenet|uninet|ai_clean|vs_filters\(clip, job, "after_composite"\)/, compression: /deblock/,
+  composite: /xtalk|composite|cleanup|ai_clean|vs_filters\(clip, job, "after_composite"\)/, compression: /deblock/,
   halos: /halo|ghost/, colour: /colour_fix|chroma_fix|repair_colour|neutral/, crop: /dr\.crop\(/, stab: /stabil|still_lock/,
   size: /resize_output|upscale|dr\.size/, sharpen: /sharpen|line_dark/, output: /set_output|output_format/,
 };

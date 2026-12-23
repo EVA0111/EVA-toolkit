@@ -87,13 +87,18 @@ function startBackend() {
     }
   });
   const me = py;
-  py.on("exit", (code, signal) => {
-    logf(`ENGINE EXITED code=${code} signal=${signal} (pending requests: ${[...pending.values()].map((p) => p.method).join(", ") || "none"})`);
+  const gone = (what, code) => {
+    logf(`ENGINE ${what} (pending requests: ${[...pending.values()].map((p) => p.method).join(", ") || "none"})`);
     if (py !== me || restarting) return;                         // an engine that was replaced (restart): nothing to report
     for (const { resolve } of pending.values()) resolve({ error: "backend stopped" });
     pending.clear();
-    if (win) win.webContents.send("backend-event", { event: "exit", code });
-  });
+    if (win && !win.isDestroyed()) win.webContents.send("backend-event", { event: "exit", code });
+  };
+  py.on("exit", (code, signal) => gone(`EXITED code=${code} signal=${signal}`, code));
+  // without these two, Electron shows its own "JavaScript error in the main process" box: Python could not be started; a request was
+  // written to an engine that had just ended (its "exit" comes a moment later)
+  py.on("error", (e) => { if (py === me && me.pid === undefined) gone(`NOT STARTED: ${e.message}`, -1); });
+  py.stdin.on("error", () => { /* "exit" reports it */ });
 }
 
 // ---- problems / reports: what the window tells the log, a screenshot, the system, the logs folder, restarting the engine
@@ -119,8 +124,13 @@ ipcMain.handle("restart-engine", async () => {
   logf("--- restart the engine (asked)");
   const old = py;
   restarting = true;
-  try { if (old && old.exitCode === null) old.kill(); } catch { /* gone */ }
-  await new Promise((r) => setTimeout(r, 700));
+  if (old && old.exitCode === null && old.pid) {
+    // asked nicely first (it ends its encode and leaves); an engine that hangs is ended together with the programs it started
+    try { old.stdin.end(); } catch { /* gone */ }
+    for (let i = 0; i < 15 && old.exitCode === null; i++) await new Promise((r) => setTimeout(r, 100));
+    if (old.exitCode === null) await new Promise((r) => execFile("taskkill", ["/pid", String(old.pid), "/t", "/f"], { windowsHide: true }, () => r()));
+    await new Promise((r) => setTimeout(r, 200));
+  }
   for (const { resolve } of pending.values()) resolve({ error: "backend restarted" });
   pending.clear();
   startBackend();

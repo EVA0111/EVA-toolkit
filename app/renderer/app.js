@@ -8,11 +8,10 @@ const $$ = (sel, root) => (root ? [...root.querySelectorAll(sel)] : [...document
 
 const S = {
   opts: null, info: null, episodes: [], detected: [], checked: new Set(), current: 0,
-  step: "source", analyzed: false, auto: {}, disc: null, titles: [], titleSel: 0, queue: {},
+  step: "source", auto: {}, disc: null, titles: [], titleSel: 0, queue: {},
   scan: null, mode: "vfr", order: "tff", pal_mode: "auto", adv: {}, comb: "nnedi3", ai_model: "precise", stab: "off", stab_level: "normal", stab_pos: "default", repair_order: [], removed_steps: [],
-  uni_crawl: 1, uni_rainbow: 1, uni_mpeg: 1, uni_halo: 1, uni_chroma: 1, uni_grain: 0, uni_detail: 1,
   crawl: "off", rainbow: "off", composite: "off",
-  ghost: "off", ghost_strength: 1, ghost_taps: [], halo_rx: 0, halo_method: "ai", deblock: "off",
+  ghost: "off", ghost_strength: 1, ghost_taps: [], halo_rx: 0, halo_method: "ai", deblock: "off", deblock_model: "detail",
   // a new source starts with every repair off and no AI model running, so nothing is built until you ask for it: combed frames are
   // repaired without AI ("masked"), the colour fix is off. Auto / Analyze switch on what the disc needs, the AI repairs included
   ivtc_repair: "masked", chroma_unmix: "off", deblend: "off", aa: "off", rainbow_fill: false,
@@ -23,8 +22,8 @@ const S = {
            vibrance: 0, hue: 0, lift: [0, 0, 0], gamma_w: [0, 0, 0], gain_w: [0, 0, 0], curves: {}, luts: [] },
   layers: [], layerSel: -1, src: null,   // adjustment layers [{name, track, start, end (source frames), on, opacity, grade}]
   tracks: 3, trackOff: {},              // layer tracks L1 (bottom) .. Ln; trackOff[n] = hidden (eye)
-  stage_order: ["colour", "size"], vfrAuto: null,
-  levels: null, srcDir: "", autoStrength: 1, colourRef: [],
+  vfrAuto: null,
+  levels: null, autoStrength: 1, colourRef: [],
   autoUse: { levels: true, tone: true, white: true, black: true, fade: true, shadow: true, hue: true, gamut: true },
   aspect: "auto", aspect_custom: "", custom_w: 960, custom_h: 720, custom_lock: true,
   size: "keep", kernel: "spline36", kernel_b: 0.33, kernel_c: 0.33, tfix_strength: 2.0, encoder: "x264", crf: 16, out_dir: "", name: "Episode_{n:02d}",
@@ -38,23 +37,21 @@ const S = {
   vs_filters_pos: "repairs",            // where they run: source | ivtc (instead of the app's) | after_ivtc | repairs | end
   vs_groups: [],                        // Repair -> VapourSynth filter groups (draggable, duplicable): see renderVsGroups
   splits: [], cuts: [],
-  chain: null, chainView: null,                  // Repair Chain mode: the blocks in their order (null = Guided); the block "View" shows                          // Timeline: edit points and parts cut out (source frames)
   ranges: [], range_only: {}, rangeSel: null,   // frame ranges of Repair steps (vsgraph.splice_src); rangeSel = the one edited
   upscale: { models: [] },              // [{path, name, info, strength, on, engine: {...}}]
   script: null, scriptGen: "",          // script = the user's edited text (null = follow the settings)
 };
 // Preferences: kept between sessions and for every DVD. Picture settings (PICTURE below) are not: they belong to
 // one episode of one source and start from the defaults for every new DVD.
-const SAVED = ["auto_update", "upd_later", "temp_dir", "stage_order", "backend", "dml_device", "dml_auto", "repairnet", "ai_model", "ai_dirs", "ai_files", "ai_hidden", "ai_groups", "encoder", "crf", "name", "adv",
+const SAVED = ["auto_update", "upd_later", "temp_dir", "backend", "dml_device", "dml_auto", "repairnet", "deblock_model", "ai_model", "ai_dirs", "ai_files", "ai_hidden", "ai_groups", "encoder", "crf", "name", "adv",
                "enc_rate", "enc_bitrate", "enc_preset", "enc_tune", "enc_depth", "enc_chroma", "enc_keyint", "enc_extra", "audio_codec", "audio_bitrate"];
 // Picture settings: Repair, Colour (with its adjustment layers), Crop & size, and what Auto measured.
 // Every episode has its own (S.epSet[k]); a new episode starts from the defaults.
 const PICTURE = ["ranges", "range_only", "scan", "mode", "order", "pal_mode", "comb", "ivtc_repair", "chroma_unmix", "aa", "deblend", "crawl", "rainbow", "composite", "rainbow_fill",
                  "deblock", "ghost", "ghost_strength", "ghost_taps", "halo_rx", "halo_method", "sx", "sy", "bleed", "warp", "neutral", "chroma_steady", "shimmer", "grain_clean", "credit_text", "replace_frames", "credit_rolls", "field_align", "dropout_fix", "comb_small", "overlay_ranges",
                  "stab", "stab_level", "stab_pos", "repair_order", "removed_steps", "tfix_strength", "crop", "aspect", "aspect_custom", "size", "custom_w", "custom_h", "custom_lock",
-                 "uni_crawl", "uni_rainbow", "uni_mpeg", "uni_halo", "uni_chroma", "uni_grain", "uni_detail",
                  "kernel", "kernel_b", "kernel_c", "sharp", "upscale", "gradeAll", "layers", "tracks", "trackOff", "auto", "levels", "autoStrength", "autoUse", "colourRef",
-                 "vs_filters", "vs_filters_pos", "vs_groups", "splits", "cuts", "chain"];
+                 "vs_filters", "vs_filters_pos", "vs_groups", "splits", "cuts"];
 const GRADE0 = { black: 16, white: 235, shadows: 0, gamma: 1, contrast: 1, sat: 1, dark_sat: 0, temp: 0, tint: 0, gamut: "off",
                  vibrance: 0, hue: 0, lift: [0, 0, 0], gamma_w: [0, 0, 0], gain_w: [0, 0, 0], curves: {}, luts: [] };
 // S.grade = the grade being edited: the selected adjustment layer's, or the base grade (S.gradeAll).
@@ -172,13 +169,16 @@ async function rpc(method, params) {
 }
 
 // state sent to the backend
+function darName(d) {                               // the picture's shape as people know it: 4:3, 16:9, else 2.40:1
+  return Math.abs(d - 4 / 3) < 0.02 ? "4:3" : Math.abs(d - 16 / 9) < 0.02 ? "16:9" : `${d.toFixed(2)}:1`;
+}
+
 function backendState(selected) {
   return {
     info: S.info && S.info.frame_ms ? { ...S.info, frame_ms: null } : S.info, episodes: S.episodes, selected,
     scan: S.scan || null, mode: S.mode, order: S.order, pal_mode: S.pal_mode, adv: S.adv, comb: S.comb, ai_model: S.ai_model, stab: S.stab, stab_level: S.stab_level, stab_pos: S.stab_pos || "default", repair_order: repairOrder(), removed_steps: S.removed_steps || [], tfix_strength: S.tfix_strength,
-    uni_crawl: S.uni_crawl, uni_rainbow: S.uni_rainbow, uni_mpeg: S.uni_mpeg, uni_halo: S.uni_halo, uni_chroma: S.uni_chroma, uni_grain: S.uni_grain, uni_detail: S.uni_detail,
     crawl: S.crawl, rainbow: S.rainbow, composite: S.composite,
-    ghost: S.ghost, ghost_strength: S.ghost_strength, ghost_taps: S.ghost_taps, halo_rx: S.halo_rx, halo_method: S.halo_method, deblock: S.deblock,
+    ghost: S.ghost, ghost_strength: S.ghost_strength, ghost_taps: S.ghost_taps, halo_rx: S.halo_rx, halo_method: S.halo_method, deblock: S.deblock, deblock_model: S.deblock_model,
     ivtc_repair: S.ivtc_repair, chroma_unmix: S.chroma_unmix, deblend: S.deblend, aa: S.aa, rainbow_fill: S.rainbow_fill,
     ranges: S.ranges || [], range_only: S.range_only || {},
     sx: S.sx, sy: S.sy, bleed: S.bleed, warp: S.warp, neutral: S.neutral,
@@ -193,8 +193,7 @@ function backendState(selected) {
     aspect: S.aspect, aspect_custom: S.aspect_custom,
     custom_w: S.custom_w, custom_h: S.custom_h, custom_lock: S.custom_lock,
     out_dir: S.out_dir, name: S.name, temp_dir: S.temp_dir || "", backend: S.backend, dml_device: S.dml_device ?? "", repairnet: S.repairnet, sharp: S.sharp, upscale: S.upscale,
-    // Chain mode is the Guided settings laid out as a chain: the earlier separate block chain is never sent any more
-    script: S.script, cuts: S.cuts || [], chain: null, chain_view: null,
+    script: S.script, cuts: S.cuts || [],
     script_line: S.script ? S.scriptLine || null : null,
   };
 }
@@ -366,57 +365,6 @@ function applyWorkflow(wf, from) {
   status(`Workflow "${wf.name || r.path}" applied`, "ok");
 }
 
-// ---- Colour step panel under the preview (as Resolve's Colour page): Primaries = wheels + light + colour side by
-// side; Curves / Layers / LUTs / More on their own page; the scopes always on the right
-function initGradeTabs() {
-  if (!$("gradeTabs")) return;                        // the Colour controls are in the Inspector now (workspace)
-  const nav = $("gradeTabs"), pages = [...document.querySelectorAll("#gradeDock .gd-page")];
-  const names = { primaries: "Primaries", curves: "Curves", layers: "Layers", luts: "LUTs", more: "More" };
-  const tips = { primaries: "Colour wheels, light, colour, hue / shadow colour and curves", layers: "Adjustment layers: grades for a part of the video",
-                 luts: "LUTs (.cube)" };
-  let cur = "primaries";
-  try { cur = localStorage.getItem("gradePage") || cur; } catch { /* no storage */ }
-  const show = (id) => {
-    for (const pg of pages) pg.classList.toggle("on", pg.dataset.page === id);
-    for (const b of nav.children) b.classList.toggle("on", b.dataset.v === id);
-    try { localStorage.setItem("gradePage", id); } catch { /* no storage */ }
-    setTimeout(() => { try { syncColourUi(); } catch { /* not ready */ } }, 0);
-  };
-  pages.forEach((pg, i) => {
-    const b = el("button"); b.dataset.v = pg.dataset.page; b.onclick = () => show(pg.dataset.page);
-    b.append(el("kbd", null, String(i + 1)), el("span", null, names[pg.dataset.page] || pg.dataset.page));
-    b.title = `${tips[pg.dataset.page] || ""} (key ${i + 1})`;
-    nav.appendChild(b);
-  });
-  window.addEventListener("keydown", (e) => {        // 1-5 switch the page while in Colour (not while typing)
-    if (S.step !== "colour" || e.ctrlKey || e.altKey || e.metaKey) return;
-    if (/INPUT|SELECT|TEXTAREA/.test(document.activeElement.tagName) && document.activeElement.type !== "range") return;
-    const k = parseInt(e.key, 10);
-    if (k >= 1 && k <= pages.length) { e.preventDefault(); show(pages[k - 1].dataset.page); }
-  });
-  show(pages.some((pg) => pg.dataset.page === cur) ? cur : "primaries");
-  // collapse: only this bar stays, the picture gets the height (remembered; key H in Colour)
-  const dock = $("gradeDock"), tog = el("button", "gd-collapse");
-  const setCollapsed = (on) => {
-    dock.classList.toggle("collapsed", on);
-    document.body.classList.toggle("grade-collapsed", on);     // Auto correction + Scopes stack in one column
-    tog.textContent = on ? "▴ Show panel" : "▾ Hide panel";
-    tog.title = (on ? "Show the grading controls" : "Hide the grading controls - a bigger picture") + " (H)";
-    try { localStorage.setItem("gradeCollapsed", on ? "1" : ""); } catch { /* no storage */ }
-    setTimeout(layoutImage, 0);
-  };
-  tog.onclick = () => setCollapsed(!dock.classList.contains("collapsed"));
-  nav.parentNode.appendChild(tog);
-  for (const b of nav.children) b.addEventListener("click", () => { if (dock.classList.contains("collapsed")) setCollapsed(false); });
-  let start = false;
-  try { start = localStorage.getItem("gradeCollapsed") === "1"; } catch { /* no storage */ }
-  setCollapsed(start);
-  window.addEventListener("keydown", (e) => {
-    if (S.step !== "colour" || e.ctrlKey || e.altKey || e.metaKey || (e.key !== "h" && e.key !== "H")) return;
-    if (/INPUT|SELECT|TEXTAREA/.test(document.activeElement.tagName) && document.activeElement.type !== "range") return;
-    e.preventDefault(); setCollapsed(!dock.classList.contains("collapsed"));
-  });
-}
 
 // ---------------------------------------------------------------- generic bound controls
 // data-bind="key" (or "crop.l") on a select, .seg, .stepper, checkbox or text input.
@@ -500,14 +448,12 @@ function showRule(rule) {
 }
 
 // state -> every control
-// RepairNet (Settings -> Neural models -> Halo and bleed cleaner): the AI halo removal and the AI bleed fix run as ONE
-// RepairNet pass. The Repair step says so, so it is clear which model does the work.
+// The model of the AI halo removal and the AI bleed fix: one choice (S.repairnet), shown in both steps. RepairNet does them in ONE pass;
+// the note under it says what the chosen model does.
 const RN_BLEED = { "ai|normal": "AI RepairNet (best)", "ai|strong": "AI RepairNet - strong (same as normal: one pass)",
                    "ai|light": "AI RepairNet - light (60 %)" };
 function repairNetLabels() {
   const rn = S.repairnet !== "off";
-  const hb = document.querySelector('[data-bind="halo_method"] button[data-v="ai"]');
-  if (hb) hb.textContent = rn ? "AI · RepairNet" : "AI";
   for (const o of document.querySelectorAll('select[data-bind="bleed"] option')) {
     if (!(o.value in RN_BLEED)) continue;
     if (!o.dataset.orig) o.dataset.orig = o.textContent;
@@ -515,13 +461,16 @@ function repairNetLabels() {
   }
   const haloAi = S.ghost === "auto" && S.halo_method === "ai";
   const bleedAi = String(S.bleed || "").startsWith("ai|");
-  const msg = haloAi && bleedAi
-    ? "Halos and the colour bleed fix run together in one RepairNet pass (switch: Settings → Neural models → Halo and bleed cleaner)."
-    : "Runs as RepairNet (switch: Settings → Neural models → Halo and bleed cleaner).";
-  $("rnNoteHalo").textContent = msg;
-  $("rnNoteColour").textContent = msg;
-  $("rnNoteHalo").classList.toggle("hidden", !(rn && haloAi));
-  $("rnNoteColour").classList.toggle("hidden", !(rn && bleedAi));
+  const msg = !rn ? "Two separate models: HaloNet for halos, ChromaNet for the bleed fix. Slower than RepairNet when both are on."
+    : S.repairnet === "smooth" ? "Also smooths MPEG blocks and mosquito noise, and some grain and fine detail with them. This is the RepairNet of the versions up to 0.46."
+      : "Keeps grain and fine detail. MPEG blocks are left to the Compression step.";
+  const both = haloAi && bleedAi && rn ? " Halos and the bleed fix run together in one pass." : "";
+  const rng = (S.ranges || []).find((x) => x.id === S.rangeSel);          // (the other settings shown are the range's own then)
+  const whole = rng && (rng.step === "halos" || rng.step === "colour") ? " The model counts for the whole episode, not only for this range." : "";
+  $("rnNoteHalo").textContent = msg + both + whole;
+  $("rnNoteColour").textContent = msg + both + whole;
+  $("rnNoteHalo").classList.toggle("hidden", !haloAi);
+  $("rnNoteColour").classList.toggle("hidden", !bleedAi);
 }
 
 // ---------------------------------------------------------------- Repair -> VapourSynth filter groups
@@ -621,9 +570,6 @@ function aiVariantInfo(m) {
   const ext = m.file.split(".").pop().toLowerCase(), st = m.file.match(/_static_(\d+)x(\d+)/i);
   const size = m.check ? m.check.fixed || null : st ? [+st[1], +st[2]] : null;           // (some names say height x width: the check knows)
   return { ...m, ext, size, dynamic: ext === "onnx" && !size };
-}
-function aiVariantLabel(v) {
-  return v.ext === "onnx" ? (v.size ? `ONNX ${v.size[0]}×${v.size[1]}` : v.dynamic ? "ONNX dynamic" : "ONNX") : v.ext === "engine" ? "ENGINE" : v.ext.toUpperCase();
 }
 function aiAuto(f, w, h) {                         // the file "Automatic" uses: the PyTorch weights (any picture size), else the ONNX that fits the video best
   const vs = (f.variants || []).some((v) => !(v.check && v.check.problem)) ? f.variants.filter((v) => !(v.check && v.check.problem)) : f.variants || [];
@@ -742,15 +688,6 @@ async function vsfNodeExport(f) {
   if (p) status("Exported: " + p, "ok");
 }
 
-// a filter in a group, as a card (VapourKit-style): number, drag handle, name, open / close, on / off, duplicate,
-// remove; open: its name, save to your filters / export / delete, what it does, then its code (or an app stage's settings)
-const VK_ICON = {
-  save: '<svg viewBox="0 0 16 16"><path d="M3 2h8l3 3v9H2V2zM5 2v4h6V2M5 14v-5h6v5" fill="none" stroke="currentColor" stroke-width="1.3"/></svg>',
-  export: '<svg viewBox="0 0 16 16"><path d="M8 2v8M4.5 6.5L8 10l3.5-3.5M2.5 12v2h11v-2" fill="none" stroke="currentColor" stroke-width="1.4"/></svg>',
-  trash: '<svg viewBox="0 0 16 16"><path d="M2.5 4h11M6 4V2.5h4V4M4 4l.7 9.5h6.6L12 4M6.8 6.5v5M9.2 6.5v5" fill="none" stroke="currentColor" stroke-width="1.3"/></svg>',
-  dup: '<svg viewBox="0 0 16 16"><rect x="5" y="5" width="9" height="9" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M11 3.5V2H2v9h1.5" fill="none" stroke="currentColor" stroke-width="1.3"/></svg>',
-  lib: '<svg viewBox="0 0 16 16"><path d="M2 3h12l-4.5 5.5V13l-3 1.5v-6z" fill="none" stroke="currentColor" stroke-width="1.3"/></svg>',
-};
 // ---- replace: the library opened on a chain item; "Use this instead" swaps it in place (position, on / off and group stay;
 // a model keeps its strength and colour fix, a filter starts with the new filter's own settings)
 function vsfReplace(g, i) {
@@ -996,11 +933,6 @@ function vsfCatInfo(key) {                        // [name, description] of a ca
   const c = (VSF_GROUPS || []).find((x) => x[0] === key);
   return c ? [c[1], c[2] || ""] : [key || "Other", ""];
 }
-function vsfMatches(f, words) {
-  const [cn, cd] = vsfCatInfo(f.group);
-  const t = `${f.name} ${f.call} ${f.plugin || ""} ${cn} ${cd} ${f.doc || ""} ${f.note || ""} ${(f.args || []).map((a) => a.name).join(" ")}`.toLowerCase();
-  return words.every((w) => t.includes(w));
-}
 
 function vsfDropMark(beforeEl) {                  // the line that shows where a dragged group will land
   let m = document.getElementById("vsfDropMark");
@@ -1109,9 +1041,6 @@ function sync() {
   repairNetLabels();
   renderVsGroups();
   $("aiNote").textContent = {
-    field: "FieldNet: one network for the whole cleanup - its own IVTC repair from the raw fields, dot crawl, rainbows, MPEG blocking, halos and colour bleed, recurrent over time. After it the picture is steadied (motion-compensated averaging, fine-detail and still-area smoothing, and a long still-area lock), so shimmer, flicker and wobble on still detail such as door mesh or rug lettering go away without losing sharpness. Each dial: 1 = remove fully, 0 = leave as on the disc; while a dial is above 0 the matching classic step below is left out. Grain keep 1 = film grain and noise stay. Detail recovery 1 = fine detail an old decoder cut out is rebuilt.",
-    uni: "All-in-one network: dot crawl, rainbows, MPEG blocking / flicker, halos and colour bleed / shift in one pass, recurrent over time, so it flickers less than the other cleaners - for fully steady still detail (door mesh, rug lettering) add the Steady chain stabilizer. Each dial: 1 = remove fully, 0 = leave as on the disc. While a dial is above 0 the matching classic step (MPEG repair, halo removal, colour shift / bleed fix) is left out. Grain keep 1 = film grain and noise stay. Compared with StableNet it is a little softer on the finest detail.",
-    stable: "StableNet: recurrent network for dots, rainbows and MPEG flicker; steady by itself, no stabilizer needed. It also removes film grain.",
     temporal: "Neural network that looks at 5 frames: dots and rainbows invert from frame to frame, real detail does not. With it on, the classic luma filters are left out (they cost detail); the classic rainbow filter stays.",
     xnet: "XNet: the 5-frame network trained for steadiness (no wobble on fine texture) and to leave grain and detail alone; its luma correction can only act where dot crawl can exist.",
     precise: "Single-frame version of the same network (use if the temporal one shows ghosting on a source).",
@@ -1119,7 +1048,7 @@ function sync() {
   }[S.ai_model] || "";
   // the dots + rainbows models take their strength from Dot crawl / Rainbows: with both Off they do not run at all
   // (vsgraph._ai_cleaner) - the Simpsons S1 preview then showed the disc's own crawl / rainbow flicker unfiltered
-  if (["precise", "temporal", "xnet", "stable"].includes(S.ai_model) && S.crawl === "off" && S.rainbow === "off")
+  if (["precise", "temporal", "xnet"].includes(S.ai_model) && S.crawl === "off" && S.rainbow === "off")
     $("aiNote").textContent += " Dot crawl and Rainbows are both Off, so this cleanup does not run now - press Auto (Composite artifacts) or set them.";
   $("frameNote").textContent = [
     { off: "", repair: "Anti-aliasing runs only where a frame had to be rebuilt from one field.", all: "Anti-aliasing runs on every frame: use it for sources that were deinterlaced badly before they got to you." }[S.aa],
@@ -1206,71 +1135,14 @@ function updateButtons() {
   document.body.classList.toggle("busy", busy);
   $("btnStop").classList.toggle("hidden", !busy);
   for (const b of $$(".auto-btn")) b.disabled = !S.info || S.busy;
-  for (const id of ["btnAnalyze", "btnAutoColour", "btnAutoWB", "btnAutoCrop", "btnPlay", "btnTrimIn", "btnTrimOut", "btnReport", "btnVsview", "btnChapters", "btnWhole", "btnAddEp", "btnDelEp", "btnPrev", "btnNext"])
+  for (const id of ["btnAutoColour", "btnAutoWB", "btnAutoCrop", "btnPlay", "btnTrimIn", "btnTrimOut", "btnReport", "btnVsview", "btnChapters", "btnWhole", "btnAddEp", "btnDelEp", "btnPrev", "btnNext"])
     $(id).disabled = !has || busy;
   for (const id of ["btnOpenFile", "btnOpenFolder", "btnChange", "btnImport"]) $(id).disabled = busy;
-  $("btnExport").disabled = !has || busy || S.checked.size === 0;
   $("btnExport").disabled = !has || S.checked.size === 0;          // adding to the queue works while it runs
   $("btnExport").textContent = S.info && S.info.image ? "Add the image to the queue"
     : S.checked.size ? `Add ${S.checked.size} episode${S.checked.size === 1 ? "" : "s"} to the queue` : "Add to the queue";
   $("btnShowOut").disabled = !S.out_dir;
   for (const b of $$("#pageTabs button")) { b.classList.toggle("on", b.dataset.page === S.step); b.disabled = b.dataset.page !== "adjust" && !has; }
-  for (const b of $$("#stepNav button")) {
-    const st = b.dataset.step;
-    b.classList.toggle("on", st === S.step);
-    b.classList.toggle("done", st !== S.step && ((st === "source" && has) || (st === "analyze" && S.analyzed)));
-    b.disabled = st !== "source" && !has;
-  }
-}
-
-// ---- processing order of Colour / Crop & size (drag in the rail)
-const STAGE_STEP = { colour: "colour", size: "frame" };
-const STAGE_NAME = { colour: "Colour", size: "Crop & size" };
-function stageOrder() {
-  const o = (S.stage_order || []).filter((s) => s in STAGE_STEP);          // older settings may still list "upscale"
-  return o.length === 2 && new Set(o).size === 2 ? o : ["colour", "size"];
-}
-function applyStageOrder() {
-  const nav = $("stepNav"), anchor = nav.querySelector('[data-step="script"]');
-  for (const s of stageOrder()) { const b = nav.querySelector(`[data-step="${STAGE_STEP[s]}"]`); if (b) nav.insertBefore(b, anchor); }   // Crop & size is part of Repair now
-  [...nav.children].forEach((b, i) => { b.querySelector(".dot").textContent = String(i + 1); });
-  // the ← / Next buttons under each panel follow the rail
-  const steps = [...nav.children].map((b) => [b.dataset.step, b.querySelector(".lbl").firstChild.textContent.trim()]);
-  steps.forEach(([st], i) => {
-    const foot = document.querySelector(`.panel[data-panel="${st}"] .panel-foot`);
-    if (!foot) return;
-    const [back, next] = [foot.querySelector("button:not(.primary)[data-goto]"), foot.querySelector("button.primary[data-goto]")];
-    if (back && i > 0) { back.dataset.goto = steps[i - 1][0]; back.textContent = `← ${steps[i - 1][1]}`; }
-    if (next && i + 1 < steps.length) { next.dataset.goto = steps[i + 1][0]; next.textContent = `Next: ${steps[i + 1][1]} →`; }
-  });
-}
-function initStageDrag() {
-  const nav = $("stepNav");
-  let drag = null;
-  const stageOf = (b) => Object.keys(STAGE_STEP).find((k) => STAGE_STEP[k] === b.dataset.step);
-  const clear = () => { for (const b of $$("#stepNav button")) b.classList.remove("drop-before", "drop-after", "dragging"); };
-  for (const b of $$("#stepNav button.movable")) {
-    b.addEventListener("dragstart", (e) => { drag = stageOf(b); e.dataTransfer.setData("text/plain", drag); e.dataTransfer.effectAllowed = "move"; b.classList.add("dragging"); });
-    b.addEventListener("dragend", () => { drag = null; clear(); });
-    b.addEventListener("dragover", (e) => {
-      if (!drag) return;
-      e.preventDefault();
-      const r = b.getBoundingClientRect(), after = e.clientY > r.top + r.height / 2;
-      clear(); b.classList.add(after ? "drop-after" : "drop-before");
-    });
-    b.addEventListener("drop", (e) => {
-      if (!drag) return;
-      e.preventDefault();
-      const r = b.getBoundingClientRect(), after = e.clientY > r.top + r.height / 2, target = stageOf(b);
-      const o = stageOrder().filter((s) => s !== drag);
-      if (target !== drag) o.splice(o.indexOf(target) + (after ? 1 : 0), 0, drag); else o.splice(stageOrder().indexOf(drag), 0, drag);
-      drag = null; clear();
-      if (o.join() === stageOrder().join()) return;
-      changed("stage_order", o); applyStageOrder();
-      log("Processing order: " + o.map((s) => STAGE_NAME[s]).join(" → "), "ok");
-    });
-  }
-  nav.addEventListener("dragover", (e) => { if (drag) e.preventDefault(); });
 }
 
 function goto(step) {
@@ -1347,7 +1219,7 @@ async function loadVideo(path) {
     S.checked = new Set(S.episodes.map((_, k) => k)); S.current = 0; S.queue = {};
     S.order = r.info.order; S.pal_mode = "auto";
     S.out_dir = dirname(path) + "\\restored";
-    S.analyzed = false; S.auto = {}; S.frame = null; S.total = 0;
+    S.auto = {}; S.frame = null; S.total = 0;
     { const rng = $("rngPos"); rng.value = Math.round(rng.max * 0.1); }   // start near the beginning, not at the
                                                                           // previous video's slider position
     pictureLoad(pictureFresh());                 // picture settings start from the defaults for every new source
@@ -1365,7 +1237,6 @@ async function loadVideo(path) {
     $("discBox").classList.add("hidden");
     $("dropZone").classList.add("hidden");
     $("srcCard").classList.remove("hidden"); $("epBox").classList.remove("hidden");
-    $("anResults").classList.add("hidden");
     showSourceInfo(); renderEpisodes(); sync();
     log(`Opened ${path}: ${S.episodes.length} episode(s)`, "ok");
     status(S.info.image ? `Opened ${basename(path)} (${S.info.width} × ${S.info.height} image). Next: Filtering.`
@@ -1403,7 +1274,7 @@ function showSourceInfo() {
   const rate = i.fps_num / i.fps_den, r = Math.abs(rate - Math.round(rate)) < 0.01 ? String(Math.round(rate)) : rate.toFixed(3).replace(/0+$/, "");
   if (i.progressive) add(`Progressive ${i.vfr_hint ? "~" + r + " fps (variable)" : r + " fps"}`, "ntsc");
   else add(i.pal ? "PAL 25 fps" : "NTSC 29.97 fps", i.pal ? "pal" : "ntsc");
-  add(`${i.width}x${i.height}`); add(i.dar > 1.5 ? "16:9" : "4:3"); add(tc(i.frames));
+  add(`${i.width}x${i.height}`); add(darName(i.dar)); add(tc(i.frames));
   if (!i.progressive) add(i.order === "bff" ? "bottom field first" : "top field first");
   add(`${i.chapters.length} chapters`);
   if (i.audio.length) add("audio " + i.audio.map((a) => a.lang).join(", "));
@@ -1489,12 +1360,6 @@ function renderEpisodes() {
 // ---------------------------------------------------------------- chapters
 const chapFrames = () => (S.info && S.info.chapters ? S.info.chapters.map((t) => timeFrame(t)) : []);
 const span = (a, b) => frameTime(b) - frameTime(a);              // seconds between two frames
-function chapRange(a, b) {                       // "3-7" = chapters (1-based) that start inside [a, b)
-  const cf = chapFrames();
-  const ins = cf.map((f, i) => [f, i]).filter(([f]) => f >= a - 2 && f < b - 2).map(([, i]) => i + 1);
-  if (!ins.length) return "-";
-  return ins.length === 1 ? String(ins[0]) : `${ins[0]}–${ins[ins.length - 1]}`;
-}
 function renderChapters() {
   const box = $("chapBox"), cf = chapFrames();
   box.classList.toggle("hidden", cf.length < 2);
@@ -1588,48 +1453,14 @@ function pictureState(k) {
 }
 
 // ---------------------------------------------------------------- analyze
-async function analyze() {
-  try {
-    status("Analyzing...");
-    const r = await rpc("analyze", { state: backendState([S.current]) });
-    const auto = {};
-    if ("crawl" in r) Object.assign(auto, { crawl: r.crawl, rainbow: r.rainbow, composite: r.composite || "off" });
-    if (r.pal) Object.assign(auto, { pal_mode: r.pal.mode, order: r.pal.order });
-    Object.assign(auto, { ghost: r.ghost === "auto" ? "auto" : "off", sx: r.shift_x, sy: r.shift_y,
-                          bleed: `${r.method || "off"}|${r.strength || "normal"}` });
-    if ("deblock" in r) auto.deblock = r.deblock;
-    if (S.ai_model === "field" || S.ai_model === "uni") {   // FieldNet / UniNet: their MPEG / Halos dials follow the disc
-      if ("deblock" in r) auto.uni_mpeg = MPEG_DIAL[r.deblock] ?? 1;
-      auto.uni_halo = haloDial(r);
-    }
-    if ("chroma_unmix" in r) auto.chroma_unmix = r.chroma_unmix;
-    if (r.warp) auto.warp = r.warp;
-    if (r.stab) Object.assign(auto, { stab: r.stab, stab_level: r.stab_level || "normal" });
-    // crop and colour have their own Auto buttons: keep what those found
-    for (const [k, v] of Object.entries(S.auto)) if (k.startsWith("crop.") || k.startsWith("grade.")) auto[k] = v;
-    S.auto = auto;
-    for (const [k, v] of Object.entries(auto)) setv(k, v);
-    S.ghost_taps = r.ghost_taps || []; S.halo_rx = r.halo_rx || 0;
-    S.analyzed = true;
-    showResults(r);
-    sync(); schedulePreview();
-    log("Analysis applied: " + Object.entries(auto).map(([k, v]) => `${k} ${v}`).join(", "), "ok");
-    status("Analysis done - check the preview, then Adjust. Colour and Crop have their own Auto buttons.", "ok");
-  } catch { /* logged */ }
-}
-
 // Adjust: one Auto per group (Analyze step removed). Values are suggestions - the notice says so.
 // size of an artifact measured in 8-bit levels (RMS of the pattern itself, noise and grain excluded)
 const lv = (v) => (v == null ? "not measurable" : `${(+v).toFixed(2)} levels`);
-// FieldNet dials from the measurements: MPEG removal only as far as the disc has blocking, halo removal in proportion
-// to the measured halo (its removal also takes thin drawn strokes next to outlines: Courage frame 1575)
-const MPEG_DIAL = { off: 0, light: 0.6, normal: 1 };
-const haloDial = (r) => (r.halo_rx ? Math.min(1, Math.round((r.halo || 0) / 0.5 * 20) / 20) : 0);
 const AUTO_KEYS = {
   frames: (r) => (r.pal_mode ? { pal_mode: r.pal_mode, order: r.order } : Object.assign({ chroma_unmix: r.chroma_unmix, mode: r.mode, comb: r.comb, ivtc_repair: r.ivtc_repair, aa: r.aa }, r.order_measured ? { order: r.order_measured } : {})),
   composite: (r) => ({ crawl: r.crawl, rainbow: r.rainbow, composite: r.composite || "off" }),
-  block: (r) => (S.ai_model === "field" || S.ai_model === "uni" ? { deblock: r.deblock, uni_mpeg: MPEG_DIAL[r.deblock] ?? 1 } : { deblock: r.deblock }),
-  ghost: (r) => Object.assign({ ghost: r.ghost_on || (r.halo_rx ? "auto" : "off") }, (S.ai_model === "field" || S.ai_model === "uni") ? { uni_halo: haloDial(r) } : {}),
+  block: (r) => ({ deblock: r.deblock }),
+  ghost: (r) => ({ ghost: r.ghost_on || (r.halo_rx ? "auto" : "off") }),
   chroma: (r) => Object.assign({ sx: r.shift_x, sy: r.shift_y, bleed: `${r.method || "off"}|${r.strength || "normal"}` }, r.warp ? { warp: r.warp } : {}),
   stab: (r) => ({ stab: r.stab, stab_level: r.stab_level || "normal" }),
 };
@@ -1648,9 +1479,7 @@ function autoText(kind, r) {
     chroma: () => r.measured ? `Colour: sits x ${sign(r.measured.x)} / y ${sign(r.measured.y)} px off the outlines, edges ${r.measured.bleed.toFixed(2)} px wider - shift ${sign(r.shift_x)} / ${sign(r.shift_y)}, bleed fix ${r.method || "off"}.` : "Colour: no usable edges found.",
     stab: () => r.stab === "ustab" ? `Stabilizer: Universal ${r.stab_level} - steadies flicker, boil and wobble${r.ai_cleaner ? " the frame-by-frame cleanup leaves" : ` (dot crawl ${lv(r.crawl_level)})`}; fades, cuts and flashes are never dragged.`
       : r.stab === "chain" ? `Stabilizer: Steady chain ${r.stab_level} - the recurrent cleanup still leaves flicker on fine still detail (Courage: door 1.5 -> 0.16, lettering shimmer 0.8 -> 0.04).`
-      : r.stab !== "off" ? `Stabilizer: dot crawl ${lv(r.crawl_level)} - ${{ustab: "Universal", gtfix: "Temporal fix (guided)", ttemp: "TTempSmooth", chain: "Steady chain"}[r.stab] || r.stab} ${r.stab_level}.`
-      : r.stab === "chain" ? `Stabilizer: Steady chain ${r.stab_level} - the recurrent cleanup still leaves flicker on fine still detail.`
-      : r.stable_net ? "Stabilizer: off - StableNet is steady by itself; a stabilizer on top only softens."
+      : r.stab !== "off" ? `Stabilizer: dot crawl ${lv(r.crawl_level)} - ${{ustab: "Universal", gtfix: "Temporal fix (guided)", ttemp: "TTempSmooth"}[r.stab] || r.stab} ${r.stab_level}.`
       : r.ai_cleaner ? `Stabilizer: off - the AI cleanup handles the dot crawl (${lv(r.crawl_level)}); too little left over for a stabilizer.`
       : "Stabilizer: no dot crawl to steady - off.",
   };
@@ -1664,7 +1493,6 @@ async function autoGroup(kind, btn) {
     const vals = AUTO_KEYS[kind](r);
     for (const [k, v] of Object.entries(vals)) { if (v === undefined) continue; S.auto[k] = v; setv(k, v); }
     if (kind === "ghost") { S.ghost_taps = r.taps || []; S.halo_rx = r.halo_rx || 0; }
-    S.analyzed = true;
     const msg = autoText(kind, r) + " (suggestion - check the preview)";
     repairFound(kind, autoText(kind, r));
     $("autoResult").textContent = msg; log(msg, "ok"); status(msg, "ok");
@@ -1792,7 +1620,6 @@ function buildFolds() {
   let st = {};
   try { st = JSON.parse(localStorage.getItem("colourFolds") || "{}"); } catch { /* fresh */ }
   for (const g of $$(".group.fold")) {
-    if (g.closest("#gradeDock")) { g.classList.remove("closed"); continue; }   // the panel under the preview: always open
     const id = g.dataset.fold, h = g.querySelector(".group-head h3");
     g.classList.toggle("closed", id in st ? !!st[id] : g.dataset.closed === "1");
     h.title = "Fold / unfold";
@@ -1817,39 +1644,6 @@ async function autoCrop() {
     repairFound("crop", msg);
     log(msg, "ok"); status(msg, "ok");
   } catch { /* logged */ }
-}
-
-function showResults(r) {
-  const list = $("anList");
-  list.innerHTML = "";
-  const label = (key, v) => { const o = S.opts[key].find((x) => (Array.isArray(x) ? x[0] : x.key) === v); return o ? (Array.isArray(o) ? o[1] : o.label) : v; };
-  const row = (name, meas, set, off) => {
-    const d = el("div", "res");
-    d.append(el("span", "name", name), el("span", "set" + (off ? " off" : ""), set), el("span", "meas", meas));
-    list.appendChild(d);
-  };
-  if (r.pal) row("PAL type", `combed frames ${(100 * r.pal.raw_combed).toFixed(1)}% → ${(100 * r.pal.matched_combed).toFixed(1)}% after field matching`,
-                 label("pal_modes", r.pal.mode));
-  if ("crawl_level" in r) {
-    row("Dot crawl", `${lv(r.crawl_level)} (under 0.4 = clean)` + (r.carrier ? ` · carrier ${r.carrier} cycles/px` : ""), label("levels", r.crawl), r.crawl === "off");
-    row("Rainbows", `${lv(r.rainbow_level)} · composite decode ${label("composite", r.composite || "off")}`, label("levels", r.rainbow), r.rainbow === "off");
-  }
-  if ("chroma_unmix" in r) row("ICP fix", `colour from a neighbouring frame in ${r.unmix_assembled} % of the frames IVTC assembles, ${r.unmix_whole} % of the others (${r.unmix_frames} assembled frames checked)`,
-                                r.chroma_unmix === "on" ? "Repair" : "Off", r.chroma_unmix !== "on");
-  if ("block_step" in r) row("MPEG blocking", `extra step at the block grid ${lv(r.block_step)} in the worst tenth of frames (every DVD has ~0.5; plainly visible from 0.9)`, r.deblock === "off" ? "Off" : (r.deblock === "light" ? "Light" : "Normal"), r.deblock === "off");
-  if ("stab" in r) row("Temporal flicker", r.stab !== "off" ? "leftover crawl, flicker, boil and wobble are steadied over time" : "nothing to steady",
-                      r.stab !== "off" ? `${{ustab: "Universal", gtfix: "Temporal fix (guided)", ttemp: "TTempSmooth", chain: "Steady chain"}[r.stab] || r.stab} ${r.stab_level}` : "Off", r.stab === "off");
-  row("Halos", r.halo_rx ? `ring ${r.halo_pos} px from edges, strength ${(r.halo || 0).toFixed(2)}` : `none found (${(r.halo || 0).toFixed(2)})`,
-      r.halo_rx ? "Removal on" : "Off", !r.halo_rx);
-  const m = r.measured;
-  row("Colour shift", m ? `colour sits x ${sign(m.x)} px, y ${sign(m.y)} px from the outlines` : "no edges found",
-      `${sign(r.shift_x)} / ${sign(r.shift_y)} px`, !r.shift_x && !r.shift_y);
-  row("Colour bleed", m ? `colour edges ${m.bleed.toFixed(2)} px wider than outlines` : "-", label("bleed", `${r.method || "off"}|${r.strength || "normal"}`), (r.method || "off") === "off");
-  if (r.crop) {
-    const c = r.crop;
-    row("Borders", `left ${c.l}, right ${c.r}, top ${c.t}, bottom ${c.b} px`, `crop to ${S.info.width - c.l - c.r}x${S.info.height - c.t - c.b}`, !(c.l || c.r || c.t || c.b));
-  }
-  $("anResults").classList.remove("hidden");
 }
 
 async function collectReport() {
@@ -2348,7 +2142,7 @@ async function queueRun() {
         job.eta = ""; job.t0 = performance.now();
         const r = await window.api.rpc("process", { state: job.state });
         if (r.error && /^Another task is running/.test(r.error)) { await new Promise((q) => setTimeout(q, 500)); continue; }
-        if (r.error) { if (r.error !== "Stopped") { log(`Export: ${r.error}`, "err"); status(`Export: ${r.error}`, "err"); } throw new Error(r.error); }
+        if (r.error) { if (r.error !== "Stopped") { log(`Export: ${r.error}`, "err"); status(`Export: ${r.error}`, "err"); } throw new Error(r.error === "backend stopped" ? "The engine stopped during this job (see the Log)" : r.error); }
         outs = r.result; break;
       }
       job.status = "done"; job.prog = 1; job.msg = (outs && outs[0]) ? basename(String(outs[0])) : "";
@@ -2549,12 +2343,9 @@ function bind() {
     head.addEventListener("dragend", () => grp.classList.remove("dragging"));
   }
   initEngineDialog();
-  initGradeTabs();
   $("btnUndo").onclick = () => histGo(-1); $("btnRedo").onclick = () => histGo(1);
   $("btnWfSave").onclick = saveWorkflow; $("btnWfLoad").onclick = loadWorkflow;
   histButtons();
-  for (const b of $$("#stepNav button")) b.onclick = () => goto(b.dataset.step);
-  for (const b of $$("[data-goto]")) b.onclick = () => goto(b.dataset.goto);
   const pickFile = async () => openPath(await window.api.openVideo());
   const pickFolder = async () => openPath(await window.api.openFolder("Choose a DVD folder (VIDEO_TS or the folder that contains it)"));
   $("btnOpenFile").onclick = pickFile;
@@ -2598,12 +2389,7 @@ function bind() {
     renderEpisodes(); sync(); schedulePreview();
   };
 
-  $("btnAnalyze").onclick = analyze;
-  for (const b of $$(".auto-btn")) b.onclick = async () => {
-    // FieldNet: the Composite Auto (next to its dials) measures blocking and halos and sets the MPEG / Halos dials
-    if (b.dataset.auto === "composite" && (S.ai_model === "field" || S.ai_model === "uni")) { await autoGroup("block", b); await autoGroup("ghost", b); return; }
-    autoGroup(b.dataset.auto, b);
-  };
+  for (const b of $$(".auto-btn")) b.onclick = () => autoGroup(b.dataset.auto, b);
   $("btnAdvanced").onclick = () => {
     const box = $("advBox"); box.classList.toggle("hidden");
     $("btnAdvanced").textContent = box.classList.contains("hidden") ? "Fine-tune ▾" : "Fine-tune ▴";
@@ -3301,11 +3087,6 @@ async function selectLayer(i) {
     togglePlay(false); S.frame = r.frame; schedulePreview();
   } catch { /* logged */ }
 }
-function moveTrack(i, d) {                          // the arrows in the Colour tab: one layer up / down (what it overlaps moves away)
-  const l = S.layers[i], t = (l.track || 1) + d;
-  if (t < 1) return;
-  l.track = t; RPIN = l; layersChanged();
-}
 function trimTracks() { normalizeTracks(); }
 // Adjustment layers follow the same rules as the Timeline's filter layers: any layer can go on any track (what it overlaps then moves
 // to the first track where it fits), above the top / below the bottom track makes a new one, empty tracks close up.
@@ -3461,47 +3242,6 @@ function layerUi() {
 
 // ---- the multi-track timeline under the picture (Colour step)
 
-// The Colour tab's windows: Colour adjustment layers and LUTs first, every window movable by its handle (the order is remembered)
-function initColourOrder() {
-  const panel = document.querySelector('[data-panel="colour"]');
-  if (!panel || panel._ordered) return;
-  panel._ordered = true;
-  const keyOf = (g) => g.dataset.fold || (g.id === "autoGroup" ? "auto" : g.id || "");
-  const groups = () => [...panel.querySelectorAll(":scope > .group")];
-  const DEFAULT = ["scopes", "auto", "layers", "luts", "wheels", "light", "colour", "more", "curves"];
-  let saved = []; try { saved = JSON.parse(localStorage.getItem("colourOrder") || "[]"); } catch { /* none */ }
-  const order = [...saved.filter((k) => DEFAULT.includes(k)), ...DEFAULT.filter((k) => !saved.includes(k))];
-  const all = groups(), end = el("div"); end.hidden = true;
-  all[all.length - 1].after(end);
-  for (const k of order) { const g = all.find((x) => keyOf(x) === k); if (g) panel.insertBefore(g, end); }
-  const line = el("div", "cg-dropline hidden"); panel.appendChild(line);
-  const mime = "application/x-eva-cgroup";
-  let drag = null;
-  for (const g of all) {
-    const head = g.querySelector(":scope > .group-head"); if (!head) continue;
-    const grip = el("span", "cg-grip", "⠿"); grip.title = "Drag to move this window"; grip.draggable = true;
-    grip.onclick = (e) => e.stopPropagation();
-    grip.ondragstart = (e) => { drag = g; e.dataTransfer.setData(mime, keyOf(g)); e.dataTransfer.effectAllowed = "move"; g.classList.add("dragging"); };
-    grip.ondragend = () => { drag = null; g.classList.remove("dragging"); line.classList.add("hidden"); };
-    head.prepend(grip);
-  }
-  const target = (y) => groups().filter((x) => x !== drag).find((x) => { const r = x.getBoundingClientRect(); return y < r.top + r.height / 2; }) || null;
-  panel.addEventListener("dragover", (e) => {
-    if (!drag || !e.dataTransfer.types.includes(mime)) return;
-    e.preventDefault(); e.dataTransfer.dropEffect = "move";
-    const t = target(e.clientY), pr = panel.getBoundingClientRect(), anchor = t || groups().filter((x) => x !== drag).pop();
-    const r = anchor.getBoundingClientRect();
-    line.style.top = (panel.scrollTop + (t ? r.top : r.bottom) - pr.top - 2) + "px"; line.classList.remove("hidden");
-  });
-  panel.addEventListener("drop", (e) => {
-    if (!drag || !e.dataTransfer.types.includes(mime)) return;
-    e.preventDefault();
-    const t = target(e.clientY);
-    panel.insertBefore(drag, t || end);
-    line.classList.add("hidden");
-    try { localStorage.setItem("colourOrder", JSON.stringify(groups().map(keyOf))); } catch { /* none */ }
-  });
-}
 function initColourUi() {
   initColourPages();
   buildSliders(); buildWheels(); initCurves(); initScopes(); buildFolds(); initRef();
@@ -3894,7 +3634,6 @@ function initWorkspace() {
 // ---------------------------------------------------------------- frame ranges (a step or filter group from frame A to B)
 // every range has a number inside its step / group ("Compression R1") and a colour of its own (the palette's first unused one)
 const RANGE_PALETTE = ["#2fa37a", "#6f9a2f", "#d2504a", "#a35cba", "#5b8fe0", "#d1768a", "#8f96a6", "#b0743a"];   // for filters of your own (by name: the same filter = the same colour)
-const allRanges = () => [...(S.ranges || []), ...(S.vs_groups || []).flatMap((g) => g.ranges || [])];
 function rangeBase(key) {                          // the name a range of this step / group carries
   if (!key.startsWith("vs:")) return RANGE_NAME[key] || key;
   const g = S.vs_groups.find((x) => x.id === key.slice(3));
@@ -3911,7 +3650,7 @@ function rangeColor(key) {                         // one colour per step; a fil
   return RANGE_PALETTE[h % RANGE_PALETTE.length];
 }
 // Timeline layers (Layer 1, Layer 2 ...): any filter, step or model can sit on any layer as long as two ranges on one layer
-// do not overlap in time. A range has r.layer; ensureLayers() fills in the missing ones (first layer where it fits), moves a
+// do not overlap in time. A range has r.layer; settleRows() fills in the missing ones (first layer where it fits), moves a
 // range that now overlaps another on its layer, and closes the gaps.
 function activeRangeItems() {                      // [{key, r}] of the steps / groups that run on ranges
   const out = [];
@@ -3950,7 +3689,6 @@ function settleRows(pin) {
   RPIN = null;
   return items.filter((x) => x.k === "r");
 }
-const ensureLayers = () => settleRows();
 function rowLabel(t) {                             // "Layer 3" while empty; "Filter layer", "Colour layer" or "Filter+Colour layer" by what is on it
   const c = epLayers().some(({ l }) => (l.track || 1) === t), f = activeRangeItems().some((x) => (x.r.layer || 1) === t);
   return `${c && f ? "Filter+Colour " : f ? "Filter " : c ? "Colour " : ""}${c || f ? "layer" : "Layer"} ${t}`;
@@ -3958,7 +3696,7 @@ function rowLabel(t) {                             // "Layer 3" while empty; "Fi
 function rangeLabel(r) { return `frames ${r.start} → ${r.end - 1} (${r.end - r.start})`; }   // the last frame included, as in the From / To boxes
 function rangeDefaultFrames() { const [a, b] = epRange(); return Math.max(10, Math.round((b - a) / 30)); }   // a range dropped on the Timeline / added with + Range: 1/30 of the episode (at least 10 frames), stretched on the Timeline
 const RANGE_STEPS = ["composite", "compression", "halos", "colour", "stab", "sharpen"];
-const RANGE_KEYS = { composite: ["crawl", "rainbow", "composite"], compression: ["deblock"], halos: ["ghost", "ghost_strength", "halo_method"], colour: ["sx", "sy", "bleed", "warp", "neutral", "chroma_steady"],
+const RANGE_KEYS = { composite: ["crawl", "rainbow", "composite"], compression: ["deblock", "deblock_model"], halos: ["ghost", "ghost_strength", "halo_method"], colour: ["sx", "sy", "bleed", "warp", "neutral", "chroma_steady"],
                      stab: ["stab", "stab_level", "tfix_strength", "shimmer", "grain_clean"], sharpen: ["sharp"] };
 const RANGE_NAME = { composite: "Dots & rainbows", compression: "Compression", halos: "Halos", colour: "Colour align.", stab: "Stabilizer", sharpen: "Sharpen" };
 const RANGE_COL = { composite: "#2aa5b8", compression: "#3b82d6", halos: "#e0833a", colour: "#8f63c9", stab: "#c9a227", sharpen: "#c0506f", vs: "#7a6a2c" };
@@ -3987,14 +3725,6 @@ function rangeAdd(key, from, to, layer) {                  // from / to: source 
   S.rangeSel = key.startsWith("vs:") ? null : r.id;
   rangesChanged(key);
   status(`${rangeTitle(key, r)}: ${rangeLabel(r)} added${key.startsWith("vs:") ? "" : " - its own settings: change them now with this step's controls"}. Drag it on the timeline.`, "ok");
-}
-function rangeSetEdge(key, edge) {
-  const rs = rangeList(key);
-  let r = rs.find((x) => x.id === S.rangeSel) || rs[rs.length - 1];
-  if (!r) { rangeAdd(key); return; }
-  const f = playSrc();
-  if (edge === "a") r.start = Math.min(f, r.end - 1); else r.end = Math.max(f + 1, r.start + 1);
-  rangesChanged(key);
 }
 function rangeRemove(key, r) {
   if (key.startsWith("vs:")) { const g = S.vs_groups.find((x) => x.id === key.slice(3)); if (g) g.ranges = (g.ranges || []).filter((x) => x !== r); }
@@ -4128,19 +3858,6 @@ function initFilterDrop() {
     rangeAdd("vs:" + g.id, f, null, ln1 ? +ln1.dataset.layer : 0);
     gotoSrc(f);
   });
-}
-function rangeLanes(heads, lanes, w) {
-  const items = ensureLayers();
-  const N = Math.max(0, ...items.map((x) => x.r.layer));
-  for (let L = 1; L <= N; L++) {
-    const th = el("div", "th rg"); th.title = "Drag a range up or down to put it on another layer";
-    const del = el("button", "i", "✕"); del.title = `Delete Layer ${L} and the ranges on it`;
-    del.onclick = (e) => { e.stopPropagation(); rangesDelete(items.filter((x) => x.r.layer === L)); };
-    th.append(el("span", null, `Layer ${L}`), del); heads.appendChild(th);
-    const lane = el("div", "lt-lane rg-lane"); lane.dataset.layer = L;
-    for (const { key, r } of items) if (r.layer === L) { const bar = rangeBar(key, r, w); if (bar) lane.appendChild(bar); }
-    lanes.appendChild(lane);
-  }
 }
 let RSEL = null;                                   // the range picked on the Timeline: {key, id} (Delete key / right-click menu delete it)
 function rangesDelete(items) {                     // [{key, r}] -> gone; says which step / filter is left without a range
@@ -4563,7 +4280,6 @@ async function updCheck(manual) {
 }
 function updDialog() {
   const i = UPD.info; if (!i || !i.newer) return;
-
   const mb = i.asset ? (i.asset.size / 1048576 >= 100 ? Math.round(i.asset.size / 1048576) : (i.asset.size / 1048576).toFixed(1)) + " MB" : "";
   $("updDlgTitle").textContent = `EVA toolkit ${i.latest} is available`;
   $("updDlgText").textContent = `You have ${i.current}. ${i.kind === "code" ? "This is a small update (only the program changed)" : "This is the full update"}${mb ? ", " + mb : ""}.`;
@@ -4593,14 +4309,19 @@ async function init() {
   window.api.appVersion().then((v) => { $("appVer").textContent = v.nice; document.title = `EVA toolkit ${v.nice}`; }).catch(() => {});   // package.json is the only place the version is typed
   let hello;
   for (let i = 0; i < 50; i++) {                       // backend may still be starting
-    try { hello = await rpc("hello", {}); break; } catch { await new Promise((r) => setTimeout(r, 200)); }
+    const r = await window.api.rpc("hello", {}).catch(() => null);      // asked quietly: one message below, not one for every try
+    if (r && r.result) { hello = r.result; break; }
+    await new Promise((q) => setTimeout(q, 200));
   }
-  if (!hello) { status("Could not start the Python backend.", "err"); return; }
+  if (!hello) {
+    const why = "The engine did not start, so nothing can be opened. Help > Open the logs folder shows why; Help > Report a problem collects it.";
+    log(why, "err"); status(why, "err"); return;
+  }
   S.opts = hello.options;
   if (hello.busy) { S.busy = true; log("A task is still running in the engine (the window was reloaded): Stop ends it.", "warn"); }   // the Stop button must stay reachable
   queueRestore(!!hello.busy);
   for (const k of SAVED) if (hello.settings && k in hello.settings) S[k] = hello.settings[k];
-  if (!S.opts.ai_model.some((o) => o[0] === S.ai_model)) S.ai_model = "precise";   // UniNet / StableNet were removed from the menu
+  if (!S.opts.ai_model.some((o) => o[0] === S.ai_model)) S.ai_model = "precise";   // a model that is no longer in the toolkit
   buildControls(); buildAdvanced(); initColourUi(); initTempUi(); initWorkspace(); goto("source"); sync();
   rpc("env", {}).then((e) => { S.env = e; envBackend(e); sync(); }).catch(() => {});   // TensorRT / DirectML / ROCm: the backends this PC can run
 

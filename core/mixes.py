@@ -16,7 +16,6 @@ The FP32 layers are set here (_islands), not with op_block_list of onnxconverter
 lists a type for, and most exports list none - their "kept" layers ran in FP16 all the same (found 2026-12-22; the reason 2xGTv6 was 1.9 off)."""
 import json
 import os
-import re
 import tempfile
 
 import numpy as np

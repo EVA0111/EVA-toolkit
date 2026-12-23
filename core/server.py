@@ -101,6 +101,9 @@ OPTIONS = {
     "audio_codecs": [[k, v] for k, v in __import__("encoding").AUDIO.items()],
     "levels": [["off", "Off"], ["light", "Light"], ["normal", "Normal"], ["strong", "Strong"]],
     "composite": [["off", "Off (recommended)"], ["chroma", "Chroma re-decode (can shift colour)"], ["full", "Full re-decode (sharper look, slight halos)"], ["clean", "Full re-decode - clean (no sharpening / halos)"]],
+    # the model behind AI halos + AI bleed (one choice for both steps), and the one behind the MPEG repair
+    "repairnet": [["on", "RepairNet Detail"], ["smooth", "RepairNet Smooth"], ["off", "HaloNet + ChromaNet"]],
+    "deblock_model": [["detail", "BlockNet Detail"], ["smooth", "BlockNet Smooth"]],
     "bleed": [["off|normal", "Off"], ["ai|normal", "AI ChromaNet (best)"], ["ai|strong", "AI ChromaNet - strong (2 passes)"], ["ai|light", "AI ChromaNet - light (60 %)"],
               ["rebuild|normal", "Rebuild filter - normal"], ["rebuild|strong", "Rebuild filter - strong"],
               ["awarp|normal", "AWarp (fast, mild)"]],
@@ -175,11 +178,11 @@ def episode_name(st, k, stem):
 
 
 def make_job(st, k):
+    """Build an engine job for episode k from the UI state."""
     # every episode can have its own picture settings (Repair, Colour, Crop & size)
     per = (st.get("per_episode") or {}).get(str(k)) or (st.get("per_episode") or {}).get(k)
     if per:
         st = {**st, **per}
-    """Build an engine job for episode k from the UI state."""
     info = st["info"]
     a, b = st["episodes"][k]
     c = {key: max(0, int(st.get("crop", {}).get(key, 0) or 0)) // 2 * 2 for key in "lrtb"}
@@ -221,7 +224,7 @@ def make_job(st, k):
         # halo removal switched on by hand without a measurement: DeHalo_alpha's standard radius 2
         "ghost": "auto" if st.get("ghost") == "auto" else "off",
         "ghost_taps": st.get("ghost_taps") or [], "halo_rx": (st.get("halo_rx") or 2.0) if st.get("ghost") == "auto" else 0,
-        "ghost_strength": float(st.get("ghost_strength", 1.0)), "halo_method": st.get("halo_method", "ai"), "repairnet": st.get("repairnet", "on"), "vs_filters": [f for f in (st.get("vs_filters") or []) if isinstance(f, dict) and f.get("on", True)], "vs_filters_pos": st.get("vs_filters_pos") or "repairs", "vs_groups": [g for g in (st.get("vs_groups") or []) if isinstance(g, dict)],
+        "ghost_strength": float(st.get("ghost_strength", 1.0)), "halo_method": st.get("halo_method", "ai"), "repairnet": st.get("repairnet", "on"), "deblock_model": st.get("deblock_model", "detail"), "vs_filters": [f for f in (st.get("vs_filters") or []) if isinstance(f, dict) and f.get("on", True)], "vs_filters_pos": st.get("vs_filters_pos") or "repairs", "vs_groups": [g for g in (st.get("vs_groups") or []) if isinstance(g, dict)],
         "deblock": st.get("deblock", "off"), "rainbow_fill": "off",
         "ivtc_repair": st.get("ivtc_repair", "ai"), "chroma_unmix": st.get("chroma_unmix", "off"), "deblend": st.get("deblend", "off"), "aa": st.get("aa", "off"),
         "grade": dict(st.get("grade") or {}),
@@ -231,8 +234,6 @@ def make_job(st, k):
                          for l in st.get("layers") or [] if l.get("on", True) and int(l["end"]) > a and int(l["start"]) < b],
         "pal_mode": st.get("pal_mode", "auto"), "comb": st.get("comb", "nnedi3"), "ai_model": st.get("ai_model", "temporal"),
         "stab": st.get("stab", "off"), "stab_level": st.get("stab_level", "normal"), "stab_pos": st.get("stab_pos") or "default", "repair_order": [str(x) for x in st.get("repair_order") or []], "removed_steps": [str(x) for x in st.get("removed_steps") or []],
-        **{k: float(st.get(k, d)) for k, d in (("uni_crawl", 1), ("uni_rainbow", 1), ("uni_mpeg", 1), ("uni_halo", 1),
-                                               ("uni_chroma", 1), ("uni_grain", 0), ("uni_detail", 1))},
         "tfix_strength": float(st.get("tfix_strength", 2.0)),
         # from the Armitage laserdisc restoration (core/ldtools.py)
         "chroma_steady": st.get("chroma_steady", "off"), "shimmer": st.get("shimmer", "off"),
@@ -259,12 +260,11 @@ def make_job(st, k):
         "backend": st.get("backend", "tensorrt"),
         "dml_device": st.get("dml_device", ""),
         "sharp": dict(st.get("sharp") or {}),
-        "stage_order": [s for s in (st.get("stage_order") or ["colour", "size"]) if s != "upscale"],
         "work": str(work_root(st, src) / f".work_{name}"), "output": str(out_dir / (out_name + ext)),
         "image": bool(info.get("image")),
         "src_w": info.get("width"), "src_h": info.get("height"), "progressive24": bool(info.get("progressive24")) and progressive_choice(st, info),
         "progressive": progressive_choice(st, info),
-    } | chain_job(st) | ({"mode": "cfr"} if progressive_choice(st, info) else {})   # progressive: nothing to inverse-telecine
+    } | ({"mode": "cfr"} if progressive_choice(st, info) else {})   # progressive: nothing to inverse-telecine
     if st.get("ranges") or st.get("range_only"):
         job["ranges"] = job_ranges(st, k, job)
         job["range_only"] = {s: bool(v) for s, v in (st.get("range_only") or {}).items() if s in RANGE_OK}
@@ -340,24 +340,10 @@ def progressive_choice(st, info):
     return bool(info.get("progressive"))
 
 
-def chain_job(st):
-    """Chain step: the blocks, and the job keys the VFR analysis / detectors read, taken from them (blocks.py)"""
-    ch = st.get("chain")
-    if not ch:
-        return {}
-    import blocks
-    chain = [{"type": b["type"], "on": bool(b.get("on", True)), "p": dict(b.get("p") or {}), **({"uid": b["uid"]} if b.get("uid") else {})}
-             for b in ch if isinstance(b, dict) and b.get("type") in blocks.BLOCKS]
-    view = st.get("chain_view")                          # Chain mode's "View": the preview stops after this block
-    return {"chain": chain, **blocks.chain_globals(chain), **({"chain_view": view} if view and any(b.get("uid") == view for b in chain) else {})}
-
-
 def detect_job(st, tag):
     sel = st.get("selected") or [0]
     job = make_job(st, sel[0])
     job["work"] = str(Path(job["work"]).with_name(f".work_{tag}"))
-    if st.get("auto_ai_model"):                          # Chain step: the cleaner of the chain (stabilizer suggestion)
-        job["ai_model"] = st["auto_ai_model"]
     return job
 
 
@@ -736,7 +722,8 @@ def m_temp_info(p):
 
 
 def m_temp_clear(p):
-    """Delete the contents of the temporary folder (only folders this app made: <source>_<hash>/.work_*)."""
+    """Delete the contents of the temporary folder (only what this app made: <source>_<hash>/.work_*, and the copies of your AviSynth
+    plugins, 240 MB, made again when they are needed). The small scans of your files and your problem reports stay."""
     import shutil
     if TASKS.busy():
         return {"error": "A task is running - wait until it is done."}
@@ -745,7 +732,7 @@ def m_temp_clear(p):
     n = 0
     if root.is_dir():
         for d in root.iterdir():
-            if d.is_dir() and any(c.name.startswith((".work_", ".report_tmp")) for c in d.iterdir()):
+            if d.is_dir() and (d.name == "avs_autoload64" or any(c.name.startswith((".work_", ".report_tmp")) for c in d.iterdir())):
                 shutil.rmtree(d, ignore_errors=True)
                 n += 1
     return {"removed": n}
@@ -841,7 +828,7 @@ def m_make_report(p):
     state = p.get("state")
     info = (state or {}).get("info") or {}
     where = p.get("page") or "?"
-    md = [f"# EVA toolkit problem report", "", f"Made: {time.strftime('%Y-%m-%d %H:%M:%S')}", f"Version: {p.get('version') or sysinfo.get('app', '?')}",
+    md = ["# EVA toolkit problem report", "", f"Made: {time.strftime('%Y-%m-%d %H:%M:%S')}", f"Version: {p.get('version') or sysinfo.get('app', '?')}",
           f"Page: {where}", "", "## What happened", "", (p.get("text") or "(nothing written)").strip(), "", "## System", ""]
     for k in ("platform", "release", "arch", "cpu", "ramGB", "freeGB", "electron", "chrome", "portable", "uptimeMin", "screens", "gpuDevices", "python"):
         if k in sysinfo:
@@ -929,7 +916,9 @@ def m_preset_delete(p):
 
 
 def m_save_settings(p):
-    SETTINGS.write_text(json.dumps(p.get("settings", {}), indent=1), encoding="utf-8")
+    tmp = SETTINGS.with_name(SETTINGS.name + ".tmp")      # written beside it and swapped in: a crash or a full drive in the middle
+    tmp.write_text(json.dumps(p.get("settings", {}), indent=1), encoding="utf-8")   # used to leave an empty settings file
+    os.replace(tmp, SETTINGS)
     return True
 
 
@@ -963,30 +952,6 @@ def m_dvd_titles(p):
 
 def m_import(p, rid):
     TASKS.start(rid, lambda r: r.import_title(p["path"], int(p["title"]), float(p.get("duration") or 0)))
-
-
-def m_analyze(p, rid):
-    """Every detector in one go: PAL type, dot crawl / rainbows, ghost/halo, chroma drift + bleed, crop."""
-    st = p["state"]
-
-    def fn(r):
-        job = detect_job(st, "measure")
-        res = {}
-        if runner.job_is_pal(job):
-            log("Analyze 1/2: PAL type...")
-            res["pal"] = r.pal_detect(job)
-        log("Analyze 2/2: dot crawl, rainbows, MPEG blocking, ghost/halo, chroma drift and bleed...")
-        res.update(r.measure(job))
-        log("Analysis done.")
-        return res
-    TASKS.start(rid, fn)
-
-
-def m_autodetect(p, rid):
-    def fn(r):
-        log("Auto-detect: dot crawl, rainbows, composite, ghost/halo, chroma drift/bleed...")
-        return r.measure(detect_job(p["state"], "measure"))
-    TASKS.start(rid, fn)
 
 
 def m_detect(p, rid):
@@ -1033,7 +998,7 @@ def m_filter_preview(p, rid):
             core = vs.core
             st, k = p["state"], int(p.get("episode", 0))
             if p["type"] == "ai":                            # a model of the library: on the picture it gets in the chain, without the other models
-                st = dict(st, size="keep", script=None, vs_groups=[dict(g, filters=[f for f in g.get("filters") or [] if f.get("type") != "ai"]) for g in st.get("vs_groups") or []])
+                st = dict(st, size="keep", script=None, vs_groups=[dict(g, filters=[f for f in g.get("filters") or [] if f.get("type") not in ("ai", "grain")]) for g in st.get("vs_groups") or []])
                 emit({"id": rid, "result": model_test(st, k, p)})
                 return
             base = preview_clip(st, k, "after")
@@ -1158,7 +1123,6 @@ def _export_bytes(st, job):
 
 def m_process(p, rid):
     st = dict(p["state"])
-    st.pop("chain_view", None)                           # a Chain "View" is for the preview only
     AUTOVFR.stop()
     jobs = [make_job(st, k) for k in st.get("selected") or []]
     text = st.get("script")
@@ -1295,79 +1259,6 @@ def m_thumbs(p, rid):
     threading.Thread(target=run, daemon=True).start()
 
 
-_MEDIA = {}
-
-
-def m_media_tracks(p, rid):
-    """the sound's waveform (peaks, 50 per second) and every subtitle's time on screen, for the Timeline. Times are
-    seconds from the first video frame on the file's own clock (as the app's frameTime)."""
-    path = p["path"]
-
-    def run():
-        try:
-            import hashlib
-            if path in _MEDIA:
-                emit({"id": rid, "result": _MEDIA[path]})
-                return
-            cache = Path(paths.TEMP) / "timeline" / (hashlib.sha1(path.lower().encode("utf-8")).hexdigest()[:12]
-                                                     + f"_{int(os.path.getmtime(path))}.media.json")
-            if cache.exists():
-                res = json.loads(cache.read_text(encoding="utf-8"))
-                _MEDIA[path] = res
-                emit({"id": rid, "result": res})
-                return
-            ff, fp = runner.TOOLS["ffmpeg"], runner.TOOLS["ffprobe"]
-            kw = dict(stdin=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-            pr = subprocess.run([fp, "-v", "error", "-show_entries", "stream=index,codec_type,start_time:stream_tags=language",
-                                 "-of", "json", path], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300, **kw)
-            streams = json.loads(pr.stdout or "{}").get("streams", [])
-            num = lambda x: float(x) if x not in (None, "N/A", "") else None
-            vst = next((num(q.get("start_time")) for q in streams if q.get("codec_type") == "video"), 0.0) or 0.0
-            res = {"rate": 50, "audio": None, "subs": []}
-            aud = next((q for q in streams if q.get("codec_type") == "audio"), None)
-            if aud is not None:
-                import numpy as np
-                ast = num(aud.get("start_time"))
-                ast = vst if ast is None else ast
-                # async: holes in the sound (a VOB clock jump) become silence, so sample i is at start + i / rate
-                pr2 = subprocess.run([ff, "-v", "error", "-i", path, "-map", f"0:{aud['index']}", "-vn", "-sn",
-                                      "-af", "aresample=async=1", "-ac", "1", "-ar", "4000", "-f", "s16le", "-"],
-                                     capture_output=True, timeout=3600, **kw)
-                a = np.frombuffer(pr2.stdout[: len(pr2.stdout) // 2 * 2], np.int16).astype(np.float32)
-                n = len(a) // 80
-                if n:
-                    pk = np.abs(a[: n * 80]).reshape(n, 80).max(1)
-                    pk = np.sqrt(pk / 32768.0)               # quiet speech stays visible next to loud music
-                    res["audio"] = {"offset": round(ast - vst, 4),
-                                    "peaks": base64.b64encode(np.clip(pk * 255, 0, 255).astype(np.uint8).tobytes()).decode("ascii")}
-            for q in [q for q in streams if q.get("codec_type") == "subtitle"][:4]:
-                pr3 = subprocess.run([fp, "-v", "error", "-select_streams", str(q["index"]), "-show_entries",
-                                      "packet=pts_time,duration_time,size", "-of", "csv=p=0", path],
-                                     capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=1800, **kw)
-                ev = []
-                for line in (pr3.stdout or "").splitlines():
-                    c = line.split(",")
-                    t = num(c[0]) if c else None
-                    if t is None:
-                        continue
-                    ev.append((t - vst, num(c[1]) if len(c) > 1 else None, int(c[2]) if len(c) > 2 and c[2].strip().isdigit() else 0))
-                ev.sort()
-                blocks = []
-                for i, (t, d, size) in enumerate(ev):
-                    nxt = ev[i + 1][0] if i + 1 < len(ev) else t + 4
-                    if 0 < size < 40:                         # a DVD "clear" packet: only ends the one before
-                        continue
-                    blocks.append([round(t, 3), round(max(0.2, min(d or 4.0, nxt - t, 8.0)), 3)])
-                res["subs"].append({"lang": (q.get("tags") or {}).get("language", "und"), "blocks": blocks})
-            cache.parent.mkdir(parents=True, exist_ok=True)
-            cache.write_text(json.dumps(res), encoding="utf-8")
-            _MEDIA[path] = res
-            emit({"id": rid, "result": res})
-        except Exception as e:                            # noqa: BLE001
-            fail(rid, "Timeline sound / subtitles: ", e)
-    threading.Thread(target=run, daemon=True).start()
-
-
 def _with_snaps(job, st, k):
     """A / B snapshots of the app as extra vsview tabs (each its own job)"""
     snaps = []
@@ -1469,6 +1360,7 @@ def _scan_toolbox():
 
 def m_my_filter_add(p):
     """copy your .py filter files / .dll plugins into my_filters (plugins load at once; the library is read again)"""
+    global _LIBRARY
     import shutil
     import blocks
     d = blocks.my_dir()
@@ -1490,8 +1382,8 @@ def m_my_filter_add(p):
             shutil.copy2(src, dst)
         done.append(os.path.basename(src))
     loaded = blocks.load_my_plugins()
-    global _LIBRARY
-    _LIBRARY = None                                      # read again (the compatibility scan tries a new plugin's functions)
+    _LIBRARY = {}                                        # read again (the compatibility scan tries a new plugin's functions); a new one:
+    #                                                      the old one may be on its way to the window right now
     return {"added": done, "loaded": loaded, "dir": d}
 
 
@@ -1596,7 +1488,7 @@ def _model_input(p):
         return None, 0
     import vapoursynth as vs
     core = vs.core
-    st = dict(st, size="keep", script=None, vs_groups=[dict(g, filters=[f for f in g.get("filters") or [] if f.get("type") != "ai"]) for g in st.get("vs_groups") or []])
+    st = dict(st, size="keep", script=None, vs_groups=[dict(g, filters=[f for f in g.get("filters") or [] if f.get("type") not in ("ai", "grain")]) for g in st.get("vs_groups") or []])
     base = preview_clip(st, int(p.get("episode", 0)), "after", display=False)
     rgb = core.resize.Bicubic(base, format=vs.RGBS, matrix_in_s="709" if base.height > 576 else "170m") if base.format.color_family == vs.YUV else core.resize.Bicubic(base, format=vs.RGBS)
     _MODEL_SIZE[(int(p.get("w") or 720), int(p.get("h") or 480))] = (rgb.width, rgb.height)
@@ -1753,8 +1645,9 @@ _LIB_LOCK = threading.Lock()
 
 
 def m_block_library(p):
-    """Chain step: the EVA toolbox (the app's blocks, your recipes, vs-jetpack, VapourSynth plugins). After plugins or
+    """The filter library (the app's blocks, recipes, vs-jetpack, VapourSynth plugins, your own filters). After plugins or
     vs-jetpack changed (other versions than the last scan) the compatibility scan runs again first, by itself."""
+    global _LIBRARY
     with _LIB_LOCK:
         if _LIBRARY:
             return _LIBRARY
@@ -1768,90 +1661,8 @@ def m_block_library(p):
         if stale:
             log("EVA toolbox: plugins / vs-jetpack changed since the last check - testing every filter again (~10 s)...")
             log("EVA toolbox: " + _scan_toolbox())
-        _LIBRARY.update(blocks.library(OPTIONS))
+        _LIBRARY = blocks.library(OPTIONS)
         return _LIBRARY
-
-
-def m_toolbox_info(p):
-    """EVA toolbox: where things are, the filter packages and their versions, the runtime fixes"""
-    import eva_toolbox
-    from eva_toolbox import shims
-    return {"catalog": eva_toolbox.CATALOG, "recipes": eva_toolbox.RECIPES, "packages": eva_toolbox.packages(),
-            "shims": {k: str(v) for k, v in shims.apply().items()}, "python": sys.executable}
-
-
-def m_save_recipe(p):
-    """EVA toolbox: a Custom code block saved as your own block (eva_toolbox/recipes)"""
-    import eva_toolbox
-    name = eva_toolbox.save_recipe(p.get("name", ""), p.get("code", ""), p.get("desc", ""))
-    _LIBRARY.clear()
-    return {"file": name, "type": "recipe:" + name[:-3]}
-
-
-def _pip(cmd, r):
-    """run a pip command with the app's Python, every line to the log (EVA_PIP_TEST=1: a harmless pip --version)"""
-    import os as _os
-    if _os.environ.get("EVA_PIP_TEST"):
-        cmd = [sys.executable, "-m", "pip", "--version"]
-    log("EVA toolbox: " + " ".join(Path(c).name if i == 0 else c for i, c in enumerate(cmd)))
-    pr = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace",
-                          stdin=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-    r.proc.append(pr)
-    for line in pr.stdout:
-        line = line.rstrip()
-        if line and not line.startswith("  "):
-            log("pip: " + line[:300])
-        r._check()
-    if pr.wait() != 0:
-        raise RuntimeError("pip failed - see the log (internet connection? package name?)")
-
-
-def _toolbox_change(rid, cmd_fn, what):
-    import eva_toolbox
-
-    def fn(r):
-        before = dict(eva_toolbox.packages())
-        _pip(cmd_fn(), r)
-        after = dict(eva_toolbox.packages())
-        changed = [f"{n} {before.get(n, 'new')} -> {v}" for n, v in after.items() if before.get(n) != v]
-        log("EVA toolbox: " + (", ".join(changed) if changed else "nothing changed"))
-        log("EVA toolbox: testing every filter again...")
-        log("EVA toolbox: " + _scan_toolbox())
-        _LIBRARY.clear()
-        log(f"EVA toolbox: {what} done.")
-        return {"changed": changed}
-    TASKS.start(rid, fn)
-
-
-def m_toolbox_update(p, rid):
-    """EVA toolbox: upgrade vs-jetpack and every VapourSynth plugin package, then test every filter again"""
-    import eva_toolbox
-    _toolbox_change(rid, eva_toolbox.update_command, "update")
-
-
-def m_toolbox_install(p, rid):
-    """EVA toolbox: install a new filter package (e.g. vapoursynth-neo_f3kdb), then test every filter again"""
-    import eva_toolbox
-    name = p.get("name", "")
-    _toolbox_change(rid, lambda: eva_toolbox.install_command(name), f"install {name}")
-
-
-def m_toolbox_rescan(p, rid):
-    """EVA toolbox: test every filter again (after editing catalog.json or adding plugins by hand)"""
-    def fn(r):
-        log("EVA toolbox: " + _scan_toolbox())
-        _LIBRARY.clear()
-        return True
-    TASKS.start(rid, fn)
-
-
-def m_chain_default(p):
-    """Chain step: the current step-panel settings of an episode as an equivalent chain (frame-identical; tested)"""
-    st = dict(p["state"])
-    st.pop("chain", None)
-    k = int(p.get("episode", (st.get("selected") or [0])[0]))
-    import blocks
-    return blocks.chain_from_job(make_job(st, k))
 
 
 def m_lut_info(p):
@@ -1872,21 +1683,6 @@ def m_preview(p, rid):
     PREVIEW.request(rid, p["state"], int(p.get("episode", 0)), float(p.get("pos", 0)), views, p.get("frame"))
 
 
-def m_vfr_pass(p, rid):
-    """Run the VFR analysis (pass 1) for the episode being previewed, so preview and Play show the export's
-    frames and timing. The export reuses it."""
-    st = p["state"]
-    job = make_job(st, int(p.get("episode", 0)))
-
-    AUTOVFR.stop()
-    def fn(r):
-        log("VFR analysis for the preview (reused when this episode is exported)...")
-        r.ensure_pass1(job)
-        log("VFR analysis done - preview and Play now use the export's frame rates.")
-        return True
-    TASKS.start(rid, fn)
-
-
 def m_scopes(p, rid):
     """Colour step scopes of the frame being previewed (After): waveform / parade / vectorscope / histogram."""
     def run():
@@ -1901,21 +1697,6 @@ def m_scopes(p, rid):
         except Exception as e:                            # noqa: BLE001
             fail(rid, "Scopes: ", e)
     threading.Thread(target=run, daemon=True).start()
-
-
-def m_scenes(p, rid):
-    """Scene detection for the Colour step (episode being previewed)."""
-    st = p["state"]
-    job = make_job(st, int(p.get("episode", 0)))
-
-    def fn(r):
-        import vsgraph
-        log("Finding scene cuts...")
-        cuts = vsgraph.detect_scenes(job, progress=lambda i, n: log(None, i, n),
-                                     cancelled=lambda: r.cancelled)
-        log(f"{len(cuts) + 1} scenes found.")
-        return {"cuts": cuts, "start": job["start"], "end": job["end"]}
-    TASKS.start(rid, fn)
 
 
 def m_build_rolls(p, rid):
@@ -2037,16 +1818,16 @@ def m_stop_play(p):
 SYNC = {"presets": m_presets, "preset_get": m_preset_get, "preset_save": m_preset_save, "preset_delete": m_preset_delete,
         "hello": m_hello, "export_check": m_export_check, "save_settings": m_save_settings, "probe": m_probe, "dvd_titles": m_dvd_titles,
         "cancel": m_cancel, "stop_play": m_stop_play, "lut_info": m_lut_info, "vfr_auto": m_vfr_auto,
-        "temp_info": m_temp_info, "temp_clear": m_temp_clear, "script": m_script, "block_library": m_block_library, "ai_models": m_ai_models, "ai_options": m_ai_options, "ai_model_check": m_ai_model_check, "my_filter_add": m_my_filter_add, "my_nodes": m_my_nodes, "my_node_save": m_my_node_save, "my_node_delete": m_my_node_delete, "model_info": m_model_info, "vsview_update": m_vsview_update, "chain_default": m_chain_default, "toolbox_info": m_toolbox_info, "save_recipe": m_save_recipe, "check_script": m_check_script, "script_api": m_script_api, "make_report": m_make_report, "ai_engines": m_ai_engines, "ai_engine_pick": m_ai_engine_pick, "ai_engine_status": m_ai_engine_status, "ai_engine_delete": m_ai_engine_delete, "engines_dir": m_engines_dir, "ai_model_delete": m_ai_model_delete, "env": lambda p: env_info()}
-ASYNC = {"build_ai_engine": m_build_ai_engine, "ai_measure": m_ai_measure, "import": m_import, "analyze": m_analyze, "autodetect": m_autodetect, "detect": m_detect, "report": m_report, "process": m_process,
-         "vsview": m_vsview, "preview": m_preview, "play": m_play, "vfr_pass": m_vfr_pass, "scopes": m_scopes, "thumbs": m_thumbs, "scan_picture": m_scan_picture, "filter_preview": m_filter_preview, "media_tracks": m_media_tracks,
-         "scenes": m_scenes, "locate": m_locate, "build_rolls": m_build_rolls, "toolbox_update": m_toolbox_update, "toolbox_install": m_toolbox_install,
-         "toolbox_rescan": m_toolbox_rescan}
+        "temp_info": m_temp_info, "temp_clear": m_temp_clear, "script": m_script, "block_library": m_block_library, "ai_models": m_ai_models, "ai_options": m_ai_options, "ai_model_check": m_ai_model_check, "my_filter_add": m_my_filter_add, "my_nodes": m_my_nodes, "my_node_save": m_my_node_save, "my_node_delete": m_my_node_delete, "model_info": m_model_info, "vsview_update": m_vsview_update, "check_script": m_check_script, "script_api": m_script_api, "make_report": m_make_report, "ai_engines": m_ai_engines, "ai_engine_pick": m_ai_engine_pick, "ai_engine_status": m_ai_engine_status, "ai_engine_delete": m_ai_engine_delete, "engines_dir": m_engines_dir, "ai_model_delete": m_ai_model_delete, "env": lambda p: env_info()}
+ASYNC = {"build_ai_engine": m_build_ai_engine, "ai_measure": m_ai_measure, "import": m_import, "detect": m_detect, "report": m_report, "process": m_process,
+         "vsview": m_vsview, "preview": m_preview, "play": m_play, "scopes": m_scopes, "thumbs": m_thumbs, "scan_picture": m_scan_picture, "filter_preview": m_filter_preview, 
+         "locate": m_locate, "build_rolls": m_build_rolls, 
+         }
 
 
 # Requests that only read (the filter / model libraries, probing a file, engine status) run on their own threads: they used to be
 # answered one at a time on the reading loop, so the library waited behind a probe of a big file or an engine scan.
-THREADED = {"block_library", "ai_options", "ai_models", "ai_model_check", "my_nodes", "ai_engine_status", "ai_engines", "model_info", "toolbox_info", "script_api",
+THREADED = {"block_library", "ai_options", "ai_models", "ai_model_check", "my_nodes", "ai_engine_status", "ai_engines", "model_info", "script_api",
             "lut_info", "temp_info", "probe", "dvd_titles", "env", "presets", "preset_get"}
 _POOL = None
 
@@ -2110,12 +1891,15 @@ def main():
             fail(rid, "", e)
     # stdin closed = the app quit or crashed: end playback and any running job (vspipe / ffmpeg), then exit hard -
     # worker threads must not keep this process (and its RAM / GPU memory) alive in the background
+    late = threading.Timer(8, paths.hard_exit)          # a stop that never returns must not keep the engine alive either
+    late.daemon = True
+    late.start()
     for stop in (lambda: PLAYER.stop(), lambda: TASKS.cancel()):
         try:
             stop()
         except Exception:                              # noqa: BLE001
             pass
-    os._exit(0)
+    paths.hard_exit()
 
 
 if __name__ == "__main__":

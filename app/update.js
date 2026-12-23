@@ -3,8 +3,6 @@
 // is unpacked into update\staged, checked, and copied over the app folder by a small script once the app has closed
 // (it only adds and replaces files: runtime\python, engines\, temp\, settings.json and your own filters stay).
 const { net } = require("electron");
-const fs = require("fs");
-const path = require("path");
 
 const REPO = "EVA0111/EVA-toolkit";                     // renamed from DVDRestore (GitHub redirects the old name)
 const API = `https://api.github.com/repos/${REPO}/releases/latest`;

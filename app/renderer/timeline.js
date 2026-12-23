@@ -17,7 +17,6 @@ const TLX_HINT = {
   hand: "Drag to scroll the timeline",
   zoom: "Click to zoom in there · Alt+click zooms out · \\ fits the episode",
 };
-const TH = { ruler: 22, l: 24, v: 54, a: 46, s: 20 };
 
 // ---------------------------------------------------------------- helpers
 function tcf(f) {                                   // hh:mm:ss:ff (frames at the nominal rate, like an editor)
@@ -338,7 +337,6 @@ function tlxSnapF(f, shift, skip) {
   for (const c of cands) if (Math.abs(c - f) < d0) { d0 = Math.abs(c - f); best = c; }
   return best;
 }
-const ltSnap = tlxSnapF;
 function tlxDropLine() {                            // the blue line that shows where a new track / layer will be made
   return $("rgDropLine") || (() => { const l = el("div", "rg-dropline hidden"); l.id = "rgDropLine"; $("ltBody").appendChild(l); return l; })();
 }

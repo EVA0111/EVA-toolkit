@@ -12,7 +12,6 @@ MKVToolNix into runtime\ (about 5.5 GB). --full copies them from this PC instead
 --zip also writes <destination>.zip (for a GitHub release).
 Not copied: your settings, work folders, built TensorRT engines (made again on first use), training scripts,
 benchmarks, backups, the development README. A scan for personal paths runs at the end."""
-import fnmatch
 import importlib.metadata as md
 import os
 import re
@@ -28,15 +27,16 @@ import json as _json
 VERSION = _json.load(open(os.path.join(SRC, "app", "package.json"), encoding="utf-8"))["version"]     # the ONE place the version is typed
 NICE = "v" + ".".join(VERSION.split("-")[0].split(".")[:2]) + ("-" + VERSION.split("-", 1)[1] if "-" in VERSION else "")    # package.json version -> the text shown in titles and the README
 DEST = ARGS[0] if ARGS else os.path.join(SRC, "dist", "EVAtoolkit-" + NICE.replace(" ", "-"))
-BASE = "0.47"         # the heavy parts (models, plugins, Electron, runtime pins): bump it whenever one of them changes. A copy whose BASE equals the
+BASE = "0.48"         # the heavy parts (models, plugins, Electron, runtime pins): bump it whenever one of them changes. A copy whose BASE equals the
                        # release's takes the small "-code-b<BASE>.zip" update (app + engine code); otherwise it takes the full zip
 PY = os.path.dirname(sys.executable)                      # the Python this runs with (3.12 with everything installed)
 GITHUB = "https://github.com/EVA0111"
 
 RUNTIME_MODELS = ["aanet.pt", "blocknet.pt", "chromanet.pt", "clipnet.pt", "combnet.pt", "dotnet.pt", "dvdnet_precise.pt",
-                  "dvdnet_precise2.pt", "dvdnet_restore.pt", "dvdnet_temporal.pt", "fieldnet.pt", "halonet.pt", "stablenet.pt",
-                  "uninet.pt", "deblendnet.pt", "xnet.pt", "tstab.pt", "fieldnet5.pt", "repairnet.pt", "colourprior.pt"]          # missing ones are skipped
-MODEL_CODE = ["fieldnet_core.py", "fieldnet5.py", "tstab_core.py", "neuflow_v2.py", "repairnet_core.py"]
+                  "dvdnet_precise2.pt", "dvdnet_restore.pt", "dvdnet_temporal.pt", "halonet.pt",
+                  "deblendnet.pt", "xnet.pt", "repairnet.pt", "repairnet_v1.pt", "blocknet_v2.pt", "colourprior.pt",
+                  "grain/mega_v1.pth", "grain/real_v5.pth"]          # missing ones are skipped
+MODEL_CODE = ["repairnet_core.py"]
 PACKAGES = ["torch", "torchvision", "numpy", "pillow", "scipy", "onnx", "tensorrt-cu13", "triton-windows", "vapoursynth",
             "vs_temporalfix", "vsjetpack", "vsview", "typing_extensions", "packaging"]
 SKIP = ["__pycache__", "*.pyc"]
@@ -167,9 +167,10 @@ The folder can be moved or copied at any time. *Settings > Dependencies* opens t
 EVA toolkit itself: **MIT** (see `LICENSE`).
 
 Credits: TemporalFix AI / classic = [vs_temporalfix](https://github.com/pifroggi/vs_temporalfix) by pifroggi (its models run in the stabilizer).
+Film grain = GrainSynth by [bendel](https://github.com/bendelmusic/misc/releases/tag/filter): the two grain models in `models\grain` are bendel's work, included with bendel's permission.
 
 The tools it uses: ffmpeg (LGPL / GPL), MKVToolNix (GPL-2.0), VapourSynth (LGPL-2.1) and its plugins, PyTorch (BSD-3), NVIDIA TensorRT
-(NVIDIA licence), Electron (MIT), NeuFlow v2 weights (see `models\neuflow\LICENSE`). Each keeps its own licence. Apart
+(NVIDIA licence), Electron (MIT). Each keeps its own licence. Apart
 from Electron they are not in the zip: the Dependencies window downloads them from their publishers.
 
 In the zip: the VapourSynth plugins in `my_filters\plugins` (each with its own licence, sources in `_sources.json`) and the upscale models by
@@ -258,7 +259,6 @@ def main():
         s = os.path.join(SRC, "models", m)
         if os.path.isfile(s):
             copy(s, os.path.join(DEST, "models", m))
-    copytree(os.path.join(SRC, "models", "neuflow"), os.path.join(DEST, "models", "neuflow"))
     copytree(os.path.join(SRC, "models", "upscale"), os.path.join(DEST, "models", "upscale"))      # evana01's upscale models (huggingface.co/evana01)
     copy(os.path.join(SRC, "tools", "selftest.py"), os.path.join(DEST, "tools", "selftest.py"))
     log("runtime/electron")

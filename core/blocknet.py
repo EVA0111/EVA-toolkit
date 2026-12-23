@@ -21,7 +21,8 @@ import paths  # noqa: E402  (core/paths.py: every folder in one place)
 
 core = vs.core
 MODEL = paths.model("blocknet.pt")
-_NET = None
+MODELS = {"detail": MODEL, "smooth": paths.model("blocknet_v2.pt")}      # "smooth" = v2, the BlockNet of the releases up to v0.46
+_NETS = {}
 PAD = 16
 _LOCK = threading.Lock()
 SCALE = 255.0 * 256.0                                    # 16-bit code value -> the 8-bit / 255 scale of training
@@ -59,9 +60,8 @@ def _build(sd):
     return BlockNet(sd["head.weight"].shape[0], dil)
 
 
-def _net():
-    global _NET
-    if _NET is None:
+def _net(model="detail"):
+    if model not in _NETS:
         import torch
         dev = torch.device("cpu")
         try:
@@ -70,19 +70,19 @@ def _net():
                 dev = torch.device("cuda")
         except Exception:                                # noqa: BLE001
             pass
-        sd = torch.load(MODEL, map_location="cpu", weights_only=True)
+        sd = torch.load(MODELS[model], map_location="cpu", weights_only=True)
         net = _build(sd)
         net.load_state_dict(sd)
         net = net.to(dev).eval()
         if dev.type == "cuda":
             net = net.half()
             net.head.float()
-        _NET = (net, dev)
-    return _NET
+        _NETS[model] = (net, dev)
+    return _NETS[model]
 
 
-def available():
-    if not os.path.isfile(MODEL):
+def available(model="detail"):
+    if not os.path.isfile(MODELS[model]):
         return False
     try:
         import torch  # noqa: F401
@@ -91,15 +91,16 @@ def available():
         return False
 
 
-def blocknet(clip, strength=1.0):
-    """clip: YUV 4:2:0, limited range, any depth, even width and height. Returns the same format."""
+def blocknet(clip, strength=1.0, model="detail", colour_only=False):
+    """clip: YUV 4:2:0, limited range, any depth, even width and height. Returns the same format.
+    colour_only: the brightness stays exactly as it is, only the colour planes are repaired."""
     import torch
     if strength <= 0 or clip.format.subsampling_w != 1 or clip.format.subsampling_h != 1 or clip.width % 2 or clip.height % 2:
         return clip
     c16 = clip if clip.format.id == vs.YUV420P16 else core.resize.Point(clip, format=vs.YUV420P16)
 
     def proc(n, f):
-        net, dev = _net(); net = nnbackend.wrap("blocknet", net, MODEL)
+        net, dev = _net(model); net = nnbackend.wrap("blocknet" if model == "detail" else "blocknet_v2", net, MODELS[model])
         pl = [np.asarray(f[p]).astype(np.float32) for p in range(3)]
         with _LOCK, torch.no_grad():
             y0 = torch.from_numpy(pl[0]).to(dev)[None, None] / SCALE
@@ -115,7 +116,8 @@ def blocknet(clip, strength=1.0):
             oy = ((y0 + strength * (oy - y0)) * SCALE).round().clamp(0, 65535)[0, 0].cpu().numpy()
             oc = ((c0 + strength * (oc - c0)) * SCALE).round().clamp(0, 65535)[0].cpu().numpy()
         dst = f.copy()
-        np.copyto(np.asarray(dst[0]), oy.astype(np.uint16))
+        if not colour_only:
+            np.copyto(np.asarray(dst[0]), oy.astype(np.uint16))
         np.copyto(np.asarray(dst[1]), oc[0].astype(np.uint16))
         np.copyto(np.asarray(dst[2]), oc[1].astype(np.uint16))
         return dst

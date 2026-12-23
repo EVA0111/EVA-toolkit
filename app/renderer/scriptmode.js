@@ -19,7 +19,6 @@ const SNIPPETS = [
   ["Look at a frame prop", "print(clip.get_frame(0).props)                                          # appears in the Log"],
 ];
 
-function sced() { return { refresh: scedRefresh }; }
 function scedBuild() {
   if (SCE.built) return;
   SCE.built = true;
@@ -272,13 +271,6 @@ function scedShowError(line, msg) { SCE.err = line ? { line, msg } : null; scedR
 function scedPreviewError(e) {                       // a script error in the preview: mark its line
   const m = /edited script, line (\d+)|File "edited script", line (\d+)/.exec(String(e && e.message || e));
   if (m) scedShowError(+(m[1] || m[2]), String(e.message || e));
-}
-function scedFirstClip() {                           // the cursor on the first `clip =` line (the job dict above is long)
-  const box = $("scriptBox"), i = box.value.search(/^clip = /m);
-  if (i < 0) return;
-  box.setSelectionRange(i, i);
-  box.scrollTop = Math.max(0, (box.value.slice(0, i).split("\n").length - 4) * 20);
-  scedRefresh();
 }
 // Script mode puts the editor in the Inspector (made wide); otherwise it lives in the Script dock tab
 // The script editor lives in a window (Repair's </> Script, View > Script window, Ctrl+Shift+S): the script of your settings

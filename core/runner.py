@@ -4,6 +4,7 @@ import os
 import re
 import shutil
 import subprocess
+import threading
 import sys
 from pathlib import Path
 
@@ -11,7 +12,6 @@ APP_DIR = Path(__file__).resolve().parent          # core/ (the engine)
 sys.path.insert(0, str(APP_DIR))
 import paths  # noqa: E402
 NO_WINDOW = 0x08000000 if os.name == "nt" else 0
-FPS = 30000 / 1001
 
 
 # ---------------------------------------------------------------- tools
@@ -153,6 +153,34 @@ def probe_image(path):
             "progressive24": False, "progressive": True, "image": True, "order": "tff"}
 
 
+def display_shape(v):
+    """display aspect ratio (width / height) of a video stream as ffprobe reports it. DVD-sized pictures are 4:3 or 16:9, whatever
+    their flags round to; every other size is shown as the file says, or with square pixels when it says nothing (a 1920x800
+    film came out as 16:9, squeezed to 1422x800, and a 1280x720 file without a flag as 4:3)"""
+    w, h = v["width"], v["height"]
+    try:
+        a, b = (float(x) for x in str(v.get("display_aspect_ratio") or "").split(":"))
+        given = a / b
+    except (ValueError, ZeroDivisionError):
+        given = 0.0
+    if h <= 576 and w in (720, 704, 544, 528, 480, 352):
+        return 16 / 9 if given > 1.5 else 4 / 3
+    given = given or w / h
+    return next((s for s in (4 / 3, 16 / 9) if abs(given / s - 1) < 0.01), given)
+
+
+def _rate(v):
+    """(numerator, denominator) of a stream's frame rate; a file that names none ("0/0") counts as 29.97"""
+    for k in ("r_frame_rate", "avg_frame_rate"):
+        try:
+            num, den = (int(x) for x in str(v.get(k) or "").split("/"))
+        except ValueError:
+            continue
+        if num > 0 and den > 0:
+            return num, den
+    return 30000, 1001
+
+
 def probe(path):
     """Return dict with duration, frames, dar, audio streams, chapters (start seconds)."""
     if is_image(path):
@@ -160,24 +188,22 @@ def probe(path):
     r = _run([TOOLS["ffprobe"], "-v", "error", "-show_streams", "-show_chapters", "-show_format",
               "-of", "json", path])
     j = json.loads(r.stdout or "{}")
-    v = next((s for s in j.get("streams", []) if s["codec_type"] == "video"), None)
+    vids = [s for s in j.get("streams", []) if s["codec_type"] == "video" and s.get("width")]
+    v = next((s for s in vids if not (s.get("disposition") or {}).get("attached_pic")), None)      # (not the cover picture)
     if not v:
+        if not os.path.exists(path):
+            raise RuntimeError(f"This file is not there any more (moved, renamed or its drive is not connected): {path}")
         raise RuntimeError("No video stream found")
-    dar = 4 / 3
-    if v.get("display_aspect_ratio") and ":" in v["display_aspect_ratio"]:
-        a, b = (float(x) for x in v["display_aspect_ratio"].split(":"))
-        if b:
-            dar = 16 / 9 if a / b > 1.5 else 4 / 3
-    dur = float(j.get("format", {}).get("duration", 0))
+    dar = display_shape(v)
+    dur0 = dur = float(j.get("format", {}).get("duration", 0) or 0)
     audio = [{"index": s["index"], "codec": s.get("codec_name"), "lang": s.get("tags", {}).get("language", "und"),
               "channels": s.get("channels")} for s in j.get("streams", []) if s["codec_type"] == "audio"]
     subs = [{"index": s["index"], "codec": s.get("codec_name"), "lang": s.get("tags", {}).get("language", "und")}
             for s in j.get("streams", []) if s["codec_type"] == "subtitle"]
-    dur0 = float(j.get("format", {}).get("duration", 0) or 0)
     # a chapter mark at the very end (DVDs often have one: "chapter 4 - 0:07:38, length 0:00") starts nothing
     chapters = [float(c["start_time"]) for c in j.get("chapters", []) if not (dur0 and float(c["start_time"]) > dur0 - 0.5)]
-    num, den = (int(x) for x in v.get("r_frame_rate", "30000/1001").split("/"))
-    if v["height"] <= 576 and den and num / den > 45:
+    num, den = _rate(v)
+    if v["height"] <= 576 and num / den > 45:
         # raw MPEG-2 streams (.m2v): ffprobe gives the FIELD rate (60000/1001, 50) - a DVD has at most 30 frames/s
         if abs(num / den - 50) < 0.5:
             num, den = 25, 1
@@ -223,11 +249,12 @@ def probe(path):
         # no container duration (raw .m2v / .vob stream): count the frames the engine will see (BestSource,
         # pulldown applied - the index is built now instead of at the first preview)
         try:
-            import vapoursynth as vs
-            n = __import__("vsgraph").open_bs(path, rff=True).num_frames
+            import vsgraph
+            n = vsgraph.open_bs(path, rff=True).num_frames
             dur = n * den / num
         except Exception as e:                           # noqa: BLE001
             print(f"frame count failed: {e}", file=sys.stderr)
+    jumps = [] if progressive else _tl_jumps(path)
     frame_ms = None
     if progressive and not any(abs(num / den - r) < 0.01 for r in std_rates):
         # an average rate (17732/665): 24p and 30p parts. The frames' own times, as ms steps (~120 KB for a 24-min
@@ -242,11 +269,11 @@ def probe(path):
             print(f"frame times not read: {e}", file=sys.stderr)
     return {"path": path, "width": v["width"], "height": v["height"], "dar": dar, "duration": dur,
             "fps_num": num, "fps_den": den, "pal": pal,
-            "frames": len(frame_ms) if frame_ms else int(round((dur - sum(d for _, d in (_tl_jumps(path) if not progressive else []))) * num / den)),
+            "frames": len(frame_ms) if frame_ms else int(round((dur - sum(d for _, d in jumps)) * num / den)),
             "frame_ms": frame_ms,
             # clock jumps (VOB cell boundaries) the export closes: [[time from the start, length]] - times shown and
             # chapters follow the jump-free timeline the frames are numbered on
-            "tl_jumps": (tlj := (_tl_jumps(path) if not progressive and not frame_ms else [])),
+            "tl_jumps": jumps,
             "audio": audio, "subs": subs, "chapters": chapters, "progressive24": progressive24, "progressive": progressive,
             # how it was decided ("flags" / "picture" + the combed share) and a hint that frame times vary (an
             # average rate such as 17732/665: 24p and 30p parts in one file - the export keeps each frame's time)
@@ -331,8 +358,28 @@ def frame_to_time(info, f):
     return secs[-1] + (f - len(secs) + 1) * step
 
 
+_TIMES = {}                      # the last files' frame times: (path, size, date) -> times
+
+
 def source_frame_times(path):
-    """Presentation times (s) of every video frame, in order, from the container (no decoding; ~1 s per episode)."""
+    """Presentation times (s) of every video frame, in order, from the container (no decoding; ~1 s per episode, but a full read of the
+    file: 40 s for 7.9 GB on a hard disk). Kept: an export asks again for the file that was opened."""
+    try:
+        st = os.stat(path)
+        key = (str(path), st.st_size, st.st_mtime_ns)
+    except OSError:
+        return _read_frame_times(path)
+    if key not in _TIMES:
+        t = _read_frame_times(path)
+        if not t:                                        # nothing read (an error): ask again next time
+            return t
+        while len(_TIMES) >= 4:
+            _TIMES.pop(next(iter(_TIMES)), None)
+        _TIMES[key] = t
+    return _TIMES[key]
+
+
+def _read_frame_times(path):
     r = _run([TOOLS["ffprobe"], "-v", "error", "-select_streams", "v:0", "-show_entries", "packet=pts_time",
               "-of", "csv=p=0", path])
     t = []
@@ -557,11 +604,6 @@ def dvd_root(path):
     return str(p)
 
 
-def is_dvd(path):
-    p = Path(path)
-    return p.suffix.lower() == ".iso" or (p.is_dir() and (p.name.upper() == "VIDEO_TS" or (p / "VIDEO_TS").is_dir()))
-
-
 _DVDVIDEO = None
 
 
@@ -620,7 +662,7 @@ def title_audio_args(root, title):
 
 
 def import_dest(path, title):
-    """<disc name>_import	itle_NN.mkv next to the disc."""
+    """<disc name>_import/title_NN.mkv next to the disc."""
     p = Path(dvd_root(path))
     disc = p.parent if p.name.upper() == "VIDEO_TS" else p.with_suffix("")
     if disc.name.upper() in ("", "VIDEO_TS"):
@@ -731,6 +773,62 @@ class Cancelled(Exception):
     pass
 
 
+_JOB = None
+
+
+def end_with_engine(p):
+    """Windows ends this program when the engine ends, however it ends. After a crash the encoder ran on for minutes and kept the work
+    file open: every other export in the queue then failed with "used by another process" (a job object with KILL_ON_JOB_CLOSE)"""
+    global _JOB
+    if os.name != "nt":
+        return
+    import ctypes
+    from ctypes import wintypes as w
+    try:
+        k = ctypes.WinDLL("kernel32", use_last_error=True)
+        k.CreateJobObjectW.restype = w.HANDLE
+        k.CreateJobObjectW.argtypes = [w.LPVOID, w.LPCWSTR]
+        k.SetInformationJobObject.argtypes = [w.HANDLE, ctypes.c_int, w.LPVOID, w.DWORD]
+        k.AssignProcessToJobObject.argtypes = [w.HANDLE, w.HANDLE]
+        if _JOB is None:
+            class Basic(ctypes.Structure):
+                _fields_ = [("a", ctypes.c_int64), ("b", ctypes.c_int64), ("flags", w.DWORD), ("c", ctypes.c_size_t), ("d", ctypes.c_size_t),
+                            ("e", w.DWORD), ("f", ctypes.c_size_t), ("g", w.DWORD), ("h", w.DWORD)]
+
+            class Extended(ctypes.Structure):
+                _fields_ = [("basic", Basic), ("io", ctypes.c_uint64 * 6), ("m", ctypes.c_size_t * 4)]
+            info = Extended()
+            info.basic.flags = 0x2000                    # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            job = k.CreateJobObjectW(None, None)
+            if not job or not k.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info)):
+                return
+            _JOB = job                                   # never closed: Windows does it when this process is gone
+        k.AssignProcessToJobObject(_JOB, int(p._handle))
+    except Exception as e:                               # noqa: BLE001  (only a safety net)
+        print(f"not tied to the engine: {e}", file=sys.stderr)
+
+
+class Background:
+    """a function on its own thread; result() waits for it and raises what it raised"""
+
+    def __init__(self, fn, *a):
+        self.value = self.error = None
+
+        def run():
+            try:
+                self.value = fn(*a)
+            except BaseException as e:                   # noqa: BLE001
+                self.error = e
+        self.thread = threading.Thread(target=run, daemon=True)
+        self.thread.start()
+
+    def result(self):
+        self.thread.join()
+        if self.error is not None:
+            raise self.error
+        return self.value
+
+
 class JobRunner:
     """Runs one episode job. log(msg) for text, log(None, cur, total) for progress."""
 
@@ -738,14 +836,11 @@ class JobRunner:
         self.log = log
         self.proc = []
         self.cancelled = False
+        self.lock = threading.Lock()                      # the sound is cut in a second thread
 
     def cancel(self):
         self.cancelled = True
-        for p in self.proc:
-            try:
-                p.kill()
-            except Exception:
-                pass
+        self._end_all()
 
     def _check(self):
         if self.cancelled:
@@ -753,7 +848,10 @@ class JobRunner:
 
     def _add(self, *procs):
         """processes Stop has to end; Stop pressed while they were starting ends them at once (they ran on to the end)"""
-        self.proc = [p for p in self.proc if p.poll() is None] + list(procs)
+        with self.lock:
+            self.proc = [p for p in self.proc if p.poll() is None] + list(procs)
+        for p in procs:
+            end_with_engine(p)
         if self.cancelled:
             self.cancel()
 
@@ -766,6 +864,99 @@ class JobRunner:
         text = p.communicate()[0]
         self._check()
         return subprocess.CompletedProcess(args, p.returncode, text, "")
+
+    def _end_all(self):
+        for p in list(self.proc):
+            try:
+                p.kill()
+            except Exception:                            # noqa: BLE001
+                pass
+
+    def _cut_sound(self, job, work, given_up):
+        """the episode's sound and subtitles as work/audio.mka: (file, there is any, start in the source s, length s, file with the frame
+        times of a variable-rate source or None, output time -> source time across closed clock jumps or None)"""
+        import vsgraph as _vg
+        import encoding
+        audio = work / "audio.mka"
+
+        def tool(args):
+            if given_up.is_set():
+                raise Cancelled()
+            return self.tool(args)
+        fps = job.get("fps_num", 30000) / job.get("fps_den", 1001)
+        start_s = job["start"] / fps
+        dur_s = (job["end"] - job["start"]) / fps
+        src_tc = None
+        if job.get("progressive") and not job.get("image") and job["mode"] != "vfr":
+            # progressive with 24p and 30p parts (a VFR rip): a constant average rate (26.66 fps) put the picture
+            # seconds ahead of / behind the audio inside the episode - every frame keeps its own time instead, and the
+            # audio is cut at the real times of the first and last frame
+            try:
+                times = source_frame_times(job["source"])
+                n_src = _vg.source({"source": job["source"]}, clean=False).num_frames   # the whole file (not the episode)
+                if variable_rate(times) and len(times) != n_src:
+                    self.log(f"Variable frame rate source, but its {len(times)} frame times do not match the {n_src} decoded "
+                             "frames: exported at a constant rate")
+                elif variable_rate(times) and 0 <= job["start"] < job["end"] <= n_src:
+                    a, b = job["start"], job["end"]
+                    t0 = times[0]
+                    end_t = times[b] if b < len(times) else times[-1] + (times[-1] - times[-2])
+                    start_s, dur_s = times[a] - t0, end_t - times[a]
+                    src_tc = work / "timecodes_src.txt"
+                    src_tc.write_text("# timecode format v2\n" + "".join(f"{(times[i] - times[a]) * 1000:.3f}\n" for i in range(a, b)),
+                                      encoding="utf-8")
+                    self.log(f"Variable frame rate source: each frame keeps its own time ({b - a} frames, {dur_s:.2f} s)")
+            except Exception as e:                       # noqa: BLE001
+                self.log(f"Frame times not read ({e}): constant rate")
+        # a clock jump in the source (VOB cell boundary) is closed in the picture: sound and subtitles are cut around it
+        # and joined, so every stream runs on without a hole (players fill a hole differently: MPC-HC played the sound
+        # on and the subtitles came ~1 s after the speech)
+        jumps, tmap = [], None
+        if src_tc is None and not job.get("progressive"):
+            try:
+                jumps = list(_vg.timeline_jumps(job["source"]))
+            except Exception:                            # noqa: BLE001
+                jumps = []
+        if jumps:
+            tmap = jump_map(jumps, job["start"] / fps)
+            start_s = tmap(0.0)
+            end_src = tmap(dur_s)
+            inside = [(tj, d) for tj, d in jumps if start_s < tj < end_src]
+            segs, cur = [], start_s
+            for tj, d in inside:
+                # the sound goes on exactly at tj + d; 5 ms earlier so the first AC3 frame there (47.904000 vs 47.904033)
+                # is not dropped - it was, and the joined sound came out 32 ms early
+                segs.append((cur, tj - cur)); cur = tj + d - 0.005
+            segs.append((cur, end_src - cur))
+            parts = []
+            for i, (s0, ln) in enumerate(segs):
+                if ln > 0.02 and cut_audio(job["source"], s0, ln, work / f"audio_{i}.mka", run=tool):
+                    parts.append(work / f"audio_{i}.mka")
+            has_audio = bool(parts)
+            if len(parts) > 1:
+                args = [TOOLS["mkvmerge"], "-q", "-o", str(audio)]
+                for i, pth in enumerate(parts):
+                    args += (["+"] if i else []) + [str(pth)]
+                rr = tool(args)
+                has_audio = rr.returncode in (0, 1) and audio.exists()
+            elif parts:
+                parts[0].replace(audio)
+            if inside:
+                self.log("Clock jump in the source closed in every stream (" + ", ".join(f"{d:.3f} s at {tj:.1f} s" for tj, d in inside)
+                         + "): sound and subtitles are cut there and joined")
+        else:
+            has_audio = cut_audio(job["source"], start_s, dur_s, audio, run=tool)
+        self._check()
+        aa = encoding.audio_args(job)
+        if has_audio and aa:
+            self.log("Re-encoding audio: " + " ".join(aa))
+            re_out = work / "audio_re.mka"
+            r = tool([TOOLS["ffmpeg"], "-hide_banner", "-v", "error", "-y", "-i", str(audio), "-map", "0", "-c", "copy", *aa, str(re_out)])
+            if r.returncode == 0 and re_out.exists() and re_out.stat().st_size > 0:
+                os.replace(re_out, audio)
+            else:
+                self.log("WARNING: audio re-encode failed, keeping the original audio: " + r.stdout[-300:])
+        return audio, has_audio, start_s, dur_s, src_tc, tmap
 
     def _stream(self, p, pattern):
         """Read a process stream (split on \\r and \\n) and report progress lines."""
@@ -898,7 +1089,7 @@ class JobRunner:
         p = subprocess.Popen([TOOLS["mkvmerge"], "--gui-mode", "-o", str(tmp), *src], stdin=subprocess.DEVNULL,
                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace",
                              creationflags=NO_WINDOW)
-        self.proc.append(p)
+        self._add(p)
         last = []
         for line in p.stdout:
             m = re.match(r"#GUI#progress (\d+)%", line.strip())
@@ -907,8 +1098,8 @@ class JobRunner:
             elif line.strip():
                 last.append(line.strip())
         if p.wait() not in (0, 1):                        # 1 = warnings only
+            tmp.unlink(missing_ok=True)                    # (after Stop too: a half-written import can be many GB)
             self._check()
-            tmp.unlink(missing_ok=True)
             raise RuntimeError("Blu-ray import failed: " + (last[-1] if last else "?"))
         self._check()
         tmp.replace(out)
@@ -936,7 +1127,7 @@ class JobRunner:
                               "-i", dvd_root(path), "-map", "0", "-c", "copy", *aargs, "-progress", "pipe:1", "-nostats", str(tmp)],
                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                              encoding="utf-8", errors="replace", creationflags=NO_WINDOW)
-        self.proc.append(p)
+        self._add(p)
         tot = max(1, int(duration))
         for line in p.stdout:
             if line.startswith("out_time_us="):
@@ -946,21 +1137,14 @@ class JobRunner:
                     pass
         err = p.stderr.read()
         if p.wait() != 0:
+            tmp.unlink(missing_ok=True)                    # (after Stop too: a half-written import can be many GB)
             self._check()
-            tmp.unlink(missing_ok=True)
             raise RuntimeError("DVD import failed: " + (err.strip().splitlines() or ["?"])[-1])
         self._check()
         tmp.replace(out)
         done.write_text("ok", encoding="utf-8")
         self.log(f"Imported: {out}")
         return str(out)
-
-    def measure(self, job):
-        work = Path(job["work"])
-        work.mkdir(parents=True, exist_ok=True)
-        jp = work / "measure.json"
-        jp.write_text(json.dumps(job), encoding="utf-8")
-        return self._py("measure", str(jp))
 
     @staticmethod
     def pass1_signature(job):
@@ -1009,17 +1193,6 @@ class JobRunner:
         if script:
             vpy.write_text(script, encoding="utf-8")
 
-        if job.get("chain"):
-            # Chain step: the output size and pixel shape come from the blocks - measure the finished chain
-            gp = work / "geometry.json"                   # CFR: the size does not depend on the VFR timing (no pass 1 yet)
-            gp.write_text(json.dumps(dict(job, mode="cfr"), indent=1), encoding="utf-8")
-            geo = self._py("geometry", str(gp))
-            w, h, sar = int(geo["width"]), int(geo["height"]), float(geo.get("sar", 1.0))
-            job["out_w"], job["out_h"] = w, h
-            job["anamorphic"] = abs(sar - 1.0) > 0.005
-            job["display"] = [int(round(w * sar / 2)) * 2, h] if job["anamorphic"] else None
-            self.log(f"Chain output: {w}x{h}" + (f", shown as {job['display'][0]}x{h}" if job["anamorphic"] else ", square pixels"))
-            jp.write_text(json.dumps(job, indent=1), encoding="utf-8")
         if job.get("image"):
             # a still: the middle of its identical frames, as a 16-bit PNG (vsgraph.py image)
             self.log("Image: repairing and saving as PNG...")
@@ -1088,6 +1261,10 @@ class JobRunner:
         enc = encoding.video_args(job)
         self.log("Encoder: " + encoding.describe(job))
         self._check()
+        # the sound is cut meanwhile: ffmpeg reads the file from its beginning for an exact cut, and a 7.9 GB file on a hard disk kept the
+        # finished picture waiting 48 s for it, once per episode
+        no_sound = threading.Event()                      # set when the encode failed: the sound is of no use any more
+        sound = Background(self._cut_sound, job, work, no_sound)
         vs_p = subprocess.Popen([TOOLS["vspipe"], "-c", "y4m", "-p", str(vpy), "-"],
                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=NO_WINDOW)
         ff_log = work / "ffmpeg.log"                      # to a file: a full stderr pipe could stall the encode
@@ -1105,86 +1282,14 @@ class JobRunner:
             rc_vs, rc_ff = vs_p.wait(), ff.wait()
         if rc_vs != 0 or rc_ff != 0:
             self._check()
+            no_sound.set(); self._end_all()
             raise RuntimeError(f"Encoding failed (vspipe exit {rc_vs:#x}, ffmpeg exit {rc_ff}): " + ff_log.read_text(encoding="utf-8", errors="replace")[-500:])
         self._check()
 
-        # 3. audio
-        self.log("Cutting audio...")
-        audio = work / "audio.mka"
-        fps = job.get("fps_num", 30000) / job.get("fps_den", 1001)
-        start_s = job["start"] / fps
-        dur_s = (job["end"] - job["start"]) / fps
-        src_tc = None
-        if job.get("progressive") and not job.get("image") and job["mode"] != "vfr":
-            # progressive with 24p and 30p parts (a VFR rip): a constant average rate (26.66 fps) put the picture
-            # seconds ahead of / behind the audio inside the episode - every frame keeps its own time instead, and the
-            # audio is cut at the real times of the first and last frame
-            try:
-                times = source_frame_times(job["source"])
-                n_src = _vg.source({"source": job["source"]}, clean=False).num_frames   # the whole file (not the episode)
-                if variable_rate(times) and len(times) != n_src:
-                    self.log(f"Variable frame rate source, but its {len(times)} frame times do not match the {n_src} decoded "
-                             "frames: exported at a constant rate")
-                elif variable_rate(times) and 0 <= job["start"] < job["end"] <= n_src:
-                    a, b = job["start"], job["end"]
-                    t0 = times[0]
-                    end_t = times[b] if b < len(times) else times[-1] + (times[-1] - times[-2])
-                    start_s, dur_s = times[a] - t0, end_t - times[a]
-                    src_tc = work / "timecodes_src.txt"
-                    src_tc.write_text("# timecode format v2\n" + "".join(f"{(times[i] - times[a]) * 1000:.3f}\n" for i in range(a, b)),
-                                      encoding="utf-8")
-                    self.log(f"Variable frame rate source: each frame keeps its own time ({b - a} frames, {dur_s:.2f} s)")
-            except Exception as e:                       # noqa: BLE001
-                self.log(f"Frame times not read ({e}): constant rate")
-        # a clock jump in the source (VOB cell boundary) is closed in the picture: sound and subtitles are cut around it
-        # and joined, so every stream runs on without a hole (players fill a hole differently: MPC-HC played the sound
-        # on and the subtitles came ~1 s after the speech)
-        jumps, tmap = [], None
-        if src_tc is None and not job.get("progressive"):
-            try:
-                jumps = list(_vg.timeline_jumps(job["source"]))
-            except Exception:                            # noqa: BLE001
-                jumps = []
-        if jumps:
-            tmap = jump_map(jumps, job["start"] / fps)
-            start_s = tmap(0.0)
-            end_src = tmap(dur_s)
-            inside = [(tj, d) for tj, d in jumps if start_s < tj < end_src]
-            segs, cur = [], start_s
-            for tj, d in inside:
-                # the sound goes on exactly at tj + d; 5 ms earlier so the first AC3 frame there (47.904000 vs 47.904033)
-                # is not dropped - it was, and the joined sound came out 32 ms early
-                segs.append((cur, tj - cur)); cur = tj + d - 0.005
-            segs.append((cur, end_src - cur))
-            parts = []
-            for i, (s0, ln) in enumerate(segs):
-                if ln > 0.02 and cut_audio(job["source"], s0, ln, work / f"audio_{i}.mka", run=self.tool):
-                    parts.append(work / f"audio_{i}.mka")
-            has_audio = bool(parts)
-            if len(parts) > 1:
-                args = [TOOLS["mkvmerge"], "-q", "-o", str(audio)]
-                for i, pth in enumerate(parts):
-                    args += (["+"] if i else []) + [str(pth)]
-                rr = self.tool(args)
-                has_audio = rr.returncode in (0, 1) and audio.exists()
-            elif parts:
-                parts[0].replace(audio)
-            if inside:
-                self.log("Clock jump in the source closed in every stream (" + ", ".join(f"{d:.3f} s at {tj:.1f} s" for tj, d in inside)
-                         + "): sound and subtitles are cut there and joined")
-        else:
-            has_audio = cut_audio(job["source"], start_s, dur_s, audio, run=self.tool)
-        self._check()
-        import encoding
-        aa = encoding.audio_args(job)
-        if has_audio and aa:
-            self.log("Re-encoding audio: " + " ".join(aa))
-            re_out = work / "audio_re.mka"
-            r = self.tool([TOOLS["ffmpeg"], "-hide_banner", "-v", "error", "-y", "-i", str(audio), "-map", "0", "-c", "copy", *aa, str(re_out)])
-            if r.returncode == 0 and re_out.exists() and re_out.stat().st_size > 0:
-                os.replace(re_out, audio)
-            else:
-                self.log("WARNING: audio re-encode failed, keeping the original audio: " + r.stdout[-300:])
+        # 3. audio (cut while the picture was encoding)
+        if sound.thread.is_alive():
+            self.log("The picture is done, the sound is still being cut...")
+        audio, has_audio, start_s, dur_s, src_tc, tmap = sound.result()
 
         # 3b. the video must have exactly the frames the timing is made for (an edited script that adds or
         # drops frames would otherwise drift against the audio)
@@ -1222,7 +1327,7 @@ class JobRunner:
                     n_src = min(job["end"] - job["start"], _vg.source(job, clean=False).num_frames)
                 except Exception:                     # noqa: BLE001
                     n_src = job["end"] - job["start"]
-                exact = n_video / max(n_src / fps, 1e-6)
+                exact = n_video / max(n_src * job.get("fps_den", 1001) / job.get("fps_num", 30000), 1e-6)
                 std = [(24000, 1001), (30000, 1001), (25, 1), (24, 1), (30, 1), (50, 1), (60000, 1001), (60, 1), (48, 1),
                        (48000, 1001), (12000, 1001), (15000, 1001), (12, 1), (15, 1)]
                 num, den = min(std, key=lambda r: abs(r[0] / r[1] - exact))
@@ -1281,7 +1386,8 @@ class JobRunner:
             if dw and dh:                                  # exact display size of the (cropped) picture
                 m += ["--display-dimensions", f"0:{dw}x{dh}"]
             else:
-                m += ["--aspect-ratio", "0:16/9" if job.get("dar", 4 / 3) > 1.5 else "0:4/3"]
+                shape = float(job.get("dar") or 4 / 3)
+                m += ["--aspect-ratio", "0:" + next((n for n, s in (("4/3", 4 / 3), ("16/9", 16 / 9)) if abs(shape / s - 1) < 0.01), f"{shape:.6f}")]
         mc, pc, tc = ("1", "1", "1") if hd else (("5", "5", "6") if pal else ("6", "6", "6"))
         m += ["--colour-matrix-coefficients", f"0:{mc}", "--colour-primaries", f"0:{pc}",
               "--colour-transfer-characteristics", f"0:{tc}", "--colour-range", "0:1"]
@@ -1319,6 +1425,6 @@ class JobRunner:
                 print(f"picture sync check skipped: {e}", file=sys.stderr)
         self.log(f"Done: {out}")
         if not job.get("keep_work"):
-            for f in ("video.mkv", "audio.mka"):
-                (work / f).unlink(missing_ok=True)
+            for f in [work / "video.mkv", work / "audio.mka", *work.glob("audio_[0-9]*.mka")]:
+                f.unlink(missing_ok=True)
         return str(out)

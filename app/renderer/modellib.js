@@ -471,10 +471,3 @@ async function mlDelete(res) {
   S.ai_files = (S.ai_files || []).filter((q) => q !== res.path); S.ai_hidden = (S.ai_hidden || []).filter((q) => q !== res.path);
   delete ML.status[res.path]; delete PICK.eng[res.path]; mlKeep(); ML.statusKey = ""; PICK.sel = null; vsfAiReload(); status(`${d.deleted} deleted.`, "ok"); log(`Model deleted: ${d.deleted}`, "ok");
 }
-function aiHideMany(items) {
-  const paths = items.flatMap((f) => (f.variants || [f]).map((v) => v.path));
-  S.ai_files = (S.ai_files || []).filter((q) => !paths.includes(q));
-  S.ai_hidden = [...new Set([...(S.ai_hidden || []), ...paths])];
-  ML.checked.clear(); PICK.sel = null; vsfAiReload();
-  status(`${items.length} model${items.length === 1 ? "" : "s"} removed from the library (the files are still on disk). "Show hidden" brings them back.`, "ok");
-}

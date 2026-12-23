@@ -1,18 +1,15 @@
-"""Processing blocks for the Chain step: the whole processing as an ordered list of blocks the user adds from a library
-(the "+" box), each with its own settings.
+"""Processing blocks: the extra filters a user puts between the app's own steps (the filter library), each with its settings.
 
-job["chain"] = [{"type": <block id>, "on": bool, "p": {settings}}, ...]   (first block: "source", last: "output")
-
-One function runs a block - block(clip, job, type, params, ctx) - and both the engine (build_chain) and the Script step
-(chain_script) go through it, so the script is the chain exactly: every enabled block is one `dr.block(...)` line with
-its settings written out. ctx carries the pixel shape (SAR) through the chain, so "square pixels" resizing knows the
-shape after crops and upscales.
+One function runs a block - block(clip, job, type, params, ctx) - and the engine, the saved scripts and the vapourkit API
+(dvdrestore_vk.py) all go through it, so a script does exactly what the app does: a filter is one `dr.block(...)` line with its
+settings written out. ctx carries the pixel shape (SAR), so "square pixels" resizing knows the shape after crops and upscales.
 
 Library: the app's own stages (source, IVTC, PAL, AI cleanups, MPEG / halo / colour repair, stabilizers incl. the Steady
 chain, still lock, crop, resize, sharpening, colour), ready-made vs-jetpack tools (QTGMC, DFTTest, NNEDI3 /
 EEDI3 / SangNom anti-aliasing), every installed VapourSynth plugin function, every vs-jetpack function that takes and
 returns a clip, and a custom-code block."""
 import importlib
+import importlib.util
 import inspect
 import json
 import sys
@@ -40,7 +37,6 @@ def P(key, label, kind, default, **kw):
 
 
 LEVELS = [["off", "Off"], ["light", "Light"], ["normal", "Normal"], ["strong", "Strong"]]
-LEVELS_ON = [["light", "Light"], ["normal", "Normal"], ["strong", "Strong"]]
 FORMATS = [["YUV420P8", "YUV 4:2:0 8-bit"], ["YUV420P10", "YUV 4:2:0 10-bit"], ["YUV420P16", "YUV 4:2:0 16-bit"],
            ["YUV444P8", "YUV 4:4:4 8-bit"], ["YUV444P16", "YUV 4:4:4 16-bit"], ["YUV444PS", "YUV 4:4:4 float"],
            ["GRAY8", "Gray 8-bit"], ["GRAY16", "Gray 16-bit"], ["RGB24", "RGB 8-bit"], ["RGB48", "RGB 16-bit"], ["RGBS", "RGB float"]]
@@ -80,8 +76,7 @@ def run_aa(clip, job, p, ctx):
 
 
 def run_cleanup(clip, job, p, ctx):
-    j = dict(job, ai_model=p["model"], crawl=p["crawl"], rainbow=p["rainbow"], rainbow_fill="off",
-             **{k: float(p[k]) for k in ("uni_crawl", "uni_rainbow", "uni_mpeg", "uni_halo", "uni_chroma", "uni_grain")})
+    j = dict(job, ai_model=p["model"], crawl=p["crawl"], rainbow=p["rainbow"], rainbow_fill="off")
     return _v().xtalk_stage_b(clip, j)
 
 
@@ -154,6 +149,11 @@ def run_sharpen(clip, job, p, ctx):
 
 def run_lines(clip, job, p, ctx):
     return _v().line_darken(clip, dict(job, sharp={"lines": float(p["lines"])}))
+
+
+def run_grain(clip, job, p, ctx):
+    import grainsynth
+    return grainsynth.grain(clip, float(p["strength"]), p["model"], int(p["seed"]))
 
 
 def run_colour(clip, job, p, ctx):
@@ -398,6 +398,8 @@ def run_jet_qtgmc(clip, job, p, ctx):
         kw["motion_blur_fps_divisor"] = 2
     q = Q(**kw)
     tff = None if p["tff"] == "auto" else p["tff"] == "tff"
+    if tff is None and not int(clip.get_frame(0).props.get("_FieldBased", 0)):
+        raise ValueError("the picture is already progressive here, so there is nothing to deinterlace. Put it in a group that runs instead of the app's IVTC")
     return q.bob(clip, tff=tff) if p["rate"] == "double" else q.deinterlace(clip, tff=tff)
 
 
@@ -429,14 +431,16 @@ def run_jet_aa(clip, job, p, ctx):
 BLOCKS = {}
 
 
-def _def(id_, name, cat, run, params=(), desc="", auto=None, before=False, geometry="scale", ntsc=None, pinned=None):
+def _def(id_, name, cat, run, params=(), desc="", auto=None, before=False, geometry="scale", ntsc=None, pinned=None, place=None, needs=None):
     BLOCKS[id_] = {"id": id_, "name": name, "cat": cat, "run": run, "params": list(params), "desc": desc, "auto": auto,
-                   "before": before, "geometry": geometry, "ntsc": ntsc, "pinned": pinned}
+                   "before": before, "geometry": geometry, "ntsc": ntsc, "pinned": pinned,
+                   "place": place,                       # place "end": the window adds it as the last step of the chain
+                   "needs": needs}                       # a Python package that does not come with the app: not offered without it
 
 
 _def("source", "Source", "Source", run_source, [
     P("crawl", "Dot crawl (before IVTC)", "choice", "off", options=LEVELS,
-      tip="Classic dot crawl cancellation on the telecined frames. Leave off before an AI cleanup (UniNet / StableNet were trained on untouched frames)."),
+      tip="Classic dot crawl cancellation on the telecined frames. Leave off before an AI cleanup."),
     P("rainbow", "Rainbows (before IVTC)", "choice", "off", options=LEVELS),
     P("composite", "Composite decode", "choice", "off", opts="composite"),
 ], desc="Loads the episode. Optional classic dot crawl / rainbow cancellation before field matching.", auto="composite",
@@ -449,7 +453,7 @@ _def("ivtc", "Inverse telecine (NTSC)", "Telecine", run_ivtc, [
     P("chroma_unmix", "ICP fix", "choice", "off", options=[["off", "Off"], ["on", "Repair"]]),
     P("blend", "Blended frames (during IVTC)", "choice", "off", options=[["off", "Off"], ["dup", "Replace by the nearer clean frame"], ["interp", "Replace by a motion-interpolated frame"]]),
     P("aa_repair", "AI anti-aliasing on repaired areas", "bool", False),
-    P("raw", "Raw IVTC (field matching + decimation only)", "bool", False, tip="For FieldNet-type models that repair combing themselves."),
+    P("raw", "Raw IVTC (field matching + decimation only)", "bool", False, tip="For a model of your own that repairs combing itself."),
     P("cthresh", "Comb threshold (cthresh)", "int", 9, min=1, max=255, step=1),
     P("mi", "Combed pixels per block (MI)", "int", 80, min=0, max=255, step=1),
     P("pp", "Combed-frame repair (PP)", "int", 6, min=0, max=7, step=1),
@@ -466,17 +470,10 @@ _def("deblend_ai", "AI blend removal (DeblendNet)", "Telecine", run_deblend_ai, 
 _def("aa", "AI anti-aliasing (AANet)", "Telecine", run_aa, [P("strength", "Strength", "float", 1.0, min=0, max=1, step=0.05)],
      desc="Removes the stair-steps bad deinterlacing leaves on outlines (luma, whole frame).")
 _def("cleanup", "AI cleanup", "Cleanup", run_cleanup, [
-    P("model", "Model", "choice", "uni", options=[["uni", "All-in-one (UniNet)"], ["stable", "StableNet"],
-                                                ["temporal", "Precise temporal (5 frames)"], ["precise", "Precise single-frame"]]),
-    P("uni_crawl", "Dot crawl", "float", 1.0, min=0, max=1, step=0.05, show="model=uni"),
-    P("uni_rainbow", "Rainbows", "float", 1.0, min=0, max=1, step=0.05, show="model=uni"),
-    P("uni_mpeg", "MPEG", "float", 1.0, min=0, max=1, step=0.05, show="model=uni"),
-    P("uni_halo", "Halos", "float", 1.0, min=0, max=1, step=0.05, show="model=uni"),
-    P("uni_chroma", "Colour bleed", "float", 1.0, min=0, max=1, step=0.05, show="model=uni"),
-    P("uni_grain", "Grain keep", "float", 0.0, min=0, max=1, step=0.05, show="model=uni"),
-    P("crawl", "Dot crawl", "choice", "normal", options=LEVELS, show="model!uni"),
-    P("rainbow", "Rainbows", "choice", "normal", options=LEVELS, show="model!uni"),
-], desc="Neural dots + rainbows cleanup; UniNet also does MPEG, halos and colour bleed (dials: 1 = remove fully).", auto="cleanup")
+    P("model", "Model", "choice", "precise", options=[["precise", "Precise single-frame"], ["temporal", "Precise temporal (5 frames)"]]),
+    P("crawl", "Dot crawl", "choice", "normal", options=LEVELS),
+    P("rainbow", "Rainbows", "choice", "normal", options=LEVELS),
+], desc="Neural dots + rainbows cleanup.", auto="cleanup")
 _def("xtalk", "Dot crawl / rainbow filter (classic)", "Cleanup", run_xtalk_classic, [
     P("crawl", "Dot crawl", "choice", "normal", options=LEVELS), P("rainbow", "Rainbows", "choice", "normal", options=LEVELS)],
     desc="Motion-compensated classic filter after IVTC (no neural model).", auto="composite")
@@ -524,6 +521,12 @@ _def("sharpen", "Sharpen", "Crop & size", run_sharpen, [
     desc="Sharpening; faithful never goes brighter or darker than the pixels around (no halos).")
 _def("lines", "Line darkening", "Crop & size", run_lines, [P("lines", "Strength", "float", 0.3, min=0, max=1, step=0.05)],
      desc="Dark outlines thinner than ~3 px become darker.")
+_def("grain", "Film grain (GrainSynth)", "Crop & size", run_grain, [
+    P("model", "Grain", "choice", "soft", options=[["soft", "Soft (real_v5)"], ["harsh", "Strong, harsh (mega_v1)"]]),
+    P("strength", "Strength", "float", 1.0, min=0, max=3, step=0.05, tip="1 = as strong as the film it was measured from"),
+    P("seed", "Pattern", "int", 0, min=0, max=9999, step=1, tip="Another number gives another random pattern. The same number always gives the same grain.")],
+    desc="Adds film grain, measured from real film scans (GrainSynth by bendel). Goes last in the chain, at the final size. "
+         "The picture under it is not changed. Grain needs a higher bitrate; for full colour grain export in 4:4:4.", place="end")
 _def("colour", "Colour correction", "Colour", run_colour, [],
      desc="The Colour step's correction and adjustment layers, at this point of the chain.")
 _def("format", "Convert format", "Utility", run_format, [P("format", "Format", "choice", "YUV444P16", options=FORMATS)],
@@ -545,7 +548,7 @@ _def("jet_dfttest", "DFTTest denoise", "JET tools", run_jet_dfttest, [
     P("sigma", "Strength (sigma)", "float", 4.0, min=0.5, max=64, step=0.5),
     P("tr", "Temporal radius", "int", 1, min=0, max=3, step=1),
     P("planes", "Planes", "choice", "all", options=[["all", "All"], ["luma", "Luma only"], ["chroma", "Colour only"]])],
-    desc="vs-jetpack's DFTTest: frequency-domain denoiser (grain, noise), spatial + temporal.")
+    desc="vs-jetpack's DFTTest: frequency-domain denoiser (grain, noise), spatial + temporal.", needs="dfttest2")
 _def("jet_aa", "Anti-aliasing (NNEDI3 / EEDI3 / SangNom)", "JET tools", run_jet_aa, [
     P("method", "Method", "choice", "nnedi3", options=[["nnedi3", "NNEDI3"], ["eedi3", "EEDI3 (sharper lines, slower)"], ["sangnom", "SangNom (strong)"]])],
     desc="vs-jetpack's anti-aliasers: smooths jagged outlines by re-interpolating the picture.")
@@ -802,7 +805,7 @@ def load_recipes():
                 raise TypeError(f"recipe {_m.__name__} returned no clip")
             return out
         _def("recipe:" + stem, str(B.get("name") or stem), str(B.get("cat") or "My blocks"), run,
-             [dict(q) for q in B.get("params", [])], desc=str(B.get("desc") or ""), geometry=B.get("geometry", "scale"))
+             [dict(q) for q in B.get("params", [])], desc=str(B.get("desc") or ""), geometry=B.get("geometry", "scale"), needs=B.get("needs"))
 
 
 # ---------------------------------------------------------------- VapourSynth plugins / vs-jetpack catalogue
@@ -1055,7 +1058,7 @@ def chain_context(job, before=False):
 
 
 def block(clip, job, type_, p, ctx=None):
-    """run one block (the engine and every line of the Chain script call this)"""
+    """run one block (the engine and every filter line of a saved script call this)"""
     ctx = ctx if ctx is not None else chain_context(job)
     T = BLOCKS[type_]
     q = dict(p or {}) if type_ in ("vs", "jet") else params(type_, p)
@@ -1077,186 +1080,6 @@ def block(clip, job, type_, p, ctx=None):
     return out
 
 
-def enabled(job):
-    return [b for b in (job.get("chain") or []) if b.get("on", True) and b.get("type") in BLOCKS]
-
-
-def build_chain(job, before=False):
-    """the chain as a clip. before = the untouched DVD (only loading, field matching, crop and size, so Split lines up)"""
-    v = _v()
-    v.nnbackend.set_backend(v.opt(job, "backend"))
-    ctx = chain_context(job, before)
-    clip = None
-    for b in enabled(job):
-        T = BLOCKS[b["type"]]
-        if before and not T["before"]:
-            continue
-        if b["type"] == "output":
-            continue
-        if clip is None and b["type"] != "source":
-            clip = block(None, job, "source", {}, ctx)
-        clip = block(clip, job, b["type"], b.get("p"), ctx)
-        if not before and job.get("chain_view") and b.get("uid") == job["chain_view"]:
-            break                                        # Chain mode's "View": the picture after this block
-    if clip is None:
-        clip = block(None, job, "source", {}, ctx)
-    clip = block(clip, job, "output", {}, ctx)
-    return chain_finish(clip, ctx)
-
-
-def block_label(b):
-    """a block's name as the user sees it in the chain"""
-    t, p = b.get("type"), b.get("p") or {}
-    if t in ("vs", "jet"):
-        return p.get("call") or BLOCKS[t]["name"]
-    return BLOCKS[t]["name"] if t in BLOCKS else str(t)
-
-
-def chain_steps(job):
-    """the picture after every enabled block (for vsview: one tab per block). Each is the same clip the chain itself
-    builds up to that point, only finished like the Output block so it can be shown - the graph is shared with the
-    final chain, nothing is built twice"""
-    v = _v()
-    v.nnbackend.set_backend(v.opt(job, "backend"))
-    ctx = chain_context(job)
-    clip, steps = None, []
-    for b in enabled(job):
-        if b["type"] == "output":
-            continue
-        if clip is None and b["type"] != "source":
-            clip = block(None, job, "source", {}, ctx)
-        clip = block(clip, job, b["type"], b.get("p"), ctx)
-        c = dict(ctx)
-        steps.append((block_label(b), chain_finish(block(clip, job, "output", {}, c), c)))
-    if clip is None:
-        clip = block(None, job, "source", {}, ctx)
-    final = chain_finish(block(clip, job, "output", {}, ctx), ctx)
-    return steps, final
-
-
-def chain_globals(chain):
-    """the job keys the rest of the app reads outside the chain (VFR analysis, field order, auto detectors): taken from
-    the chain's Source and Inverse telecine / PAL blocks. The VFR analysis must see exactly the clip the chain's IVTC
-    block sees (else TFM refuses its own files: crc32)."""
-    g = {"ai_model": "off", "stab": "off", "crawl": "off", "rainbow": "off", "composite": "off", "mode": "cfr", "raw_ivtc": False}
-    for b in chain or []:
-        if not b.get("on", True) or b.get("type") not in BLOCKS:
-            continue
-        t, p = b["type"], params(b["type"], b.get("p"))
-        if t == "source":
-            g.update(crawl=p["crawl"], rainbow=p["rainbow"], composite=p["composite"])
-        elif t == "ivtc":
-            g.update(mode=p["mode"], order=p["order"], comb=p["comb"], ivtc_repair=p["ivtc_repair"], chroma_unmix=p["chroma_unmix"],
-                     deblend=p["blend"], aa="repair" if p["aa_repair"] else "off", raw_ivtc=bool(p["raw"]),
-                     cthresh=int(p["cthresh"]), mi=int(p["mi"]), pp=int(p["pp"]), dupthresh=float(p["dupthresh"]),
-                     vidthresh=float(p["vidthresh"]))
-        elif t == "pal":
-            g.update(pal_mode=p["pal_mode"], order=p["order"])
-    return g
-
-
-# ---------------------------------------------------------------- the old settings as a chain
-def chain_from_job(job):
-    """The fixed pipeline of the step panels (vsgraph.build) as an equivalent chain: what the user's current settings
-    do, block by block (interdependencies resolved: an all-in-one model's dials replace the classic steps, an AI
-    cleaner switches the classic luma filters off, ...)."""
-    v = _v()
-    o = lambda k: v.opt(job, k)
-    pal = v.is_pal(job)
-    ch = []
-    B = lambda t, **p: ch.append({"type": t, "on": True, "p": p})
-    stab_on = v._stablenet_on(job)
-    ai_cl = v._ai_cleaner(job)
-    cr, rb, comp = o("crawl"), o("rainbow"), o("composite")
-    src_crawl = "off" if (stab_on or ai_cl) else cr        # xtalk_stage_a: no luma filter with an AI cleaner
-    src_rb = "off" if (stab_on or comp in ("chroma", "full", "clean", "on")) else rb
-    src_comp = "off" if stab_on else comp
-    B("source", crawl=src_crawl if not pal else "off", rainbow=src_rb if not pal else "off", composite=src_comp)
-    adv = {k: job[k] for k in ("cthresh", "mi", "pp", "dupthresh", "vidthresh") if k in job}
-    if pal:
-        B("pal", pal_mode=o("pal_mode"), order=o("order"))
-    else:
-        B("ivtc", mode=job.get("mode", "vfr"), order=o("order"), comb=o("comb"), ivtc_repair=v.repair_mode(job),
-          chroma_unmix=o("chroma_unmix"), blend=o("deblend") if o("deblend") in ("dup", "interp") else "off",
-          aa_repair=o("aa") == "repair", raw=bool(v.raw_ivtc(job)),
-          **{k: v.DEFAULTS[k] if k not in adv else adv[k] for k in ("cthresh", "mi", "pp", "dupthresh", "vidthresh")})
-    if o("deblend") == "ai":
-        B("deblend_ai")
-    if o("aa") == "all" and not (o("ai_model") == "field" and v.raw_ivtc(job)):
-        B("aa", strength=1.0)
-    uni = o("ai_model") in ("uni", "field") and ai_cl and (not pal or o("ai_model") == "field")
-    ud = v.uni_dials(job) if uni else {}
-    if not (uni and ud["mpeg"] > 0) and o("deblock") in v.DEBLOCK:
-        B("deblock", level=o("deblock"))
-    if not pal or uni:
-        if stab_on or ai_cl:
-            model = o("ai_model") if o("ai_model") in ("uni", "stable", "temporal", "precise") else "uni"
-            B("cleanup", model=model, crawl=cr, rainbow=rb, rainbow_fill=False,
-              **{f"uni_{k}": ud.get(kk, d) for k, kk, d in (("crawl", "crawl", 1.0), ("rainbow", "rainbow", 1.0), ("mpeg", "mpeg", 1.0),
-                                                             ("halo", "halo", 1.0), ("chroma", "chroma", 1.0), ("grain", "grain_keep", 0.0))})
-        elif cr != "off" or rb != "off":
-            B("xtalk", crawl=cr, rainbow=rb)
-    if o("ghost") != "off" and (job.get("halo_rx") or job.get("ghost_taps")) and not (uni and ud["halo"] > 0):
-        B("halos", method=o("halo_method"), strength=float(o("ghost_strength")))
-    chm = dict(job.get("chroma") or {})
-    if uni and ud["chroma"] > 0:
-        chm = dict(chm, method="off", shift_x=0.0, shift_y=0.0)
-    # always: chroma_fix also brings the picture to 4:4:4 16-bit with the DVD's (MPEG-2) chroma siting
-    B("chroma", shift_x=float(chm.get("shift_x", 0)), shift_y=float(chm.get("shift_y", 0)),
-      bleed=f"{chm.get('method', 'off')}|{chm.get('strength', 'normal')}", warp=int(chm.get("warp", 7)))
-    if chm.get("neutral", False):
-        B("neutral")
-    l, r, t, b = v.crop_values(job)
-    if l or r or t or b:
-        B("crop", left=l, right=r, top=t, bottom=b)
-    if o("stab") != "off" and not (o("ai_model") == "field" and str(job.get("field_stab", "filters")) != "off"):
-        B("stab", method=o("stab"), level=o("stab_level"), tfix_strength=float(job.get("tfix_strength", 2.0)))
-    for s in v.stage_order(job):
-        if s == "colour":
-            B("colour")
-        else:
-            ow, oh = job.get("out_w") or 0, job.get("out_h") or 0
-            if ow and oh:
-                B("resize", mode="custom", width=ow, height=oh, kernel=o("kernel"),
-                  kernel_b=float(job.get("kernel_b", 1 / 3)), kernel_c=float(job.get("kernel_c", 1 / 3)))
-            sg = v.sharp_settings(job)
-            if float(sg["lines"]) > 0:
-                B("lines", lines=float(sg["lines"]))
-            if float(sg["luma"]) > 0 or float(sg["chroma"]) > 0:
-                B("sharpen", luma=float(sg["luma"]), chroma=float(sg["chroma"]), mode=sg["mode"], radius=sg["radius"])
-    B("output")
-    return ch
-
-
-# ---------------------------------------------------------------- the chain as a script
-def _lit(x):
-    return json.dumps(x, ensure_ascii=False) if not isinstance(x, (dict, list)) else repr(x)
-
-
-def chain_lines(job):
-    """the chain's body as script lines: one dr.block(...) call per enabled block, settings written out"""
-    L = ["ctx = dr.chain_context(job)                  # pixel shape carried through the chain (square-pixel resizing)"]
-    first = True
-    for b in enabled(job):
-        t = b["type"]
-        if t == "output":
-            continue
-        T = BLOCKS[t]
-        p = dict(b.get("p") or {}) if t in ("vs", "jet") else params(t, b.get("p"))
-        if first and t != "source":
-            L.append("clip = dr.block(None, job, 'source', {}, ctx)")
-        first = False
-        what = p.get("call") if t in ("vs", "jet") else T["name"]
-        if t == "code":
-            L.append(f"# ---- {what}")
-        L.append(f"clip = dr.block({'None' if t == 'source' else 'clip'}, job, {t!r}, {p!r}, ctx)   # {what}")
-    if first:
-        L.append("clip = dr.block(None, job, 'source', {}, ctx)")
-    L.append("clip = dr.block(clip, job, 'output', {}, ctx)   # Output: encoder format, colour tags")
-    L.append("clip = dr.chain_finish(clip, ctx)")
-    return L
-
-
 def chain_finish(clip, ctx):
     s = Fraction(ctx["sar"]).limit_denominator(1000)
     return core.std.SetFrameProps(clip, _SARNum=s.numerator, _SARDen=s.denominator)
@@ -1272,9 +1095,12 @@ def library(options):
         cat = eva_toolbox.catalog()
     except Exception:                                    # noqa: BLE001
         cat = {"hide": {}, "defaults": {}, "needs": {}, "adapt": {}, "notes": {}}
-    out = []
+    out, missing = [], []
     for T in BLOCKS.values():
         if T["id"] in ("vs", "jet"):
+            continue
+        if T["needs"] and not importlib.util.find_spec(T["needs"]):
+            missing.append({"call": T["id"], "kind": "block", "why": f"needs the Python package {T['needs']}, which is not installed"})
             continue
         ps = []
         for q in T["params"]:
@@ -1287,10 +1113,10 @@ def library(options):
                     src = options.get(name, [])
                     q["options"] = [(o if isinstance(o, list) else [o.get("key"), o.get("label")]) for o in src]
             ps.append(q)
-        out.append({k: T[k] for k in ("id", "name", "cat", "desc", "auto", "before", "ntsc", "pinned")} | {"params": ps})
+        out.append({k: T[k] for k in ("id", "name", "cat", "desc", "auto", "before", "ntsc", "pinned", "place")} | {"params": ps})
     vsl, jet = vs_catalogue(), jet_catalogue()
     comp, made = compat()
-    hidden = []
+    hidden = missing
     res = {}
     for kind, lst in (("vs", vsl), ("jet", jet)):
         keep = []
