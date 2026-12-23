@@ -1130,17 +1130,38 @@ function srcDar() {
   return v || S.info.dar;
 }
 
+// An export works on its own copy of the settings, so you can open, import and edit videos while the queue runs.
+// An analysis sets what it finds on the video shown: opening or choosing another one waits for it.
+function taskLocks() { return S.busy && S.task !== "process"; }
+function analysing() { return S.task === "detect" || !!S.analyzing || !!TEL.step; }
+function waitFirst() {
+  if (!analysing()) return false;
+  status("The analysis sets what it finds on the video shown: wait until it is done (or press Stop), then choose another one.", "err");
+  return true;
+}
+function exportFirst() {                            // Analyze during an export: say why nothing happens
+  if (!S.info || !S.busy || S.task !== "process") return false;
+  status("An export runs and the engine does one heavy job at a time: analyze this video when the queue is done, or stop it first.", "err");
+  return true;
+}
+function exportButtons() {                           // "Add to the queue" only adds; "Add and start" also starts it (nothing to start while it runs)
+  const n = S.checked.size, none = !S.info || n === 0, run = QUEUE.running;
+  $("btnExport").disabled = $("btnExportGo").disabled = none;
+  $("btnExport").textContent = S.info && S.info.image ? "Add the image to the queue" : n ? `Add ${n} episode${n === 1 ? "" : "s"} to the queue` : "Add to the queue";
+  $("btnExport").title = run ? "The queue runs: this is exported after the jobs before it" : "Only adds: nothing runs until you press Start queue";
+  $("btnExport").classList.toggle("go", run);
+  $("btnExportGo").classList.toggle("hidden", run);
+}
 function updateButtons() {
-  const has = !!S.info, busy = S.busy;
+  const has = !!S.info, busy = S.busy, locked = taskLocks();
   document.body.classList.toggle("busy", busy);
   $("btnStop").classList.toggle("hidden", !busy);
   for (const b of $$(".auto-btn")) b.disabled = !S.info || S.busy;
-  for (const id of ["btnAutoColour", "btnAutoWB", "btnAutoCrop", "btnPlay", "btnTrimIn", "btnTrimOut", "btnReport", "btnVsview", "btnChapters", "btnWhole", "btnAddEp", "btnDelEp", "btnPrev", "btnNext"])
-    $(id).disabled = !has || busy;
-  for (const id of ["btnOpenFile", "btnOpenFolder", "btnChange", "btnImport"]) $(id).disabled = busy;
-  $("btnExport").disabled = !has || S.checked.size === 0;          // adding to the queue works while it runs
-  $("btnExport").textContent = S.info && S.info.image ? "Add the image to the queue"
-    : S.checked.size ? `Add ${S.checked.size} episode${S.checked.size === 1 ? "" : "s"} to the queue` : "Add to the queue";
+  for (const id of ["btnAutoColour", "btnAutoWB", "btnAutoCrop", "btnPlay", "btnReport", "btnVsview"]) $(id).disabled = !has || busy;
+  for (const id of ["btnTrimIn", "btnTrimOut", "btnChapters", "btnWhole", "btnAddEp", "btnDelEp", "btnPrev", "btnNext"]) $(id).disabled = !has || locked;
+  for (const id of ["btnOpenFile", "btnOpenFolder", "btnChange"]) $(id).disabled = locked;
+  $("btnImport").disabled = locked || IMP.on;
+  exportButtons();
   $("btnShowOut").disabled = !S.out_dir;
   for (const b of $$("#pageTabs button")) { b.classList.toggle("on", b.dataset.page === S.step); b.disabled = b.dataset.page !== "adjust" && !has; }
 }
@@ -1166,7 +1187,7 @@ function goto(step) {
 
 // ---------------------------------------------------------------- source
 async function openPath(p) {
-  if (!p) return;
+  if (!p || waitFirst()) return;
   const isDisc = /\.(iso|mpls)$/i.test(p) || (await window.api.isDir(p));   // DVD (ISO, VIDEO_TS) or Blu-ray (BDMV, a playlist)
   if (isDisc) showDisc(p); else loadVideo(p);
 }
@@ -1178,7 +1199,7 @@ async function showDisc(path) {
   if (!titles.length) { status("No playable titles on this disc", "err"); log(`No titles found in ${path}`, "err"); return; }
   S.disc = path; S.titles = titles;
   S.titleSel = titles.reduce((b, t, k) => (t.duration > titles[b].duration ? k : b), 0);   // longest = main feature
-  $("discName").textContent = basename(path);
+  importUi();                                          // its name, or how far the import is
   const tb = $("titleTable").querySelector("tbody");
   tb.innerHTML = "";
   titles.forEach((t, k) => {
@@ -1197,24 +1218,39 @@ async function showDisc(path) {
   status(`${titles.length} title${titles.length > 1 ? "s" : ""} on ${basename(path)} - choose one and import`);
 }
 
+const IMP = { on: false, cur: 0, tot: 0, title: "" };          // the import of a disc title: runs beside an export, with its own Stop
+function importUi() {
+  const pct = IMP.on && IMP.tot ? Math.min(100, Math.round(100 * IMP.cur / IMP.tot)) : 0;
+  $("btnImport").textContent = IMP.on ? `Importing… ${pct} %` : "Import title";
+  $("btnImport").disabled = IMP.on || taskLocks();
+  $("btnCancelDisc").textContent = IMP.on ? "Stop import" : "Cancel";
+  $("discName").textContent = IMP.on ? `importing${IMP.title ? " title " + IMP.title : ""} · ${pct} %` : S.disc ? basename(S.disc) : "";   // the buttons are under a long list
+  if (S.busy) return;                                // the bar at the bottom shows the export
+  $("progBar").style.width = pct + "%"; $("progText").textContent = IMP.on ? `Import ${pct} %` : "";
+}
 async function importTitle() {
-  const t = S.titles[S.titleSel];
-  if (!t || S.busy) return;
+  const t = S.titles[S.titleSel], disc = S.disc;
+  if (!t || IMP.on || taskLocks()) return;
+  Object.assign(IMP, { on: true, cur: 0, tot: 0, title: t.id }); importUi();
   try {
-    const out = await rpc("import", { path: S.disc, title: t.id, duration: t.duration });
-    $("discBox").classList.add("hidden");
+    const out = await rpc("import", { path: disc, title: t.id, duration: t.duration });
+    IMP.on = false; importUi();
+    while (analysing()) await new Promise((q) => setTimeout(q, 300));      // it sets what it finds on the video shown
+    const other = S.disc !== disc && !$("discBox").classList.contains("hidden");   // you were already choosing from another disc
     await loadVideo(out);
-  } catch { /* logged */ }
+    if (other) $("discBox").classList.remove("hidden");
+  } catch { /* logged */ } finally { IMP.on = false; importUi(); }
 }
 
 async function loadVideo(path) {
   const norm = (p) => String(p).replace(/\\/g, "/").toLowerCase();
   const open = SOURCES.find((x) => norm(x.path) === norm(path) && x.state);
   if (open && !(S.info && norm(S.info.path) === norm(path))) { switchSource(open.path); return; }
-  sourceStash();                                         // the source open now stays in Media with its settings
   try {
     status(`Opening ${basename(path)}...`);
     const r = await rpc("probe", { path });
+    togglePlay(false);
+    sourceStash();                                       // the source open now stays in Media with its settings (as they are now)
     S.info = r.info; S.detected = r.episodes.map((e) => e.slice()); S.episodes = r.episodes.map((e) => e.slice());
     S.checked = new Set(S.episodes.map((_, k) => k)); S.current = 0; S.queue = {};
     S.order = r.info.order; S.pal_mode = "auto";
@@ -1234,7 +1270,7 @@ async function loadVideo(path) {
       S.script = null; scedClear(); refreshScript(true);
       log("Your edited script was for the previous source: the new one starts from its settings again (Script step).", "warn");
     }
-    $("discBox").classList.add("hidden");
+    $("discBox").classList.toggle("hidden", !IMP.on);     // an import that runs keeps its progress and its Stop
     $("dropZone").classList.add("hidden");
     $("srcCard").classList.remove("hidden"); $("epBox").classList.remove("hidden");
     showSourceInfo(); renderEpisodes(); sync();
@@ -1395,6 +1431,7 @@ function setEpisodeEdge(which, f) {
 function splitAt(f) {
   const k = S.episodes.findIndex(([a, b]) => f > a + 2 && f < b - 2);
   if (k < 0) { status("This chapter is already where an episode starts or outside every episode.", "err"); return; }
+  if (waitFirst()) return;
   const [a, b] = S.episodes[k];
   epSetAlign();
   S.epSet[S.current] = pictureSnap();                            // the episode shown keeps what is set now
@@ -1412,7 +1449,7 @@ function previewChapter(f) {
   const k = S.episodes.findIndex(([a, b]) => f >= a && f < b);
   if (k < 0) return;
   togglePlay(false);
-  if (k !== S.current) { S.current = k; renderEpisodes(); }
+  if (k !== S.current) { selectEpisode(k); if (k !== S.current) return; }     // with that episode's own settings
   const [a, b] = S.episodes[k];
   S.frame = null; S.total = 0;
   $("rngPos").max = 1000; $("rngPos").value = Math.round(1000 * (f - a) / Math.max(1, b - a));
@@ -1423,7 +1460,7 @@ function epCount() {
   $("chkAllEp").checked = S.episodes.length > 0 && S.checked.size === S.episodes.length;
 }
 function selectEpisode(k) {
-  if (k === S.current || k < 0 || k >= S.episodes.length) return;
+  if (k === S.current || k < 0 || k >= S.episodes.length || waitFirst()) return;
   togglePlay(false);
   epSetAlign();
   S.epSet[S.current] = pictureSnap();
@@ -1716,7 +1753,7 @@ function telButton() {
   an.classList.toggle("primary", !done && !TEL.step && !vfrRun);
 }
 async function telAnalyze(inAll) {
-  if (!S.info || (S.busy && !inAll) || TEL.step) return;
+  if (!S.info || exportFirst() || (S.busy && !inAll) || TEL.step) return;
   const key = telKey();
   try {
     TEL.step = "scan"; telButton();
@@ -1756,6 +1793,7 @@ function autoVfr(r) {
 }
 async function onVfrAuto(m) {
   if (m.episode !== undefined && m.episode !== S.current) return;     // an episode no longer shown
+  if (m.source && S.info && m.source !== S.info.path) return;         // the same episode number of another open video
   if (S.mode !== "vfr" || isProgressive() || (S.info && S.info.pal)) return;   // switched away from VFR meanwhile
   if (S.vfrPrev) return;
   if (m.state === "running") { S.vfrAuto = { state: "running", progress: m.progress }; vfrButton(); return; }
@@ -2034,15 +2072,15 @@ function encLabel() {
   const o = (S.opts && S.opts.encoders || []).find((e) => e[0] === S.encoder);
   return (o ? o[1].split(" (")[0].split(" - ")[0] : S.encoder) + (S.enc_rate === "bitrate" ? ` ${S.enc_bitrate} kbit/s` : S.encoder === "ffv1" || S.encoder === "utvideo" ? "" : ` CRF ${S.crf}`);
 }
-async function queueAdd() {
+async function queueAdd(start = false) {
   if (!S.info || QUEUE.checking) return;
+  const ran = QUEUE.running;                         // it promised to run after the others: true even if they end during the check below
   const sel = [...S.checked].sort((x, y) => x - y);
   if (!sel.length) { status("Tick the episodes to export in the Media panel first.", "err"); showLeft("media"); return; }
   saveSettings(); histCommit();
   const add = [];
   for (const k of sel) {
-    const st = backendState([k]);
-    st.per_episode = { [k]: pictureState(k) };
+    const st = structuredClone({ ...backendState([k]), per_episode: { [k]: pictureState(k) } });   // a real copy: cutting, cropping or moving an episode afterwards must not change it
     const [a, b] = S.episodes[k] || [0, 0];
     add.push({ id: ++QUEUE.seq, name: basename(S.info.path), ep: k, eps: S.episodes.length, image: !!S.info.image,
                       span: S.info.image ? "" : `${tc(a).slice(0, -4)} – ${tc(b).slice(0, -4)}`, state: st, status: "waiting",
@@ -2063,11 +2101,12 @@ async function queueAdd() {
       }
     });
   } catch { return; /* logged */ } finally { QUEUE.checking = false; }
-  QUEUE.jobs.push(...add);
+  QUEUE.jobs.push(...add); QUEUE.restored = 0;
   log(`Added ${sel.length} job${sel.length > 1 ? "s" : ""} to the queue (${basename(S.info.path)})`, "ok");
-  status(`${sel.length} job${sel.length > 1 ? "s" : ""} added - the queue runs in the background while you keep working.`, "ok");
   showDock("queue"); renderQueue();
-  if (!QUEUE.running && !QUEUE.paused) queueRun();
+  if (!QUEUE.running && (start === true || (ran && !QUEUE.paused))) queueRun();
+  status(`${sel.length} job${sel.length > 1 ? "s" : ""} added - ` + (QUEUE.running && !QUEUE.paused ? "the queue runs in the background while you keep working."
+    : "add more, or press Start queue when you are ready."), "ok");
 }
 // files that are already there, or a nearly full drive: shown before anything starts. "keep", "replace" or null (cancel)
 function exportAsk(c) {
@@ -2086,7 +2125,7 @@ function exportAsk(c) {
     row.append(el("span", null, `Free space on ${d.drive.replace(/\\$/, "")}`), el("span", d.low ? "warn" : "ok", d.low ? `${gb(d.free)}, about ${gb(d.need)} may be needed` : gb(d.free)));
     drv.appendChild(row);
   }
-  $("btnExpKeep").textContent = clash ? "Keep both" : "Start anyway";
+  $("btnExpKeep").textContent = clash ? "Keep both" : "Add anyway";
   $("btnExpReplace").classList.toggle("hidden", !clash);
   $("expDlg").classList.remove("hidden"); $("btnExpKeep").focus();
   return new Promise((done) => {
@@ -2124,6 +2163,7 @@ function queueRestore(engineBusy) {                  // at start; engineBusy = t
 async function queueRun() {
   if (QUEUE.running) return;
   QUEUE.restored = 0;
+  if (QUEUE.stopCountdown) QUEUE.stopCountdown();     // new work: the PC stays on
   QUEUE.running = true; QUEUE.paused = false; renderQueue();
   window.api.keepAwake(true).catch(() => {});
   for (;;) {
@@ -2165,11 +2205,16 @@ function afterQueueCountdown(what) {                 // 60 s to change your mind
   const msg = el("div"), btn = el("button", "primary", "Cancel");
   box.append(el("b", null, "Queue finished"), msg, btn);
   const wrap = el("div", "modal"); wrap.appendChild(box); document.body.appendChild(wrap);
-  const stop = () => { clearInterval(tm); wrap.remove(); };
+  const stop = QUEUE.stopCountdown = () => { clearInterval(tm); wrap.remove(); QUEUE.stopCountdown = null; };
   const draw = () => { msg.textContent = `The PC will ${AFTER_LABEL[what]} in ${left} s.`; };
   const tm = setInterval(() => { left--; if (left <= 0) { stop(); window.api.powerAction(what); } else draw(); }, 1000);
   btn.onclick = () => { stop(); QUEUE.after = "none"; renderQueue(); status("Cancelled: the PC stays on.", "ok"); };
   draw();
+}
+function queueStop() {                               // ends the job that runs; the queue pauses
+  QUEUE.stopping = true; QUEUE.paused = true;
+  if (!QUEUE.held) rpc("cancel", {}).catch(() => {});
+  renderQueue();
 }
 function queueProgress(cur, tot) {
   const j = QUEUE.cur;
@@ -2184,7 +2229,7 @@ function renderQueue() {
   const n = QUEUE.jobs.filter((j) => j.status === "waiting" || j.status === "running").length;
   $("queueCount").textContent = String(n);
   $("btnQueue").classList.toggle("running", QUEUE.running);
-  queueSave();
+  exportButtons(); queueSave();
   const q = $("queue");
   if (!q) return;
   q.innerHTML = "";
@@ -2196,8 +2241,10 @@ function renderQueue() {
   clr.disabled = !QUEUE.jobs.some((j) => ["done", "failed", "stopped"].includes(j.status));
   clr.onclick = () => { QUEUE.jobs = QUEUE.jobs.filter((j) => !["done", "failed", "stopped"].includes(j.status)); renderQueue(); };
   const left = QUEUE.jobs.filter((j) => j.status === "waiting").length;
-  bar.append(go, el("span", "muted", QUEUE.jobs.length ? `${QUEUE.jobs.length} job(s) · ${left} waiting · runs in the background while you keep working`
-                                                            : "Empty. Tick episodes in Media, then Deliver > Add to queue (any number of sources)."), el("span", "push"), clr);
+  const njob = `${QUEUE.jobs.length} job${QUEUE.jobs.length === 1 ? "" : "s"}`;
+  bar.append(go, el("span", "muted", QUEUE.running ? `${njob} · ${left} waiting · runs in the background: you can open and add more videos`
+    : left ? `${njob} · ${left} waiting · nothing runs until you press Start queue` : QUEUE.jobs.length ? `${njob} · none waiting`
+    : "Empty. Tick episodes in Media, then Deliver > Add to the queue (any number of videos)."), el("span", "push"), clr);
   q.appendChild(bar);
   if (QUEUE.restored && !QUEUE.running && left) {
     const was = el("div", "qrestored"), clear = el("button", "ghost", "Clear");
@@ -2238,13 +2285,14 @@ function renderQueue() {
       act.append(up, dn, rm);
     } else if (j.status === "running") {
       const stop = el("button", "ghost", "Stop"); stop.title = "Stop this job (the queue pauses)";
-      stop.onclick = () => { QUEUE.stopping = true; QUEUE.paused = true; if (!QUEUE.held) rpc("cancel", {}).catch(() => {}); renderQueue(); };
+      stop.onclick = queueStop;
       act.append(stop);
     } else if (j.status === "failed" || j.status === "stopped") {
       const again = el("button", "ghost", "Retry"); again.onclick = () => { j.status = "waiting"; j.prog = 0; j.eta = ""; renderQueue(); if (!QUEUE.running) queueRun(); };
       act.append(again);
     }
-    tr.append(el("td", "mono", String(i + 1)), el("td", null, j.name), el("td", null, part), el("td", "mono", j.out), prog, el("td", "mono eta", j.status === "running" ? j.eta : ""), act);
+    const src = el("td", null, j.name); src.title = j.state.info.path;       // imported titles of several discs have the same name
+    tr.append(el("td", "mono", String(i + 1)), src, el("td", null, part), el("td", "mono", j.out), prog, el("td", "mono eta", j.status === "running" ? j.eta : ""), act);
     body.appendChild(tr);
   });
   tb.appendChild(body);
@@ -2270,8 +2318,10 @@ function onEvent(m) {
     progressText(m.cur, m.tot);
     queueProgress(m.cur, m.tot);
   } else if (m.event === "busy") {
-    S.busy = m.busy; updateButtons();
+    S.busy = m.busy; S.task = m.busy ? m.what || "" : ""; updateButtons();
     if (!m.busy) { $("progBar").style.width = "0"; progressText(0, 0); }
+  } else if (m.event === "import") {
+    Object.assign(IMP, { on: m.busy, cur: m.cur || 0, tot: m.tot || 0 }); importUi();
   } else if (m.event === "engine_build") {
     if (typeof pickEngineProgress === "function") pickEngineProgress(m);
   } else if (m.event === "ai_option") {
@@ -2352,7 +2402,10 @@ function bind() {
   $("btnOpenFolder").onclick = pickFolder;
   $("btnChange").onclick = () => { $("dropZone").classList.remove("hidden", "compact"); $("dropZone").classList.add("compact"); };
   $("btnImport").onclick = importTitle;
-  $("btnCancelDisc").onclick = () => { $("discBox").classList.add("hidden"); if (!S.info) $("dropZone").classList.remove("compact"); };
+  $("btnCancelDisc").onclick = () => {
+    if (IMP.on) { rpc("cancel", { what: "import" }).catch(() => {}); return; }
+    $("discBox").classList.add("hidden"); if (!S.info) $("dropZone").classList.remove("compact");
+  };
 
   // drag & drop anywhere
   let depth = 0;
@@ -2363,7 +2416,7 @@ function bind() {
     e.preventDefault(); depth = 0; document.body.classList.remove("dragging");
     if (mlDrop(e)) return;                            // model files go to the model library
     const f = e.dataTransfer.files[0];
-    if (f && !S.busy) { goto("source"); openPath(window.api.pathForFile(f)); }
+    if (f && !waitFirst() && !taskLocks()) { goto("source"); openPath(window.api.pathForFile(f)); }
   });
 
   $("chkAllEp").onchange = () => { S.checked = $("chkAllEp").checked ? new Set(S.episodes.map((_, k) => k)) : new Set(); renderEpisodes(); };
@@ -2396,7 +2449,8 @@ function bind() {
   };
   $("btnOutDir").onclick = async () => { const p = await window.api.openFolder("Output folder"); if (p) changed("out_dir", p); };
   $("btnShowOut").onclick = () => S.out_dir && window.api.showPath(S.out_dir);
-  $("btnExport").onclick = queueAdd;
+  $("btnExport").onclick = () => queueAdd();
+  $("btnExportGo").onclick = () => queueAdd(true);
   $("btnGradeReset").onclick = () => {
     const ly = S.layers[S.layerSel];
     if (ly) { ly.grade = structuredClone(GRADE0); sync(); schedulePreview(); scheduleScript(); return; }   // layer: no changes
@@ -2426,7 +2480,7 @@ function bind() {
   $("btnAutoCrop").onclick = autoCrop;
   $("btnReport").onclick = collectReport;
   $("btnVsview").onclick = () => { S.vsviewLive = true; rpc("vsview", { state: vsviewState() }).catch(() => {}); };
-  $("btnStop").onclick = () => rpc("cancel", {}).catch(() => {});
+  $("btnStop").onclick = () => { if (QUEUE.cur && !QUEUE.held) queueStop(); else rpc("cancel", {}).catch(() => {}); };   // an export: the same as Stop in its row
   $("btnLog").onclick = () => showDock("log");
 
   for (const b of $("segView").children) b.onclick = () => setView(b.dataset.v);
@@ -4161,7 +4215,7 @@ function sourceRegister() {
 function switchSource(path) {
   if (S.info && S.info.path === path) return;
   const it = SOURCES.find((x) => x.path === path);
-  if (!it || !it.state) return;
+  if (!it || !it.state || waitFirst()) return;
   togglePlay(false); histCommit();
   sourceStash();
   const st = structuredClone(it.state);
@@ -4170,7 +4224,7 @@ function switchSource(path) {
   S.bookmarks = S.bookmarks || []; S.snaps = S.snaps || [];
   S.vfrAuto = null; S.queue = {};
   pictureLoad(S.epSet[S.current] || pictureFresh());
-  $("discBox").classList.add("hidden"); $("dropZone").classList.add("hidden");
+  $("discBox").classList.toggle("hidden", !IMP.on); $("dropZone").classList.add("hidden");
   $("srcCard").classList.remove("hidden"); $("placeholder").classList.add("hidden");
   showSourceInfo(); renderEpisodes(); sync(); renderSources(); refreshScript(true); renderAbSel();
   if (S.view === "ab" && !(S.snaps || []).length) setView("sbs");
@@ -4184,6 +4238,7 @@ function closeSource(path) {
     const other = SOURCES.find((x) => x.path !== path && x.state);
     if (!other) { status("This is the only open source - open another one first, or just open a new file over it."); return; }
     switchSource(other.path);
+    if (S.info.path === path) return;                 // an analysis runs on it: it stays open
   }
   SOURCES.splice(SOURCES.findIndex((x) => x.path === path), 1);
   renderSources();
@@ -4291,7 +4346,7 @@ function updDialog() {
   $("updDlg").classList.remove("hidden");
 }
 async function updYes() {
-  if (S.busy || (typeof QUEUE !== "undefined" && QUEUE.running)) { status("Finish (or stop) the export first - updating closes EVA toolkit.", "err"); return; }
+  if (S.busy || IMP.on || (typeof QUEUE !== "undefined" && QUEUE.running)) { status("Finish (or stop) the export or import first - updating closes EVA toolkit.", "err"); return; }
   $("btnUpdYes").disabled = true; $("updDlgNote").textContent = "Starting the updater…";
   const r = await window.api.updateRun();
   if (r && r.error) { $("btnUpdYes").disabled = false; $("updDlgNote").textContent = r.error; status(r.error, "err"); }
@@ -4318,7 +4373,8 @@ async function init() {
     log(why, "err"); status(why, "err"); return;
   }
   S.opts = hello.options;
-  if (hello.busy) { S.busy = true; log("A task is still running in the engine (the window was reloaded): Stop ends it.", "warn"); }   // the Stop button must stay reachable
+  if (hello.importing) { IMP.on = true; log("A disc title is still being imported (the window was reloaded). Open the file from the disc's _import folder when it is done.", "warn"); }
+  if (hello.busy) { S.busy = true; S.task = hello.task || ""; log("A task is still running in the engine (the window was reloaded): Stop ends it.", "warn"); }   // the Stop button must stay reachable
   queueRestore(!!hello.busy);
   for (const k of SAVED) if (hello.settings && k in hello.settings) S[k] = hello.settings[k];
   if (!S.opts.ai_model.some((o) => o[0] === S.ai_model)) S.ai_model = "precise";   // a model that is no longer in the toolkit

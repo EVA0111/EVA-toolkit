@@ -410,7 +410,7 @@ function initTimeline() {
     $("tlxScroll").addEventListener("pointermove", mv); $("tlxScroll").addEventListener("pointerup", up, { once: true });
   });
   body.addEventListener("pointerdown", (e) => {
-    if (!S.info || e.button === 2 || S.busy) return;
+    if (!S.info || e.button === 2 || taskLocks()) return;
     togglePlay(false);
     const fr = ltFrameRaw(e.clientX), f = Math.round(fr), w = ltWindow(), [a, b] = epRange();
     const onRuler = !!e.target.closest("#ltRuler");

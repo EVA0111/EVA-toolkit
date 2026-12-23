@@ -4,9 +4,10 @@ Protocol: JSON lines over stdin / stdout.
     request   {"id": 1, "method": "probe", "params": {...}}
     response  {"id": 1, "result": ...}            or  {"id": 1, "error": "message"}
     event     {"event": "log", "msg": "..."}       {"event": "progress", "cur": n, "tot": m}
-              {"event": "busy", "busy": true/false}
+              {"event": "busy", "busy": true/false, "what": "process" (an export) / "detect" (an analysis) / ""}
+              {"event": "import", "busy": true/false, "cur": n, "tot": m}
 
-Long operations (DVD import, analysis, processing, VFR analysis) run in a worker thread; only one at a time.
+Long operations (analysis, processing, VFR analysis) run in a worker thread; only one at a time. A DVD import runs beside them.
 Previews run on their own thread and only the newest request is rendered.
 """
 import base64
@@ -350,21 +351,28 @@ def detect_job(st, tag):
 # ---------------------------------------------------------------- background tasks
 
 class Tasks:
+    """one long task at a time. "busy" events carry what runs: the window lets you open and import videos beside an export ("process")"""
+    log = staticmethod(log)
+
     def __init__(self):
         self.runner = None
         self.thread = None
+        self.what = ""
 
     def busy(self):
         return self.thread is not None and self.thread.is_alive()
 
-    def start(self, rid, fn):
+    def tell(self, on):
+        emit({"event": "busy", "busy": on, "what": self.what})
+
+    def start(self, rid, fn, what=""):
         if self.busy():
             emit({"id": rid, "error": "Another task is running - wait or press Stop."})
             return
-        self.runner = runner.JobRunner(log)
+        self.runner, self.what = runner.JobRunner(self.log), what
 
         def wrap():
-            emit({"event": "busy", "busy": True})
+            self.tell(True)
             try:
                 emit({"id": rid, "result": fn(self.runner)})
             except runner.Cancelled:
@@ -374,7 +382,7 @@ class Tasks:
                 log(f"ERROR: {e}")
                 fail(rid, "", e)
             finally:
-                emit({"event": "busy", "busy": False})
+                self.tell(False)
         self.thread = threading.Thread(target=wrap, daemon=True)
         self.thread.start()
 
@@ -384,6 +392,24 @@ class Tasks:
 
 
 TASKS = Tasks()
+
+
+class Imports(Tasks):
+    """The import of a disc title only copies the stream, so it has a lane of its own: it runs beside an export, with its own progress
+    and its own Stop ("import" events)"""
+
+    @staticmethod
+    def log(msg, cur=None, tot=None):
+        if msg is None:
+            emit({"event": "import", "busy": True, "cur": cur, "tot": tot})
+        else:
+            log(msg)
+
+    def tell(self, on):
+        emit({"event": "import", "busy": on})
+
+
+IMPORTS = Imports()
 
 
 # ---------------------------------------------------------------- preview (own thread, newest wins)
@@ -785,7 +811,8 @@ def m_hello(p):
         opts["deblend"] = [o for o in OPTIONS["deblend"] if o[0] != "ai"]
         if s.get("deblend") == "ai":
             s["deblend"] = "off"
-    return {"options": opts, "missing": runner.missing_tools(), "settings": s, "busy": TASKS.busy()}   # busy: a task is still running (the window was reloaded)
+    return {"options": opts, "missing": runner.missing_tools(), "settings": s,
+            "busy": TASKS.busy(), "task": TASKS.what if TASKS.busy() else "", "importing": IMPORTS.busy()}   # what still runs (the window was reloaded)
 
 
 def m_make_report(p):
@@ -951,12 +978,12 @@ def m_dvd_titles(p):
 
 
 def m_import(p, rid):
-    TASKS.start(rid, lambda r: r.import_title(p["path"], int(p["title"]), float(p.get("duration") or 0)))
+    IMPORTS.start(rid, lambda r: r.import_title(p["path"], int(p["title"]), float(p.get("duration") or 0)))
 
 
 def m_detect(p, rid):
     kind = p["kind"]          # "ghost", "crop", "levels" (colour step) or auto_<group> (Adjust: frames composite block chroma stab)
-    TASKS.start(rid, lambda r: r.detect(kind, detect_job(p["state"], kind)))
+    TASKS.start(rid, lambda r: r.detect(kind, detect_job(p["state"], kind)), "detect")
 
 
 def model_test(st, k, p):
@@ -1145,7 +1172,7 @@ def m_process(p, rid):
             done.append(run_edited(r, job, text, total))
         log("All done.")
         return done
-    TASKS.start(rid, fn)
+    TASKS.start(rid, fn, "process")
 
 
 def run_edited(r, job, text=None, total=None):
@@ -1674,7 +1701,7 @@ def m_lut_info(p):
 
 
 def m_cancel(p):
-    TASKS.cancel()
+    (IMPORTS if p.get("what") == "import" else TASKS).cancel()
     return True
 
 
@@ -1763,7 +1790,7 @@ class AutoVfr:
             if not start:
                 return {"state": "idle"}
             self._stop()
-            self.sig, self.progress, self.k = sig, 0.0, k
+            self.sig, self.progress, self.k, self.source = sig, 0.0, k, job["source"]
             self.runner = r = runner.JobRunner(self._log)
             self.thread = threading.Thread(target=self.run, args=(r, job, k, sig), daemon=True)
             self.thread.start()
@@ -1774,18 +1801,18 @@ class AutoVfr:
             p = cur / tot
             if p - self.progress >= 0.01 or p >= 1:
                 self.progress = p
-                emit({"event": "vfr_auto", "state": "running", "progress": round(p, 3), "episode": getattr(self, "k", 0)})
+                emit({"event": "vfr_auto", "state": "running", "progress": round(p, 3), "episode": getattr(self, "k", 0), "source": getattr(self, "source", "")})
 
     def run(self, r, job, k, sig):
         try:
             r.ensure_pass1(job)
-            emit({"event": "vfr_auto", "state": "ready", "episode": k})
+            emit({"event": "vfr_auto", "state": "ready", "episode": k, "source": job["source"]})
         except runner.Cancelled:
             pass
         except Exception as e:                            # noqa: BLE001
             if not r.cancelled:
                 log(f"VFR analysis for the preview failed: {e}")
-                emit({"event": "vfr_auto", "state": "failed", "episode": k})
+                emit({"event": "vfr_auto", "state": "failed", "episode": k, "source": job["source"]})
 
     def _stop(self):
         if self.runner:
@@ -1894,7 +1921,7 @@ def main():
     late = threading.Timer(8, paths.hard_exit)          # a stop that never returns must not keep the engine alive either
     late.daemon = True
     late.start()
-    for stop in (lambda: PLAYER.stop(), lambda: TASKS.cancel()):
+    for stop in (lambda: PLAYER.stop(), lambda: TASKS.cancel(), lambda: IMPORTS.cancel()):
         try:
             stop()
         except Exception:                              # noqa: BLE001

@@ -679,6 +679,56 @@ def main():
         return "existing, queued and new files told apart"
     check("check before export", before_export)
 
+    def import_beside_export():                        # a disc title can be imported while the queue runs, and its Stop ends only the import
+        import threading
+        import time
+        got, real, real_run = [], server.emit, runner.JobRunner
+        free = threading.Event()
+
+        def hold(r):                                   # a task that runs until it is stopped or released
+            r.log(None, 1, 4)
+            while not free.wait(0.01):
+                r._check()
+            return "done"
+
+        class Fake(real_run):
+            def import_title(self, *a):
+                return hold(self)
+        server.emit, runner.JobRunner = got.append, Fake
+        title = {"path": "x", "title": 1}
+
+        def wait(fn, what):
+            t0 = time.time()
+            while not fn():
+                if time.time() - t0 > 10:
+                    raise RuntimeError(f"{what}: {got}")
+                time.sleep(0.01)
+        try:
+            server.TASKS.start("export", hold, "process")
+            server.m_import(title, "import")
+            wait(lambda: {"event": "import", "busy": True, "cur": 1, "tot": 4} in got, "the import did not run beside the export")
+            server.m_import(title, "second")
+            if not any(m.get("id") == "second" and "error" in m for m in got):
+                raise RuntimeError("two imports ran at the same time")
+            if {"event": "busy", "busy": True, "what": "process"} not in got:
+                raise RuntimeError(f"the window is not told what runs: {got}")
+            server.m_cancel({"what": "import"})
+            wait(lambda: not server.IMPORTS.busy(), "Stop import did not end it")
+            if not server.TASKS.busy():
+                raise RuntimeError("Stop import also ended the export")
+            server.m_import(title, "again")
+            server.m_cancel({})
+            wait(lambda: not server.TASKS.busy(), "Stop did not end the export")
+            if not server.IMPORTS.busy():
+                raise RuntimeError("Stop also ended the import")
+            free.set()
+            wait(lambda: {"id": "again", "result": "done"} in got, "the import did not finish")
+        finally:
+            free.set()
+            server.emit, runner.JobRunner = real, real_run
+        return "runs beside it, each with its own Stop"
+    check("import a disc title during an export", import_beside_export)
+
     def stops():                                       # Stop pressed between two steps ends the export (it ran on)
         for at in ("filtering + encoding", "Frame count check"):
             _, s2 = job_for(ntsc, ai_model="off")

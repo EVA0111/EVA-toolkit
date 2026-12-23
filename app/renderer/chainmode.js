@@ -130,7 +130,7 @@ function simpleDecorate() {
 const ANALYZE_ALL = [["Telecine", null], ["Dots & rainbows", "composite"], ["MPEG blocks", "block"], ["Halos", "ghost"],
                      ["Colour fix", "chroma"], ["Crop", "crop"], ["Stabilizer", "stab"]];
 async function analyzeAll() {
-  if (!S.info || S.busy || S.analyzing) return;
+  if (!S.info || exportFirst() || S.busy || S.analyzing) return;
   S.analyzing = true;
   const btn = $("btnAnalyzeAll"), bar = $("analyzeBar");
   bar.classList.remove("hidden");

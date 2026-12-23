@@ -83,7 +83,7 @@ async function restartEngine(auto) {
   try { await window.api.restartEngine(); } catch { /* shown below */ }
   for (let i = 0; i < 60; i++) {
     await new Promise((r) => setTimeout(r, 400));
-    try { await window.api.rpc("hello", {}).then((r) => { if (r && r.error) throw new Error(r.error); }); S.busy = false; updateButtons(); status("The engine is running again.", "ok"); log("The engine was restarted.", "ok"); schedulePreview(); return true; } catch { /* still starting */ }
+    try { await window.api.rpc("hello", {}).then((r) => { if (r && r.error) throw new Error(r.error); }); S.busy = false; S.task = ""; updateButtons(); status("The engine is running again.", "ok"); log("The engine was restarted.", "ok"); schedulePreview(); return true; } catch { /* still starting */ }
   }
   status("The engine did not start again - reload the window (Ctrl+R) or report the problem.", "err");
   return false;
